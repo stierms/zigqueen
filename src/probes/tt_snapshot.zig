@@ -120,7 +120,7 @@ pub fn store(cluster: *Cluster, in: Input, policy: tt.Policy) Result {
     }
     const tag = tt.tagFor(in.key, policy);
     // The serial table's replacement rule; no shared access in it.
-    const way = tt.chooseWay(&slots.tags, &slots.data, tag, tt.packedDepth(in.depth), in.generation, &result.outcome) orelse return result;
+    const way = tt.chooseWay(&slots.tags, &slots.data, tag, tt.packedDepth(in.depth), in.bound, in.was_pv, in.generation, &result.outcome) orelse return result;
     const word = tt.wordFor(.{
         .move_bits = if (in.mv) |m| @bitCast(m) else 0,
         .score = in.score,

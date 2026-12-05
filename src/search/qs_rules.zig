@@ -233,8 +233,8 @@ test "QsCheckGate opens near alpha, for a boxed-in king and always without a cap
     try std.testing.expectEqual(checkClass(.bishop), checkClass(.knight));
     try std.testing.expectEqual(@as(usize, 3), checkClass(.pawn));
     const defaults = tunables.Tunables{};
-    try std.testing.expectEqual(@as(types.Score, 0), defaults.qs_check_gate);
-    try std.testing.expectEqual(@as(types.Score, 200), defaults.qs_check_margin);
+    try std.testing.expectEqual(@as(types.Score, 1), defaults.qs_check_gate);
+    try std.testing.expectEqual(@as(types.Score, 320), defaults.qs_check_margin);
     try std.testing.expectEqual(@as(types.Score, 2), defaults.qs_check_fail_lows);
 }
 
@@ -271,15 +271,15 @@ test "QsMoveFutility skips a capture only when stand-pat plus the victim's gain 
     try std.testing.expect(!captureFutile(-score_mod.ORDINARY_SCORE_LIMIT, 300, -score_mod.MATE_SCORE + 10));
 }
 
-test "the quiescence rules' integration defaults: the capture rules on, the check gate off" {
+test "the quiescence rules' integration defaults: the capture rules and check gate on" {
     const defaults = tunables.Tunables{};
     try std.testing.expectEqual(@as(types.Score, 1), defaults.qs_move_futility);
     try std.testing.expectEqual(@as(types.Score, 1), defaults.qs_futility_keep_checks);
-    try std.testing.expectEqual(@as(types.Score, 350), defaults.qs_gain_pawn);
-    try std.testing.expectEqual(@as(types.Score, 1000), defaults.qs_gain_minor);
-    try std.testing.expectEqual(@as(types.Score, 1200), defaults.qs_gain_rook);
-    try std.testing.expectEqual(@as(types.Score, 1400), defaults.qs_gain_queen);
+    try std.testing.expectEqual(@as(types.Score, 450), defaults.qs_gain_pawn);
+    try std.testing.expectEqual(@as(types.Score, 1200), defaults.qs_gain_minor);
+    try std.testing.expectEqual(@as(types.Score, 1500), defaults.qs_gain_rook);
+    try std.testing.expectEqual(@as(types.Score, 2200), defaults.qs_gain_queen);
     try std.testing.expectEqual(@as(types.Score, 450), defaults.qs_equal_exchange_margin);
     try std.testing.expectEqual(@as(types.Score, 1), defaults.qs_no_underpromotion);
-    try std.testing.expectEqual(@as(types.Score, 0), defaults.qs_check_gate);
+    try std.testing.expectEqual(@as(types.Score, 1), defaults.qs_check_gate);
 }

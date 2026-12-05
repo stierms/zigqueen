@@ -25,6 +25,12 @@ were read differ. The archive is attached unchanged to the
 attached unchanged to the [6.5.0](https://github.com/stierms/zigqueen/releases/tag/v6.5.0)
 and [6.6.0](https://github.com/stierms/zigqueen/releases/tag/v6.6.0) releases as well.
 
+It also covers the 6.7.0 `ZQBC` network (SHA-256
+`1923c97a880bb887602bf276d01f11e53a37ce5a0008313b004f53d6ffa322f5`), which was
+trained from scratch on the same 42 files with the same filter, hold-out,
+quotas and targets; the archive is attached unchanged to the
+[6.7.0 release](https://github.com/stierms/zigqueen/releases/tag/v6.7.0).
+
 ## Attribution and license
 
 We credit the LCZero contributors, Linmiao Xu (linrock), Joost VandeVondele

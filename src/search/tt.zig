@@ -21,6 +21,7 @@
 //! 32-bit sequence word; the serial table never touches that word.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const hugealloc = @import("../util/hugealloc.zig");
 const move_mod = @import("../core/move.zig");
@@ -194,6 +195,10 @@ pub inline fn wordEval(word: u64) i16 {
     return @bitCast(@as(u16, @truncate(word >> EVAL_SHIFT)));
 }
 
+pub inline fn wordWasPv(word: u64) bool {
+    return (word >> PV_SHIFT) & 1 != 0;
+}
+
 /// Searches since the entry was written, modulo GENERATIONS.
 pub inline fn wordAge(word: u64, current_generation: u8) u8 {
     const written: u8 = @truncate(word >> GENERATION_SHIFT);
@@ -247,17 +252,25 @@ pub inline fn clusterIndex(key: u64, count: usize) usize {
     return @intCast((@as(u64, @as(u32, @truncate(key))) * @as(u64, count)) >> 32);
 }
 
-/// Replacement worth of an occupied slot: the slot with the lowest worth is
-/// overwritten. Entries of an earlier search go first, the shallowest of them
-/// first; then the shallowest entry of the current search.
-inline fn replacementWorth(depth: u8, age: u8) u32 {
-    return @as(u32, depth) + (if (age == 0) @as(u32, MAX_STORED_DEPTH) + 1 else 0);
+/// Smooth replacement worth of an occupied slot: the slot with the lowest
+/// worth is overwritten. Each search generation costs 8 plies of effective
+/// depth, while PV and exact entries get a small preservation bonus, so deep
+/// entries from the previous move survive against current-search qsearch noise
+/// instead of hitting a binary generation cliff. Offset by 256 so all valid
+/// `(depth, age)` pairs stay strictly positive (min 8).
+inline fn replacementWorth(word: u64, generation: u8) u32 {
+    const depth: u32 = wordDepth(word);
+    const age: u32 = wordAge(word, generation);
+    const pv_bonus: u32 = if (wordWasPv(word)) 2 else 0;
+    const exact_bonus: u32 = if (wordBoundBits(word) == @intFromEnum(Bound.exact)) 2 else 0;
+    return 256 + depth + pv_bonus + exact_bonus - 8 * age;
 }
 
 /// Where a store of `tag` at `depth` (stored frame) goes in a cluster, and
 /// whether it is written at all. Shared by the serial and the shared table.
 ///   1. The slot that already carries the tag. Skipped when that entry is of
-///      the current search and deeper than the new one.
+///      the current search and deeper than the new one (allowing exact/PV
+///      stores a small depth slack when upgrading a non-exact entry).
 ///   2. Else the first empty slot.
 ///   3. Else the slot of the lowest replacement worth, the first on a tie.
 /// Fills `outcome` (statistics only); returns null when the store is skipped.
@@ -266,6 +279,8 @@ pub inline fn chooseWay(
     data: *const [WAYS]u64,
     tag: Tag,
     depth: u8,
+    bound: Bound,
+    was_pv: bool,
     generation: u8,
     outcome: *StoreOutcome,
 ) ?usize {
@@ -275,7 +290,7 @@ pub inline fn chooseWay(
     var best: u32 = std.math.maxInt(u32);
     inline for (0..WAYS) |way| {
         const word = data[way];
-        const worth = replacementWorth(wordDepth(word), wordAge(word, generation));
+        const worth = replacementWorth(word, generation);
         const occupied_rank: u32 = 2 + worth;
         const rank: u32 = if (tags[way] == tag) 0 else if (tags[way] == 0) 1 else occupied_rank;
         best = @min(best, (rank << 3) | way);
@@ -286,7 +301,14 @@ pub inline fn chooseWay(
     const victim_depth = wordDepth(victim);
     if (rank == 0) {
         outcome.same_key = true;
-        if (wordAge(victim, generation) == 0 and victim_depth > depth) {
+        const victim_is_exact = wordBoundBits(victim) == @intFromEnum(Bound.exact);
+        const overwrite_slack: u16 = if (bound == .exact and !victim_is_exact)
+            4
+        else if (was_pv and !victim_is_exact)
+            2
+        else
+            0;
+        if (wordAge(victim, generation) == 0 and @as(u16, depth) + overwrite_slack < @as(u16, victim_depth)) {
             outcome.skipped_same_generation_deeper = true;
             noteVictim(outcome, victim, generation);
             return null;
@@ -462,7 +484,41 @@ pub const TranspositionTable = struct {
         _ = self.storeWithOutcome(key, depth, score, bound, mv, STATIC_EVAL_NONE, false);
     }
 
-    pub inline fn storeWithOutcome(self: *TranspositionTable, key: u64, depth: i16, score: i32, bound: Bound, mv: ?move_mod.Move, static_eval: i16, was_pv: bool) StoreOutcome {
+    /// Out-of-line production store (5 GP registers, zero stack args, zero
+    /// `StoreOutcome` return): avoids expanding the 5-way `chooseWay` + `wordFor`
+    /// + `pack` sequence at ~12 node-exit sites across `negamax` and `qsearch`.
+    noinline fn storeFast(
+        self: *TranspositionTable,
+        key: u64,
+        score: i32,
+        mv_eval: u32,
+        depth_flags: u32,
+    ) void {
+        if (self.clusters.len == 0) return;
+        const policy = self.activePolicy();
+        const index = clusterIndex(key, self.clusters.len);
+        const cluster = &self.clusters[index];
+        const tag = tagFor(key, policy);
+        const depth: i16 = @bitCast(@as(u16, @truncate(depth_flags)));
+        const bound: Bound = @enumFromInt(@as(u2, @truncate(depth_flags >> 16)));
+        const was_pv: bool = ((depth_flags >> 18) & 1) != 0;
+        var outcome = StoreOutcome{};
+        const way = chooseWay(&cluster.tags, &cluster.data, tag, packedDepth(depth), bound, was_pv, self.generation, &outcome) orelse return;
+        const mv_bits: u16 = @truncate(mv_eval);
+        const static_eval: i16 = @bitCast(@as(u16, @truncate(mv_eval >> 16)));
+        cluster.data[way] = wordFor(.{
+            .move_bits = mv_bits,
+            .score = score,
+            .depth = depth,
+            .bound = bound,
+            .static_eval = static_eval,
+            .was_pv = was_pv,
+            .generation = self.generation,
+        }, outcome.same_key, cluster.data[way], policy.keep_move);
+        cluster.tags[way] = tag;
+    }
+
+    noinline fn storeWithOutcomeSlow(self: *TranspositionTable, key: u64, depth: i16, score: i32, bound: Bound, mv: ?move_mod.Move, static_eval: i16, was_pv: bool) StoreOutcome {
         var outcome = StoreOutcome{
             .current_generation = self.generation,
             .new_bound = bound,
@@ -474,7 +530,7 @@ pub const TranspositionTable = struct {
         const index = clusterIndex(key, self.clusters.len);
         const cluster = &self.clusters[index];
         const tag = tagFor(key, policy);
-        const way = chooseWay(&cluster.tags, &cluster.data, tag, packedDepth(depth), self.generation, &outcome) orelse return outcome;
+        const way = chooseWay(&cluster.tags, &cluster.data, tag, packedDepth(depth), bound, was_pv, self.generation, &outcome) orelse return outcome;
         if (shadow_keys) {
             // A foreign entry under this tag is replaced, not updated: the
             // new position has no eval of its own in it.
@@ -492,6 +548,17 @@ pub const TranspositionTable = struct {
         }, outcome.same_key, cluster.data[way], policy.keep_move);
         cluster.tags[way] = tag;
         return outcome;
+    }
+
+    pub inline fn storeWithOutcome(self: *TranspositionTable, key: u64, depth: i16, score: i32, bound: Bound, mv: ?move_mod.Move, static_eval: i16, was_pv: bool) StoreOutcome {
+        if (comptime !shadow_keys and !builtin.is_test) {
+            const mv_bits: u16 = if (mv) |move| @bitCast(move) else 0;
+            const mv_eval: u32 = @as(u32, mv_bits) | (@as(u32, @as(u16, @bitCast(static_eval))) << 16);
+            const depth_flags: u32 = @as(u32, @as(u16, @bitCast(depth))) | (@as(u32, @intFromEnum(bound)) << 16) | (@as(u32, @intFromBool(was_pv)) << 18);
+            self.storeFast(key, score, mv_eval, depth_flags);
+            return .{};
+        }
+        return self.storeWithOutcomeSlow(key, depth, score, bound, mv, static_eval, was_pv);
     }
 
     pub fn hashfullPermille(self: *const TranspositionTable) u16 {
@@ -634,12 +701,12 @@ test "tt keeps five colliding keys in one cluster and replaces the least worth" 
     try std.testing.expectEqual(@as(i32, 88), tt.lookup(keys[WAYS + 1]).?.score);
 }
 
-test "tt generation ages replacement candidates" {
+test "tt generation ages replacement candidates smoothly" {
     var tt = try TranspositionTable.init(std.testing.allocator, 1);
     defer tt.deinit();
 
     const count = tt.clusters.len;
-    var keys: [WAYS + 1]u64 = undefined;
+    var keys: [WAYS + 2]u64 = undefined;
     for (&keys, 0..) |*key, i| key.* = keyFor(3, count, @intCast(500 + i));
     for (keys[0..WAYS], 0..) |key, i| tt.store(key, @intCast(20 + i), 11, .exact, null);
 
@@ -652,12 +719,45 @@ test "tt generation ages replacement candidates" {
     try std.testing.expectEqual(tt.generation, tt.lookup(keys[0]).?.generation);
     try std.testing.expectEqual(tt.generation -% 1, tt.lookup(keys[1]).?.generation);
 
-    // A new position takes the shallowest entry of the earlier search, not
-    // the shallower entry of the current one.
+    // At age 1, deep entries from the previous search (depth 21..24, worth >= 271)
+    // survive against a shallow current-search entry (depth 5, worth 261).
     tt.store(keys[WAYS], 1, 19, .exact, null);
     try std.testing.expectEqual(@as(i32, 19), tt.lookup(keys[WAYS]).?.score);
-    try std.testing.expect(tt.lookup(keys[0]) != null);
+    try std.testing.expect(tt.lookup(keys[0]) == null);
+    try std.testing.expect(tt.lookup(keys[1]) != null);
+
+    // After two more searches (age 3), depth 21 (worth 255) yields to a fresh
+    // depth-5 entry (worth 261) while deeper aged slots stay intact.
+    tt.newSearch();
+    tt.newSearch();
+    tt.store(keys[WAYS], 5, 23, .lower, null);
+    tt.store(keys[WAYS + 1], 4, 29, .lower, null);
+    try std.testing.expectEqual(@as(i32, 29), tt.lookup(keys[WAYS + 1]).?.score);
+    try std.testing.expect(tt.lookup(keys[WAYS]) != null);
     try std.testing.expect(tt.lookup(keys[1]) == null);
+}
+
+test "tt same-key exact and PV stores upgrade non-exact entries without downgrading deeper exact" {
+    var tt = try TranspositionTable.init(std.testing.allocator, 1);
+    defer tt.deinit();
+
+    const key = keyFor(11, tt.clusters.len, 777);
+    // Start with a non-PV depth-10 upper bound in the current search.
+    _ = tt.storeWithOutcome(key, 10, 50, .upper, null, STATIC_EVAL_NONE, false);
+    // A shallower non-PV bound is skipped.
+    try std.testing.expect(!tt.storeWithOutcome(key, 9, 40, .lower, null, STATIC_EVAL_NONE, false).stored);
+    // A PV bound within 2 plies upgrades the non-exact entry.
+    try std.testing.expect(tt.storeWithOutcome(key, 8, 60, .lower, null, STATIC_EVAL_NONE, true).stored);
+    try std.testing.expectEqual(@as(i16, 8), tt.lookup(key).?.depth);
+    // Re-seed depth-10 upper bound; an exact score within 4 plies upgrades it.
+    _ = tt.storeWithOutcome(key, 10, 55, .upper, null, STATIC_EVAL_NONE, false);
+    try std.testing.expect(tt.storeWithOutcome(key, 6, 70, .exact, null, STATIC_EVAL_NONE, true).stored);
+    try std.testing.expectEqual(Bound.exact, tt.lookup(key).?.bound);
+    try std.testing.expectEqual(@as(i16, 6), tt.lookup(key).?.depth);
+    // A deeper same-generation exact entry is never downgraded by a shallower store.
+    _ = tt.storeWithOutcome(key, 10, 80, .exact, null, STATIC_EVAL_NONE, true);
+    try std.testing.expect(!tt.storeWithOutcome(key, 9, 85, .exact, null, STATIC_EVAL_NONE, true).stored);
+    try std.testing.expectEqual(@as(i16, 10), tt.lookup(key).?.depth);
 }
 
 test "tt store outcome reports replacement classes" {
@@ -855,4 +955,37 @@ test "the table's keep_move policy is read in the tuning flavour only; the relea
     const newcomer = keyFor(9, table.clusters.len, 600);
     table.store(newcomer, 2, 0, .exact, null);
     try std.testing.expect(moveFromEntry(table.lookup(newcomer).?) == null);
+}
+
+test "storeFast matches storeWithOutcomeSlow bit-for-bit across random sequences" {
+    var fast = try TranspositionTable.init(std.testing.allocator, 1);
+    defer fast.deinit();
+    var slow = try TranspositionTable.init(std.testing.allocator, 1);
+    defer slow.deinit();
+
+    var rng = std.Random.DefaultPrng.init(0x5708_fa57);
+    const r = rng.random();
+    const count = fast.clusters.len;
+    for (0..10_000) |step| {
+        if (step % 23 == 0) {
+            fast.newSearch();
+            slow.newSearch();
+        }
+        const key = keyFor(0, count, 1 + r.uintLessThan(u16, 9));
+        const depth = r.intRangeAtMost(i16, -1, 300);
+        const score = r.intRangeAtMost(i32, -29_000, 29_000);
+        const bound: Bound = @enumFromInt(r.uintLessThan(u2, 3));
+        const mv: ?move_mod.Move = if (step % 3 == 0) null else move_mod.Move.init(.e2, .e4, .double_push);
+        const static_eval = if (step % 2 == 0) STATIC_EVAL_NONE else r.intRangeAtMost(i16, -32_700, 32_700);
+        const was_pv = r.boolean();
+
+        const mv_bits: u16 = if (mv) |m| @bitCast(m) else 0;
+        const mv_eval: u32 = @as(u32, mv_bits) | (@as(u32, @as(u16, @bitCast(static_eval))) << 16);
+        const depth_flags: u32 = @as(u32, @as(u16, @bitCast(depth))) | (@as(u32, @intFromEnum(bound)) << 16) | (@as(u32, @intFromBool(was_pv)) << 18);
+        fast.storeFast(key, score, mv_eval, depth_flags);
+        _ = slow.storeWithOutcomeSlow(key, depth, score, bound, mv, static_eval, was_pv);
+
+        try std.testing.expectEqualSlices(Tag, &slow.clusters[0].tags, &fast.clusters[0].tags);
+        try std.testing.expectEqualSlices(u64, &slow.clusters[0].data, &fast.clusters[0].data);
+    }
 }

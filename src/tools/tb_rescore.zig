@@ -290,7 +290,7 @@ fn rescoreOne(rec: []u8, st: *Stats, opts: *const Options) void {
         st.decode_fail += 1;
         return;
     };
-    pos.zobrist_key = zobrist.hashPosition(&pos);
+    zobrist.initHashes(&pos);
 
     const wdl = syzygy.probeWdl(&pos) orelse {
         st.probe_fail += 1;

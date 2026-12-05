@@ -15,11 +15,14 @@ jobs:
         with:
           version: 0.15.2
 
+      - name: Fetch default network
+        run: ./scripts/fetch-net.sh
+
       - name: Build (ReleaseFast)
         run: zig build -Doptimize=ReleaseFast
 
       - name: Test
-        run: zig build test
+        run: zig build test -Doptimize=ReleaseSafe
 
       - name: Test (search-stats)
-        run: zig build test -Dsearch-stats=true
+        run: zig build test -Doptimize=ReleaseSafe -Dsearch-stats=true

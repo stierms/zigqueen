@@ -63,8 +63,13 @@ pub const zqb9_nnue_scale_percent: u16 = 44;
 /// (VE3 STC H1 +5.75 against v2 at 45).
 pub const zqba_nnue_scale_percent: u16 = 44;
 
+/// ZQBC v3 (split-width asymmetric FT + PosSkip dual-act head): calibrated via
+/// heldout RMS/MAD scale fit against E.zqba@44 (RMS=41.09%, MAD=41.54%).
+pub const zqbc_nnue_scale_percent: u16 = 41;
+
 /// The scale a net expects when the user has not chosen one.
 pub fn autoScalePercent(net: *const nnue768.Net) u16 {
+    if (net.pawn_psqt_bucketed) return zqbc_nnue_scale_percent;
     if (net.pawn_inputs != 0) return zqba_nnue_scale_percent;
     return if (net.full_threats) zqb9_nnue_scale_percent else default_nnue_scale_percent;
 }
@@ -73,8 +78,11 @@ pub fn autoScalePercent(net: *const nnue768.Net) u16 {
 /// magic, so the UCI-advertised default can never drift from what the engine
 /// actually uses. (A GUI that echoes the advertised default back as a
 /// `setoption` must not silently downgrade the engine.)
-/// Keyed like `autoScalePercent`: a ZQBA file always carries the pawn block.
-pub const builtin_nnue_scale_percent: u16 = if (std.mem.eql(u8, nnue768.default_net_bytes[0..4], nnue768.MAGIC_A))
+/// Keyed like `autoScalePercent`: ZQBC carries `pawn_psqt_bucketed`, ZQBA/ZQBB
+/// carry the pawn block.
+pub const builtin_nnue_scale_percent: u16 = if (std.mem.eql(u8, nnue768.default_net_bytes[0..4], nnue768.MAGIC_C))
+    zqbc_nnue_scale_percent
+else if (std.mem.eql(u8, nnue768.default_net_bytes[0..4], nnue768.MAGIC_A) or std.mem.eql(u8, nnue768.default_net_bytes[0..4], nnue768.MAGIC_B))
     zqba_nnue_scale_percent
 else if (std.mem.eql(u8, nnue768.default_net_bytes[0..4], nnue768.MAGIC9))
     zqb9_nnue_scale_percent
@@ -103,6 +111,7 @@ pub const Options = struct {
 /// Re-exported so callers that share one net across engines (datagen --threads)
 /// can name the type without importing nnue768.
 pub const Net = nnue768.Net;
+pub const LeanThreatAux = nnue768.LeanThreatAux;
 
 /// Load the embedded default net as a standalone caller-owned object — the
 /// single shared copy behind `EngineState.initBorrowedNet`. Free with
@@ -232,6 +241,12 @@ pub const EngineState = struct {
         return builtin_eval_file;
     }
 
+    /// True only for legacy ZQB5-8 lean-threat networks, which require the
+    /// lazily allocated `LeanThreatAux` sidecar attached to `FinnyTable`.
+    pub fn needsLeanThreatAux(self: *const EngineState) bool {
+        return if (self.net) |net| net.threats and !net.full_threats else false;
+    }
+
     /// Recompute both perspective accumulators at the search root, and invalidate
     /// the finny (accumulator-refresh) cache so this search starts cold. For v6
     /// full-threat (ZQB9) nets, also reset the full-threat state at the root
@@ -239,8 +254,13 @@ pub const EngineState = struct {
     pub fn prepareRoot(self: *const EngineState, stack: *search_stack.SearchStack, pos: *const position.Position, finny: *nnue768.FinnyTable, ft: *nnue768.FullThreatState) void {
         finny.reset();
         stack.clean_depth = 0;
+        stack.entry(0).acc_slot = 0;
         if (self.net) |net| {
-            stack.entry(0).acc.refresh(net, pos);
+            const lean_bits: ?*nnue768.LeanAccBits = if (net.threats and !net.full_threats)
+                &finny.lean_aux.?.accs[0]
+            else
+                null;
+            stack.accs[0].refreshWithLean(net, pos, lean_bits);
             if (net.full_threats) ft.prepare(pos);
         }
     }
@@ -289,32 +309,81 @@ pub const EngineState = struct {
     /// bit-identical to the eager path's, just computed only on the paths that
     /// actually evaluate. The common single-pending case touches no scratch board
     /// at all: `pos` is already the board applyMove needs.
+    /// Single-ply fast path for `ensureMaterialized` (~85% of dirty evals):
+    /// allocates zero `Position` scratch buffer (shrinks frame from 344 B to
+    /// ~40 B and eliminates `vzeroupper`), shrink-wraps `.dirty_null` to a
+    /// zero-push leaf path, and tail-calls `ensureMaterializedMulti` when
+    /// `top + 1 < ply`.
     /// noinline: kept out of `evaluate` (layout: inlined, the materialization
     /// body made evaluate ~27 KB and cost front-end time, speed loop r3).
-    noinline fn ensureMaterialized(self: *const EngineState, stack: *search_stack.SearchStack, ply: usize, pos: *const position.Position, finny: *nnue768.FinnyTable, ft: *nnue768.FullThreatState) void {
-        const net = self.net orelse return;
-        // The contiguous clean prefix is tracked, not rediscovered: `ply <=
-        // clean_depth` means this entry is already this ply's accumulator, and
-        // otherwise every entry in (clean_depth, ply] was dirtied by a make on the
-        // live line, so clean_depth IS the walk's start. (Entries deeper than the
-        // live ply may still read `.clean` from an abandoned sibling branch — the
-        // old scan was safe only because it started at `ply` and stopped at the
-        // first clean entry, which is exactly this same value.)
-        if (ply <= stack.clean_depth) return;
+    noinline fn ensureMaterialized(net: *const nnue768.Net, stack: *search_stack.SearchStack, ply: usize, pos: *const position.Position, finny: *nnue768.FinnyTable, ft: *nnue768.FullThreatState) void {
+        const top = stack.clean_depth;
+        if (top + 1 < ply) {
+            return ensureMaterializedMulti(net, stack, ply, pos, finny, ft);
+        }
+        const e = stack.entry(ply);
+        const parent = stack.entry(ply - 1);
+        if (e.acc_state == .dirty_null) {
+            // Zero-copy null move: reuse parent's materialized slot directly.
+            e.acc_slot = parent.acc_slot;
+            if (net.full_threats) {
+                ft.unwindTo(top);
+                std.debug.assert(ft.depth == top);
+                ft.advanceNull();
+            }
+            e.acc_state = .clean;
+            stack.clean_depth = ply;
+            return;
+        }
+        if (net.full_threats) {
+            ft.unwindTo(top);
+            std.debug.assert(ft.depth == top);
+        }
+        if (e.acc_state == .dirty_move) {
+            const src_acc = &stack.accs[parent.acc_slot];
+            const dst_acc = &stack.accs[ply];
+            e.acc_slot = @intCast(ply);
+            var chg: [nnue768.MAX_MOVE_CHANGES]nnue768.Change = undefined;
+            const nchg = nnue768.decodeMoveChanges(e.pending_mv, &parent.state, &chg);
+            if (net.full_threats)
+                ft.advanceMove(net, dst_acc, src_acc, chg[0..nchg], pos, finny)
+            else if (net.threats) {
+                const aux = finny.lean_aux.?;
+                dst_acc.applyMoveWithLean(src_acc, net, e.pending_mv, &parent.state, pos, finny, &aux.accs[ply], &aux.accs[parent.acc_slot], chg[0..nchg]);
+            } else dst_acc.applyMove(src_acc, net, e.pending_mv, &parent.state, pos, finny, chg[0..nchg]);
+        }
+        e.acc_state = .clean;
+        stack.clean_depth = ply;
+    }
+
+    /// Multi-ply deferred materialization (`top + 1 < ply`): reconstructs any
+    /// intermediate post-move boards in a stack `Position` scratch buffer.
+    noinline fn ensureMaterializedMulti(net: *const nnue768.Net, stack: *search_stack.SearchStack, ply: usize, pos: *const position.Position, finny: *nnue768.FinnyTable, ft: *nnue768.FullThreatState) void {
         const top = stack.clean_depth;
 
-        // Multi-ply chain: rewind a scratch copy of the live board to the first
-        // pending ply's POST-move position (dirty flags still distinguish null
-        // makes from real makes at this point — they are cleared only below).
+        // Multi-ply chain: only build the scratch board when an intermediate
+        // ply (`top + 1 <= j < ply`) actually has a `.dirty_move` that needs an
+        // intermediate board. Pure `.dirty_null` intermediaries (the common NMP
+        // child case!) skip the ~200B Position copy and rewind completely.
         var scratch: position.Position = undefined;
+        var need_scratch = false;
         if (top + 1 < ply) {
-            scratch = pos.*;
-            var j = ply;
-            while (j > top + 1) : (j -= 1) {
-                if (stack.entry(j).acc_state == .dirty_null)
-                    make_unmake.unmakeNullMove(&scratch, &stack.entry(j - 1).state)
-                else
-                    make_unmake.unmakeMove(&scratch, stack.entry(j).pending_mv, &stack.entry(j - 1).state);
+            var j = ply - 1;
+            while (j >= top + 1) : (j -= 1) {
+                if (stack.entry(j).acc_state == .dirty_move) {
+                    need_scratch = true;
+                    break;
+                }
+            }
+            if (need_scratch) {
+                scratch = pos.*;
+                var u = ply;
+                while (u > top + 1) : (u -= 1) {
+                    if (stack.entry(u).acc_state == .dirty_null)
+                        scratch.side_to_move = scratch.side_to_move.other()
+                    else
+                        make_unmake.unmakeMoveBoardOnly(&scratch, stack.entry(u).pending_mv, &stack.entry(u - 1).state);
+                }
             }
         }
 
@@ -329,14 +398,18 @@ pub const EngineState = struct {
         while (true) : (k += 1) {
             const e = stack.entry(k);
             const parent = stack.entry(k - 1);
-            const board: *const position.Position = if (k == ply) pos else &scratch;
             switch (e.acc_state) {
                 .clean => {},
                 .dirty_null => {
-                    e.acc.copyFrom(&parent.acc, net);
+                    // Zero-copy null move: reuse parent's materialized slot directly.
+                    e.acc_slot = parent.acc_slot;
                     if (net.full_threats) ft.advanceNull();
                 },
                 .dirty_move => {
+                    const board: *const position.Position = if (k == ply) pos else &scratch;
+                    const src_acc = &stack.accs[parent.acc_slot];
+                    const dst_acc = &stack.accs[k];
+                    e.acc_slot = @intCast(k);
                     // ONE decode of the move's piece feature list per materialized
                     // move, shared by the HalfKA update and the full-threat delta
                     // (they each used to decode it, and each copied the result out
@@ -345,24 +418,38 @@ pub const EngineState = struct {
                     var chg: [nnue768.MAX_MOVE_CHANGES]nnue768.Change = undefined;
                     const nchg = nnue768.decodeMoveChanges(e.pending_mv, &parent.state, &chg);
                     if (net.full_threats)
-                        ft.advanceMove(net, &e.acc, &parent.acc, chg[0..nchg], board, finny)
-                    else
-                        e.acc.applyMove(&parent.acc, net, e.pending_mv, &parent.state, board, finny, chg[0..nchg]);
+                        ft.advanceMove(net, dst_acc, src_acc, chg[0..nchg], board, finny)
+                    else if (net.threats) {
+                        const aux = finny.lean_aux.?;
+                        dst_acc.applyMoveWithLean(src_acc, net, e.pending_mv, &parent.state, board, finny, &aux.accs[k], &aux.accs[parent.acc_slot], chg[0..nchg]);
+                    } else dst_acc.applyMove(src_acc, net, e.pending_mv, &parent.state, board, finny, chg[0..nchg]);
                 },
             }
             e.acc_state = .clean;
             if (k == ply) break;
             // Advance the scratch board to the next pending ply — unless that ply
-            // is `ply` itself, whose board is the live `pos`.
-            if (k + 1 < ply) {
-                var tmp: make_unmake.StateInfo = undefined;
+            // is `ply` itself (whose board is the live `pos`) or no scratch was needed.
+            if (need_scratch and k + 1 < ply) {
                 if (stack.entry(k + 1).acc_state == .dirty_null)
-                    make_unmake.makeNullMove(&scratch, &tmp)
+                    scratch.side_to_move = scratch.side_to_move.other()
                 else
-                    _ = make_unmake.makeMove(&scratch, stack.entry(k + 1).pending_mv, &tmp);
+                    make_unmake.makeMoveBoardOnly(&scratch, stack.entry(k + 1).pending_mv);
             }
         }
         stack.clean_depth = ply;
+    }
+
+    /// Cold evaluation fallback for legacy non-full-threats nets (ZQB5-8 and
+    /// plain HalfKA). Out-of-line to keep `EngineState.evaluate` compact in L1I.
+    noinline fn evaluateLegacy(net: *const nnue768.Net, cur_acc: *const nnue768.Accumulator, pos: *const position.Position, nnue_scale_percent: u16) i32 {
+        @branchHint(.cold);
+        if (net.threats) {
+            const inc = nnue768.evaluateThreatsIncremental(net, cur_acc, pos, nnue_scale_percent);
+            if (builtin.mode == .Debug and verify_threats_incremental)
+                std.debug.assert(inc == nnue768.evaluate(net, pos, nnue_scale_percent));
+            return score_mod.clampOrdinary(inc);
+        }
+        return score_mod.clampOrdinary(nnue768.evaluateAcc(net, cur_acc, pos.side_to_move, @popCount(pos.occupancy()), nnue_scale_percent));
     }
 
     /// Evaluate from the maintained accumulator at `ply` (output layer only),
@@ -371,27 +458,22 @@ pub const EngineState = struct {
     /// (score.ORDINARY_SCORE_LIMIT).
     pub fn evaluate(self: *const EngineState, stack: *search_stack.SearchStack, ply: usize, pos: *const position.Position, finny: *nnue768.FinnyTable, ft: *nnue768.FullThreatState) align(64) i32 { // align(64): pins hot entry placement (layout stability, not call speed)
         const net = self.net orelse return 0;
-        self.ensureMaterialized(stack, ply, pos, finny, ft);
-        // ZQB9 full threats FIRST (a ZQB9 net also sets net.threats — the lean
-        // dispatch below would read unmaintained lean bitsets against full rows):
-        // HalfKA halves + the separate threat halves + maintained PSQT scalars,
-        // summed lane-wise into the layerstack readout.
+        // The contiguous clean prefix is tracked (`clean_depth`): skip the
+        // out-of-line materialization call + frame setup whenever `ply` is
+        // already materialized.
+        if (ply > stack.clean_depth) ensureMaterialized(net, stack, ply, pos, finny, ft);
+        const cur_acc = stack.acc(ply);
+        // ZQB9+ full threats: combined HalfKA + threat halves + maintained PSQT
+        // scalars fed straight into the fused layerstack readout.
         if (net.full_threats) {
-            const inc = nnue768.evaluateFull9Incremental(net, &stack.entry(ply).acc, pos, self.nnue_scale_percent);
+            const inc = nnue768.evaluateFull9Incremental(net, cur_acc, pos, self.nnue_scale_percent);
             if (builtin.mode == .Debug and verify_threats_incremental)
                 std.debug.assert(inc == nnue768.evaluate(net, pos, self.nnue_scale_percent));
             return score_mod.clampOrdinary(inc);
+        } else {
+            @branchHint(.cold);
+            return evaluateLegacy(net, cur_acc, pos, self.nnue_scale_percent);
         }
-        // ZQB5 threats: the accumulator is maintained incrementally (HalfKA + threats via
-        // applyMove), so eval is just the readout + PSQT — no per-node copy or row-adds.
-        // Debug builds cross-check every node against the full refresh (the correctness gate).
-        if (net.threats) {
-            const inc = nnue768.evaluateThreatsIncremental(net, &stack.entry(ply).acc, pos, self.nnue_scale_percent);
-            if (builtin.mode == .Debug and verify_threats_incremental)
-                std.debug.assert(inc == nnue768.evaluate(net, pos, self.nnue_scale_percent));
-            return score_mod.clampOrdinary(inc);
-        }
-        return score_mod.clampOrdinary(nnue768.evaluateAcc(net, &stack.entry(ply).acc, pos.side_to_move, @popCount(pos.occupancy()), self.nnue_scale_percent));
     }
 
     pub fn hiddenSize(self: *const EngineState) usize {
@@ -713,7 +795,7 @@ const FuzzWalker = struct {
             // PSQT scalars (both perspectives, incl. finny bucket crossings and
             // flip-cache rebuilds after a d/e king crossing) equal a full
             // refresh lane for lane.
-            const acc = &self.stack.entry(ply).acc;
+            const acc = self.stack.acc(ply);
             self.fresh.refresh(net, pos);
             const h = net.hidden;
             try std.testing.expectEqualSlices(i16, self.fresh.white[0..h], acc.white[0..h]);
@@ -725,8 +807,11 @@ const FuzzWalker = struct {
             inline for (.{ &acc.white, &acc.black }, 0..) |half, pi| {
                 for (half[0..h], 0..) |v, i| try std.testing.expectEqual(self.split[0][pi][i] +% self.split[1][pi][i], v);
             }
-            try std.testing.expectEqualSlices(i64, self.fresh.psqt_tw[0..net.psqt_buckets], acc.psqt_tw[0..net.psqt_buckets]);
-            try std.testing.expectEqualSlices(i64, self.fresh.psqt_tb[0..net.psqt_buckets], acc.psqt_tb[0..net.psqt_buckets]);
+            const tpb: usize = if (net.pawn_psqt_bucketed) 9 else if (net.threat_psqt_shared) 1 else net.psqt_buckets;
+            try std.testing.expectEqualSlices(i64, self.fresh.psqt_tw[0..tpb], acc.psqt_tw[0..tpb]);
+            try std.testing.expectEqualSlices(i64, self.fresh.psqt_tb[0..tpb], acc.psqt_tb[0..tpb]);
+            try std.testing.expectEqualSlices(i64, self.fresh.psqt_hw[0..net.psqt_buckets], acc.psqt_hw[0..net.psqt_buckets]);
+            try std.testing.expectEqualSlices(i64, self.fresh.psqt_hb[0..net.psqt_buckets], acc.psqt_hb[0..net.psqt_buckets]);
             self.checks += 1;
         }
         if (depth == 0) return;
@@ -795,12 +880,15 @@ test "backend direct threat delta: random-game fuzz matches refresh (embedded E-
     try std.testing.expect(try fuzzNet(allocator, bytes, games, depth) > 0);
 }
 
-test "the embedded ZQBA net starts at its own scale; loaded nets adopt their family's; an explicit scale wins" {
+test "the embedded ZQBA/ZQBB/ZQBC net starts at its own scale; loaded nets adopt their family's; an explicit scale wins" {
     const allocator = std.testing.allocator;
-    try std.testing.expectEqualStrings(nnue768.MAGIC_A, nnue768.default_net_bytes[0..4]);
-    try std.testing.expectEqual(zqba_nnue_scale_percent, builtin_nnue_scale_percent);
-    // With E-final the ZQBA scale equals ZQB9's (44), so adoption is observed against the
-    // ZQB1 family (66): every load below changes the scale unless it is pinned.
+    const magic = nnue768.default_net_bytes[0..4];
+    const is_zqbc = std.mem.eql(u8, nnue768.MAGIC_C, magic);
+    try std.testing.expect(std.mem.eql(u8, nnue768.MAGIC_A, magic) or std.mem.eql(u8, nnue768.MAGIC_B, magic) or is_zqbc);
+    const expected_builtin = if (is_zqbc) zqbc_nnue_scale_percent else zqba_nnue_scale_percent;
+    try std.testing.expectEqual(expected_builtin, builtin_nnue_scale_percent);
+    // Adoption is observed against the ZQB1 family (66): every load below changes the
+    // scale unless it is pinned.
     try std.testing.expect(default_nnue_scale_percent != builtin_nnue_scale_percent);
     const zqb9 = try nnue768.buildZqb9TestBlob(allocator);
     defer allocator.free(zqb9);
@@ -816,7 +904,7 @@ test "the embedded ZQBA net starts at its own scale; loaded nets adopt their fam
     defer allocator.free(path);
     var state = try EngineState.init(allocator, .{});
     defer state.deinit();
-    try std.testing.expectEqual(zqba_nnue_scale_percent, state.nnueScalePercent());
+    try std.testing.expectEqual(expected_builtin, state.nnueScalePercent());
     try state.loadModelFile(path);
     try std.testing.expectEqual(default_nnue_scale_percent, state.nnueScalePercent());
     try state.loadModelFile(path9);
@@ -824,7 +912,7 @@ test "the embedded ZQBA net starts at its own scale; loaded nets adopt their fam
     try state.loadModelFile(path);
     try std.testing.expectEqual(default_nnue_scale_percent, state.nnueScalePercent());
     try state.loadModelFile(builtin_eval_file);
-    try std.testing.expectEqual(zqba_nnue_scale_percent, state.nnueScalePercent());
+    try std.testing.expectEqual(expected_builtin, state.nnueScalePercent());
     state.setNnueScalePercent(50);
     try state.loadModelFile(path);
     try std.testing.expectEqual(@as(u16, 50), state.nnueScalePercent());
@@ -992,4 +1080,143 @@ test "shared weights follow EvalFile changes, keep their mapping across scale ch
     if (builtin.os.tag == .linux) try std.testing.expectEqual(@as(usize, 1), shared_blob.test_support.recordCount(ns));
     s1.deinit();
     try std.testing.expectEqual(@as(usize, 0), shared_blob.test_support.recordCount(ns));
+}
+
+test "backend ZQBB full-threats + PSQT8 + dual-head incremental matches refresh over game trees" {
+    const allocator = std.testing.allocator;
+    const blob = try nnue768.buildZqbbTestBlob(allocator);
+    defer allocator.free(blob);
+    var fx = try Zqb9Fixture.initWith(allocator, blob);
+    defer fx.deinit();
+    fx.state.nnue_scale_percent = zqba_nnue_scale_percent;
+    for (zqba_walk_fens) |f| {
+        try fx.run(f, 2, true);
+        try fx.run(f, 3, false);
+    }
+}
+
+test "backend ZQBB hybrid PSQT (HalfKA PSQT8 + Threat/Pawn PSQT1) incremental matches refresh over game trees" {
+    const allocator = std.testing.allocator;
+    const blob = try nnue768.buildZqbbHybridTestBlob(allocator);
+    defer allocator.free(blob);
+    var fx = try Zqb9Fixture.initWith(allocator, blob);
+    defer fx.deinit();
+    fx.state.nnue_scale_percent = zqba_nnue_scale_percent;
+    for (zqba_walk_fens) |f| {
+        try fx.run(f, 2, true);
+        try fx.run(f, 3, false);
+    }
+}
+
+test "backend ZQBB single-pass L1=8 dual-head + hybrid PSQT incremental matches refresh over game trees" {
+    const allocator = std.testing.allocator;
+    const blob = try nnue768.buildZqbbDual8TestBlob(allocator);
+    defer allocator.free(blob);
+    var fx = try Zqb9Fixture.initWith(allocator, blob);
+    defer fx.deinit();
+    fx.state.nnue_scale_percent = zqba_nnue_scale_percent;
+    for (zqba_walk_fens) |f| {
+        try fx.run(f, 2, true);
+        try fx.run(f, 3, false);
+    }
+}
+
+test "backend ZQBB SCReLU-head (0x308) + hybrid PSQT incremental matches refresh over game trees" {
+    const allocator = std.testing.allocator;
+    const blob = try nnue768.buildZqbbScreluHybridTestBlob(allocator);
+    defer allocator.free(blob);
+    var fx = try Zqb9Fixture.initWith(allocator, blob);
+    defer fx.deinit();
+    try std.testing.expect(!fx.state.net.?.dual_head);
+    try std.testing.expect(fx.state.net.?.threat_psqt_shared);
+    fx.state.nnue_scale_percent = zqba_nnue_scale_percent;
+    for (zqba_walk_fens) |f| {
+        try fx.run(f, 2, true);
+        try fx.run(f, 3, false);
+    }
+}
+
+test "backend ZQBB adaptive Dual16 (L2=32 and L2=64) + hybrid PSQT incremental matches refresh over game trees" {
+    const allocator = std.testing.allocator;
+    inline for (.{ @as(usize, 32), @as(usize, 64) }) |l2_w| {
+        const blob = try nnue768.buildZqbbDual16AdaptiveTestBlob(allocator, l2_w);
+        defer allocator.free(blob);
+        var fx = try Zqb9Fixture.initWith(allocator, blob);
+        defer fx.deinit();
+        try std.testing.expect(fx.state.net.?.dual_head);
+        try std.testing.expect(!fx.state.net.?.bipolar_head);
+        try std.testing.expect(fx.state.net.?.threat_psqt_shared);
+        try std.testing.expectEqual(@as(usize, 16), fx.state.net.?.l2_size);
+        try std.testing.expectEqual(l2_w, fx.state.net.?.l3_size);
+        fx.state.nnue_scale_percent = zqba_nnue_scale_percent;
+        for (zqba_walk_fens) |f| {
+            try fx.run(f, 2, true);
+            try fx.run(f, 3, false);
+        }
+    }
+}
+
+test "backend ZQBB adaptive Dual16 Bipolar SCReLU (0x508, L2=64) incremental matches refresh over game trees" {
+    const allocator = std.testing.allocator;
+    const blob = try nnue768.buildZqbbDual16BipolarTestBlob(allocator, 64);
+    defer allocator.free(blob);
+    var fx = try Zqb9Fixture.initWith(allocator, blob);
+    defer fx.deinit();
+    try std.testing.expect(fx.state.net.?.dual_head);
+    try std.testing.expect(fx.state.net.?.bipolar_head);
+    try std.testing.expect(fx.state.net.?.threat_psqt_shared);
+    try std.testing.expectEqual(@as(usize, 16), fx.state.net.?.l2_size);
+    try std.testing.expectEqual(@as(usize, 64), fx.state.net.?.l3_size);
+    fx.state.nnue_scale_percent = zqba_nnue_scale_percent;
+    for (zqba_walk_fens) |f| {
+        try fx.run(f, 2, true);
+        try fx.run(f, 3, false);
+    }
+}
+
+test "backend ZQBB PosSkip (0x708, L2=32) incremental matches refresh over game trees" {
+    const allocator = std.testing.allocator;
+    const blob = try nnue768.buildZqbbPosSkipTestBlob(allocator, 32);
+    defer allocator.free(blob);
+    var fx = try Zqb9Fixture.initWith(allocator, blob);
+    defer fx.deinit();
+    try std.testing.expect(fx.state.net.?.dual_head);
+    try std.testing.expect(!fx.state.net.?.bipolar_head);
+    try std.testing.expect(fx.state.net.?.posskip_head);
+    try std.testing.expect(fx.state.net.?.threat_psqt_shared);
+    try std.testing.expectEqual(@as(usize, 16), fx.state.net.?.l2_size);
+    try std.testing.expectEqual(@as(usize, 32), fx.state.net.?.l3_size);
+    fx.state.nnue_scale_percent = zqba_nnue_scale_percent;
+    for (zqba_walk_fens) |f| {
+        try fx.run(f, 2, true);
+        try fx.run(f, 3, false);
+    }
+}
+
+test "backend ZQBC v3 split-FT (32-KB, 8-bkt PP1 PSQT, rounded pairwise, QB=128) incremental and fuzz match refresh" {
+    const allocator = std.testing.allocator;
+    const blob = try nnue768.buildZqbcTestBlob(allocator);
+    defer allocator.free(blob);
+    var fx = try Zqb9Fixture.initWith(allocator, blob);
+    defer fx.deinit();
+    const net = fx.state.net.?;
+    try std.testing.expectEqual(@as(usize, 32), net.king_buckets);
+    try std.testing.expectEqual(@as(usize, 384), net.hidden);
+    try std.testing.expectEqual(@as(usize, 256), net.threat_hidden);
+    try std.testing.expect(net.dual_head);
+    try std.testing.expect(net.posskip_head);
+    try std.testing.expect(net.threat_psqt_shared);
+    try std.testing.expect(net.pawn_psqt_bucketed);
+    try std.testing.expect(net.rounded_pairwise);
+    fx.state.nnue_scale_percent = zqba_nnue_scale_percent;
+    for (zqba_walk_fens) |f| {
+        try fx.run(f, 2, true);
+        try fx.run(f, 3, false);
+    }
+    // Random-game fuzz: exercises 32 king buckets, d/e flip crossings, EP,
+    // castling, promotions, null moves, split-FT Block A/B lane-for-lane,
+    // and all 9 threat/pawn PSQT slots.
+    const games: usize = if (builtin.mode == .Debug) 7 else 28;
+    const depth: u8 = if (builtin.mode == .Debug) 14 else 22;
+    try std.testing.expect(try fuzzNet(allocator, blob, games, depth) > 0);
 }

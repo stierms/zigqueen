@@ -7,6 +7,39 @@ const position = @import("../core/position.zig");
 const square = @import("../core/square.zig");
 const types = @import("../core/types.zig");
 
+const NOT_FILE_A: bitboard.Bitboard = ~bitboard.FILE_A_MASK;
+const NOT_FILE_H: bitboard.Bitboard = ~(bitboard.FILE_A_MASK << 7);
+const RANK_2: bitboard.Bitboard = @as(bitboard.Bitboard, 0xFF) << 8;
+const RANK_7: bitboard.Bitboard = @as(bitboard.Bitboard, 0xFF) << 48;
+
+inline fn pawnCapturersTo(comptime side: types.Color, targets: bitboard.Bitboard) bitboard.Bitboard {
+    return if (side == .white)
+        ((targets & NOT_FILE_H) >> 7) | ((targets & NOT_FILE_A) >> 9)
+    else
+        ((targets & NOT_FILE_H) << 9) | ((targets & NOT_FILE_A) << 7);
+}
+
+inline fn appendMove(moves: *[move_mod.MAX_MOVES]move_mod.Move, count: *usize, mv: move_mod.Move) void {
+    std.debug.assert(count.* < move_mod.MAX_MOVES);
+    moves[count.*] = mv;
+    count.* += 1;
+}
+
+inline fn appendPromotions(
+    moves: *[move_mod.MAX_MOVES]move_mod.Move,
+    count: *usize,
+    from: square.Square,
+    to: square.Square,
+    is_capture: bool,
+) void {
+    const flags = if (is_capture)
+        [_]move_mod.MoveFlag{ .promo_knight_capture, .promo_bishop_capture, .promo_rook_capture, .promo_queen_capture }
+    else
+        [_]move_mod.MoveFlag{ .promo_knight, .promo_bishop, .promo_rook, .promo_queen };
+
+    inline for (flags) |flag| appendMove(moves, count, move_mod.Move.init(from, to, flag));
+}
+
 pub fn generate(pos: *const position.Position, list: *move_mod.MoveList) void {
     list.clear();
     switch (pos.side_to_move) {
@@ -16,12 +49,15 @@ pub fn generate(pos: *const position.Position, list: *move_mod.MoveList) void {
 }
 
 fn generateFor(comptime side: types.Color, pos: *const position.Position, list: *move_mod.MoveList) void {
-    generatePawnMoves(side, pos, list, false, 0);
-    generateLeaperMoves(side, pos, .knight, attacks.knightAttacksFrom, list, false, 0);
-    generateSliderMoves(side, pos, .bishop, attacks.bishopAttacksOnTheFly, list, false, 0);
-    generateSliderMoves(side, pos, .rook, attacks.rookAttacksOnTheFly, list, false, 0);
-    generateSliderMoves(side, pos, .queen, attacks.queenAttacksOnTheFly, list, false, 0);
-    generateLeaperMoves(side, pos, .king, attacks.kingAttacksFrom, list, false, 0);
+    const moves = &list.moves;
+    var count: usize = 0;
+    count = generatePawnMoves(side, pos, moves, count, false, 0);
+    count = generateLeaperMoves(side, pos, .knight, attacks.knightAttacksFrom, moves, count, false, 0);
+    count = generateSliderMoves(side, pos, .bishop, attacks.bishopAttacksOnTheFly, moves, count, false, 0);
+    count = generateSliderMoves(side, pos, .rook, attacks.rookAttacksOnTheFly, moves, count, false, 0);
+    count = generateSliderMoves(side, pos, .queen, attacks.queenAttacksOnTheFly, moves, count, false, 0);
+    count = generateLeaperMoves(side, pos, .king, attacks.kingAttacksFrom, moves, count, false, 0);
+    list.count = count;
     generateCastlingMoves(side, pos, list);
 }
 
@@ -66,18 +102,21 @@ fn generateLegalPinnedFor(
     pin_lines: *const [64]bitboard.Bitboard,
     special: anytype,
 ) void {
-    generatePawnMovesPinned(side, pos, list, enemy_king, pinned, pin_lines, special);
-    generatePieceMovesPinned(side, pos, .knight, list, enemy_king, pinned, pin_lines);
-    generatePieceMovesPinned(side, pos, .bishop, list, enemy_king, pinned, pin_lines);
-    generatePieceMovesPinned(side, pos, .rook, list, enemy_king, pinned, pin_lines);
-    generatePieceMovesPinned(side, pos, .queen, list, enemy_king, pinned, pin_lines);
-    generateLeaperMoves(side, pos, .king, attacks.kingAttacksFrom, list, true, enemy_king | king_unsafe);
+    const moves = &list.moves;
+    var count: usize = 0;
+    count = generatePawnMovesPinned(side, pos, moves, count, enemy_king, pinned, pin_lines, special);
+    count = generatePieceMovesPinned(side, pos, .knight, moves, count, enemy_king, pinned, pin_lines);
+    count = generatePieceMovesPinned(side, pos, .bishop, moves, count, enemy_king, pinned, pin_lines);
+    count = generatePieceMovesPinned(side, pos, .rook, moves, count, enemy_king, pinned, pin_lines);
+    count = generatePieceMovesPinned(side, pos, .queen, moves, count, enemy_king, pinned, pin_lines);
+    count = generateLeaperMoves(side, pos, .king, attacks.kingAttacksFrom, moves, count, true, enemy_king | king_unsafe);
+    list.count = count;
     // generateCastlingMoves emits nothing without a right of the mover; the
     // test spares its in-check query.
     const rights: u4 = @bitCast(pos.castling_rights);
     const mover_rights: u4 = if (side == .white) 0b0011 else 0b1100;
     if ((rights & mover_rights) == 0) return;
-    const before_castling = list.count;
+    const before_castling = count;
     generateCastlingMoves(side, pos, list);
     var write_index = before_castling;
     for (list.moves[before_castling..list.count]) |mv| {
@@ -102,64 +141,72 @@ inline fn pinAllowed(pinned: bitboard.Bitboard, pin_lines: *const [64]bitboard.B
 fn generatePawnMovesPinned(
     comptime side: types.Color,
     pos: *const position.Position,
-    list: *move_mod.MoveList,
+    moves: *[move_mod.MAX_MOVES]move_mod.Move,
+    start_count: usize,
     enemy_king: bitboard.Bitboard,
     pinned: bitboard.Bitboard,
     pin_lines: *const [64]bitboard.Bitboard,
     special: anytype,
-) void {
-    var pawns = pos.pieceBitboard(side, .pawn);
+) usize {
     const opponent_occ = pos.occupancyFor(side.other()) & ~enemy_king;
-    const forward_delta: i8 = if (side == .white) 1 else -1;
+    const empty = ~pos.occupied;
+    const ep = pos.en_passant;
+    const ep_mask: bitboard.Bitboard = if (ep) |ep_sq| bitboard.bit(ep_sq) else 0;
+    const push_sources = if (side == .white) (empty >> 8) else (empty << 8);
+    const active_pawns = push_sources | pawnCapturersTo(side, opponent_occ | ep_mask);
+    var pawns = pos.pieceBitboard(side, .pawn) & active_pawns;
+    if (pawns == 0) return start_count;
+
     const start_rank: u3 = if (side == .white) 1 else 6;
     const promotion_from_rank: u3 = if (side == .white) 6 else 1;
+    var count = start_count;
 
     while (pawns != 0) {
         const from = bitboard.popLsbUnchecked(&pawns);
-        const file = from.file();
+        const from_idx: u6 = @intFromEnum(from);
         const rank = from.rank();
         const allowed = pinAllowed(pinned, pin_lines, from);
 
-        const one_step_rank_i: i8 = @as(i8, @intCast(rank)) + forward_delta;
-        if (one_step_rank_i >= 0 and one_step_rank_i < 8) {
-            const one_step = square.Square.fromCoords(file, @intCast(one_step_rank_i));
-            if (!pos.isSquareOccupied(one_step)) {
-                const one_step_allowed = (allowed & bitboard.bit(one_step)) != 0;
-                if (rank == promotion_from_rank) {
-                    if (one_step_allowed) addPromotions(list, from, one_step, false);
-                } else {
-                    if (one_step_allowed) list.add(move_mod.Move.init(from, one_step, .quiet));
-                    if (rank == start_rank) {
-                        const two_step_rank_i = one_step_rank_i + forward_delta;
-                        if (two_step_rank_i >= 0 and two_step_rank_i < 8) {
-                            const two_step = square.Square.fromCoords(file, @intCast(two_step_rank_i));
-                            if (!pos.isSquareOccupied(two_step) and (allowed & bitboard.bit(two_step)) != 0) {
-                                list.add(move_mod.Move.init(from, two_step, .double_push));
-                            }
-                        }
+        // Every bit of `active_pawns` lies below rank 8 (White) or above rank 1
+        // (Black), so the single-step target is guaranteed in-bounds.
+        const one_step: square.Square = @enumFromInt(if (side == .white) from_idx + 8 else from_idx - 8);
+        const one_step_mask = bitboard.bit(one_step);
+        if ((empty & one_step_mask) != 0) {
+            const one_step_allowed = (allowed & one_step_mask) != 0;
+            if (rank == promotion_from_rank) {
+                if (one_step_allowed) appendPromotions(moves, &count, from, one_step, false);
+            } else {
+                if (one_step_allowed) appendMove(moves, &count, move_mod.Move.init(from, one_step, .quiet));
+                if (rank == start_rank) {
+                    const two_step: square.Square = @enumFromInt(if (side == .white) from_idx + 16 else from_idx - 16);
+                    const two_step_mask = bitboard.bit(two_step);
+                    if ((empty & two_step_mask) != 0 and (allowed & two_step_mask) != 0) {
+                        appendMove(moves, &count, move_mod.Move.init(from, two_step, .double_push));
                     }
                 }
             }
         }
 
-        var capture_targets = attacks.pawnAttacksFrom(side, from) & opponent_occ & allowed;
+        const pawn_attacks = attacks.pawnAttacksFrom(side, from);
+        var capture_targets = pawn_attacks & opponent_occ & allowed;
         while (capture_targets != 0) {
             const to = bitboard.popLsbUnchecked(&capture_targets);
             if (rank == promotion_from_rank) {
-                addPromotions(list, from, to, true);
+                appendPromotions(moves, &count, from, to, true);
             } else {
-                list.add(move_mod.Move.init(from, to, .capture));
+                appendMove(moves, &count, move_mod.Move.init(from, to, .capture));
             }
         }
 
-        if (pos.en_passant) |ep_square| {
-            const ep_mask = bitboard.bit(ep_square);
-            if ((attacks.pawnAttacksFrom(side, from) & ep_mask) != 0) {
-                const mv = move_mod.Move.init(from, ep_square, .en_passant);
-                if (special.allows(mv)) list.add(mv);
+        if (ep_mask != 0) {
+            @branchHint(.unlikely);
+            if ((pawn_attacks & ep_mask) != 0) {
+                const mv = move_mod.Move.init(from, ep.?, .en_passant);
+                if (special.allows(mv)) appendMove(moves, &count, mv);
             }
         }
     }
+    return count;
 }
 
 /// `generateLeaperMoves` / `generateSliderMoves` (knight, bishop, rook,
@@ -170,15 +217,19 @@ fn generatePieceMovesPinned(
     comptime side: types.Color,
     pos: *const position.Position,
     comptime piece_type: piece.PieceType,
-    list: *move_mod.MoveList,
+    moves: *[move_mod.MAX_MOVES]move_mod.Move,
+    start_count: usize,
     enemy_king: bitboard.Bitboard,
     pinned: bitboard.Bitboard,
     pin_lines: *const [64]bitboard.Bitboard,
-) void {
+) usize {
     var pieces = pos.pieceBitboard(side, piece_type);
+    if (comptime piece_type == .knight) pieces &= ~pinned;
+    if (pieces == 0) return start_count;
     const blocked = pos.occupancyFor(side) | enemy_king;
     const opp_occ = pos.occupancyFor(side.other());
     const occupied = pos.occupancy();
+    var count = start_count;
 
     while (pieces != 0) {
         const from = bitboard.popLsbUnchecked(&pieces);
@@ -189,108 +240,213 @@ fn generatePieceMovesPinned(
             .queen => attacks.queenAttacksOnTheFly(from, occupied),
             else => @compileError("pawns and kings have their own generators"),
         };
-        var targets = reach & ~blocked & pinAllowed(pinned, pin_lines, from);
+        var targets = if (comptime piece_type == .knight)
+            reach & ~blocked
+        else
+            reach & ~blocked & pinAllowed(pinned, pin_lines, from);
         while (targets != 0) {
             const to = bitboard.popLsbUnchecked(&targets);
             const flag: move_mod.MoveFlag = if ((opp_occ & bitboard.bit(to)) != 0) .capture else .quiet;
-            list.add(move_mod.Move.init(from, to, flag));
+            appendMove(moves, &count, move_mod.Move.init(from, to, flag));
         }
     }
+    return count;
 }
 
-/// Candidate generation for a side IN CHECK (perf push 2026-10-08). `allow`
-/// holds the squares a non-king move must land on to possibly resolve the
-/// check: the single checker plus the squares between it and the king, or 0
-/// under double check (see legal.evasionTargets). A pseudo-legal non-king move
-/// that is not en passant and lands outside `allow` leaves the checker
-/// attacking the king, so the legality filter rejects it; masking the target
-/// sets deletes exactly such moves at the source. King moves and en passant
-/// are emitted unmasked, castling is never generated in check, and the caller
-/// still runs the full legality filter over what is emitted, so the filtered
-/// list (content AND order) is identical to generate-then-filter.
-pub fn generateEvasionCandidates(pos: *const position.Position, list: *move_mod.MoveList, allow: bitboard.Bitboard) void {
+/// Legality-FUSED evasion generation for a side IN CHECK (single or double
+/// check, with `checkers != 0`).
+/// - Under single check, `allow` holds the sole checker plus the squares
+///   strictly between it and the king (with `enemy_king` masked out). Any
+///   unpinned non-king non-en-passant move landing on `allow` captures or
+///   blocks the sole checker without exposing another line, so it is legal;
+///   any pinned piece cannot simultaneously stay on its pin ray and resolve a
+///   check on a distinct ray, so `~pinned` drops all pinned non-king pieces at
+///   the source.
+/// - Under double check (`allow == 0`), all non-king piece loops are skipped
+///   (only rare en passant is checked via `filter.epAllows`).
+/// - King evasions test `filter.kingSafe(to)` directly on `occupied & ~king`,
+///   and en passant tests `filter.epAllows(mv)`.
+/// Content and emission order are identical to `generate` + `filterGeneral`.
+pub fn generateLegalEvasions(
+    pos: *const position.Position,
+    list: *move_mod.MoveList,
+    allow: bitboard.Bitboard,
+    pinned: bitboard.Bitboard,
+    enemy_king: bitboard.Bitboard,
+    filter: anytype,
+) void {
     list.clear();
     switch (pos.side_to_move) {
-        .white => generateEvasionCandidatesFor(.white, pos, list, allow),
-        .black => generateEvasionCandidatesFor(.black, pos, list, allow),
+        .white => generateLegalEvasionsFor(.white, pos, list, allow, pinned, enemy_king, filter),
+        .black => generateLegalEvasionsFor(.black, pos, list, allow, pinned, enemy_king, filter),
     }
 }
 
-fn generateEvasionCandidatesFor(
+fn generateLegalEvasionsFor(
     comptime side: types.Color,
     pos: *const position.Position,
     list: *move_mod.MoveList,
     allow: bitboard.Bitboard,
+    pinned: bitboard.Bitboard,
+    enemy_king: bitboard.Bitboard,
+    filter: anytype,
 ) void {
-    generatePawnEvasionCandidates(side, pos, list, allow);
-    // masked=true: targets & ~(own | ~allow) == targets & ~own & allow.
-    generateLeaperMoves(side, pos, .knight, attacks.knightAttacksFrom, list, true, ~allow);
-    generateSliderMoves(side, pos, .bishop, attacks.bishopAttacksOnTheFly, list, true, ~allow);
-    generateSliderMoves(side, pos, .rook, attacks.rookAttacksOnTheFly, list, true, ~allow);
-    generateSliderMoves(side, pos, .queen, attacks.queenAttacksOnTheFly, list, true, ~allow);
-    generateLeaperMoves(side, pos, .king, attacks.kingAttacksFrom, list, false, 0);
-    // No castling: generateCastlingMoves emits nothing while in check.
+    const moves = &list.moves;
+    var count: usize = 0;
+    const own_occ = pos.occupancyFor(side);
+    const opp_occ = pos.occupancyFor(side.other());
+
+    if (allow != 0) {
+        count = generateLegalPawnEvasions(side, pos, moves, count, allow, pinned, enemy_king, filter);
+        const occupied = pos.occupancy();
+        const blocked = own_occ | ~allow;
+        count = generateUnpinnedPieceEvasions(side, pos, .knight, moves, count, pinned, blocked, opp_occ, occupied);
+        count = generateUnpinnedPieceEvasions(side, pos, .bishop, moves, count, pinned, blocked, opp_occ, occupied);
+        count = generateUnpinnedPieceEvasions(side, pos, .rook, moves, count, pinned, blocked, opp_occ, occupied);
+        count = generateUnpinnedPieceEvasions(side, pos, .queen, moves, count, pinned, blocked, opp_occ, occupied);
+    } else if (pos.en_passant) |ep_sq| {
+        @branchHint(.cold);
+        var ep_pawns = pos.pieceBitboard(side, .pawn) & pawnCapturersTo(side, bitboard.bit(ep_sq));
+        while (ep_pawns != 0) {
+            const from = bitboard.popLsbUnchecked(&ep_pawns);
+            const mv = move_mod.Move.init(from, ep_sq, .en_passant);
+            if (filter.epAllows(mv)) appendMove(moves, &count, mv);
+        }
+    }
+
+    var kings = pos.pieceBitboard(side, .king);
+    const king_blocked = own_occ | enemy_king;
+    while (kings != 0) {
+        const from = bitboard.popLsbUnchecked(&kings);
+        var targets = attacks.kingAttacksFrom(from) & ~king_blocked;
+        while (targets != 0) {
+            const to = bitboard.popLsbUnchecked(&targets);
+            if (!filter.kingSafe(to)) continue;
+            const flag: move_mod.MoveFlag = if ((opp_occ & bitboard.bit(to)) != 0) .capture else .quiet;
+            appendMove(moves, &count, move_mod.Move.init(from, to, flag));
+        }
+    }
+    list.count = count;
+    // No castling: castling is never legal while in check.
 }
 
-/// `generatePawnMoves` (unmasked form) with every push, double push,
-/// promotion and capture target intersected with `allow`; en passant is kept
-/// unmasked (its captured pawn is not on `to`). Same per-pawn emission order.
-fn generatePawnEvasionCandidates(
+fn generateUnpinnedPieceEvasions(
     comptime side: types.Color,
     pos: *const position.Position,
-    list: *move_mod.MoveList,
+    comptime piece_type: piece.PieceType,
+    moves: *[move_mod.MAX_MOVES]move_mod.Move,
+    start_count: usize,
+    pinned: bitboard.Bitboard,
+    blocked: bitboard.Bitboard,
+    opp_occ: bitboard.Bitboard,
+    occupied: bitboard.Bitboard,
+) usize {
+    var pieces = pos.pieceBitboard(side, piece_type) & ~pinned;
+    if (pieces == 0) return start_count;
+    var count = start_count;
+    while (pieces != 0) {
+        const from = bitboard.popLsbUnchecked(&pieces);
+        const reach = switch (piece_type) {
+            .knight => attacks.knightAttacksFrom(from),
+            .bishop => attacks.bishopAttacksOnTheFly(from, occupied),
+            .rook => attacks.rookAttacksOnTheFly(from, occupied),
+            .queen => attacks.queenAttacksOnTheFly(from, occupied),
+            else => @compileError("pawns and kings have their own generators"),
+        };
+        var targets = reach & ~blocked;
+        while (targets != 0) {
+            const to = bitboard.popLsbUnchecked(&targets);
+            const flag: move_mod.MoveFlag = if ((opp_occ & bitboard.bit(to)) != 0) .capture else .quiet;
+            appendMove(moves, &count, move_mod.Move.init(from, to, flag));
+        }
+    }
+    return count;
+}
+
+/// Legal pawn evasions under single check: unpinned pushes/double-pushes/captures
+/// landing on `allow`, plus en passant verified by `filter.epAllows`. Exact same
+/// per-pawn emission order as `generatePawnMoves`.
+fn generateLegalPawnEvasions(
+    comptime side: types.Color,
+    pos: *const position.Position,
+    moves: *[move_mod.MAX_MOVES]move_mod.Move,
+    start_count: usize,
     allow: bitboard.Bitboard,
-) void {
-    var pawns = pos.pieceBitboard(side, .pawn);
-    const opponent_occ = pos.occupancyFor(side.other());
-    const forward_delta: i8 = if (side == .white) 1 else -1;
+    pinned: bitboard.Bitboard,
+    enemy_king: bitboard.Bitboard,
+    filter: anytype,
+) usize {
+    const opponent_occ = pos.occupancyFor(side.other()) & ~enemy_king;
+    const empty = ~pos.occupied;
+    const empty_allow = empty & allow;
+    const ep = pos.en_passant;
+    const ep_mask: bitboard.Bitboard = if (ep) |ep_sq| bitboard.bit(ep_sq) else 0;
+    const single_push_sources = if (side == .white) (empty_allow >> 8) else (empty_allow << 8);
+    const double_push_sources = if (side == .white)
+        (RANK_2 & (empty >> 8) & (empty_allow >> 16))
+    else
+        (RANK_7 & (empty << 8) & (empty_allow << 16));
+    const cap_sources = pawnCapturersTo(side, opponent_occ & allow);
+    const ep_sources = if (ep_mask != 0) pawnCapturersTo(side, ep_mask) else 0;
+    var pawns = pos.pieceBitboard(side, .pawn) & (((single_push_sources | double_push_sources | cap_sources) & ~pinned) | ep_sources);
+    if (pawns == 0) return start_count;
+
     const start_rank: u3 = if (side == .white) 1 else 6;
     const promotion_from_rank: u3 = if (side == .white) 6 else 1;
+    var count = start_count;
 
     while (pawns != 0) {
         const from = bitboard.popLsbUnchecked(&pawns);
-        const file = from.file();
+        const from_idx: u6 = @intFromEnum(from);
         const rank = from.rank();
+        const unpinned = (bitboard.bit(from) & pinned) == 0;
 
-        const one_step_rank_i: i8 = @as(i8, @intCast(rank)) + forward_delta;
-        if (one_step_rank_i >= 0 and one_step_rank_i < 8) {
-            const one_step = square.Square.fromCoords(file, @intCast(one_step_rank_i));
-            if (!pos.isSquareOccupied(one_step)) {
-                const one_step_allowed = (allow & bitboard.bit(one_step)) != 0;
+        if (unpinned) {
+            const one_step: square.Square = @enumFromInt(if (side == .white) from_idx + 8 else from_idx - 8);
+            const one_step_mask = bitboard.bit(one_step);
+            if ((empty & one_step_mask) != 0) {
+                const one_step_allowed = (allow & one_step_mask) != 0;
                 if (rank == promotion_from_rank) {
-                    if (one_step_allowed) addPromotions(list, from, one_step, false);
+                    if (one_step_allowed) appendPromotions(moves, &count, from, one_step, false);
                 } else {
-                    if (one_step_allowed) list.add(move_mod.Move.init(from, one_step, .quiet));
+                    if (one_step_allowed) appendMove(moves, &count, move_mod.Move.init(from, one_step, .quiet));
                     if (rank == start_rank) {
-                        const two_step_rank_i = one_step_rank_i + forward_delta;
-                        if (two_step_rank_i >= 0 and two_step_rank_i < 8) {
-                            const two_step = square.Square.fromCoords(file, @intCast(two_step_rank_i));
-                            if (!pos.isSquareOccupied(two_step) and (allow & bitboard.bit(two_step)) != 0) {
-                                list.add(move_mod.Move.init(from, two_step, .double_push));
-                            }
+                        const two_step: square.Square = @enumFromInt(if (side == .white) from_idx + 16 else from_idx - 16);
+                        const two_step_mask = bitboard.bit(two_step);
+                        if ((empty & two_step_mask) != 0 and (allow & two_step_mask) != 0) {
+                            appendMove(moves, &count, move_mod.Move.init(from, two_step, .double_push));
                         }
                     }
                 }
             }
-        }
 
-        var capture_targets = attacks.pawnAttacksFrom(side, from) & opponent_occ & allow;
-        while (capture_targets != 0) {
-            const to = bitboard.popLsbUnchecked(&capture_targets);
-            if (rank == promotion_from_rank) {
-                addPromotions(list, from, to, true);
-            } else {
-                list.add(move_mod.Move.init(from, to, .capture));
+            const pawn_attacks = attacks.pawnAttacksFrom(side, from);
+            var capture_targets = pawn_attacks & opponent_occ & allow;
+            while (capture_targets != 0) {
+                const to = bitboard.popLsbUnchecked(&capture_targets);
+                if (rank == promotion_from_rank) {
+                    appendPromotions(moves, &count, from, to, true);
+                } else {
+                    appendMove(moves, &count, move_mod.Move.init(from, to, .capture));
+                }
             }
-        }
 
-        if (pos.en_passant) |ep_square| {
-            const ep_mask = bitboard.bit(ep_square);
-            if ((attacks.pawnAttacksFrom(side, from) & ep_mask) != 0) {
-                list.add(move_mod.Move.init(from, ep_square, .en_passant));
+            if (ep_mask != 0) {
+                @branchHint(.unlikely);
+                if ((pawn_attacks & ep_mask) != 0) {
+                    const mv = move_mod.Move.init(from, ep.?, .en_passant);
+                    if (filter.epAllows(mv)) appendMove(moves, &count, mv);
+                }
+            }
+        } else if (ep_mask != 0) {
+            const pawn_attacks = attacks.pawnAttacksFrom(side, from);
+            if ((pawn_attacks & ep_mask) != 0) {
+                const mv = move_mod.Move.init(from, ep.?, .en_passant);
+                if (filter.epAllows(mv)) appendMove(moves, &count, mv);
             }
         }
     }
+    return count;
 }
 
 pub fn generateTactical(pos: *const position.Position, list: *move_mod.MoveList) void {
@@ -302,126 +458,134 @@ pub fn generateTactical(pos: *const position.Position, list: *move_mod.MoveList)
 }
 
 fn generateTacticalFor(comptime side: types.Color, pos: *const position.Position, list: *move_mod.MoveList) void {
-    generateTacticalPawnMoves(side, pos, list, false, 0);
-    generateTacticalLeaperMoves(side, pos, .knight, attacks.knightAttacksFrom, list, false, 0);
-    generateTacticalSliderMoves(side, pos, .bishop, attacks.bishopAttacksOnTheFly, list, false, 0);
-    generateTacticalSliderMoves(side, pos, .rook, attacks.rookAttacksOnTheFly, list, false, 0);
-    generateTacticalSliderMoves(side, pos, .queen, attacks.queenAttacksOnTheFly, list, false, 0);
-    generateTacticalLeaperMoves(side, pos, .king, attacks.kingAttacksFrom, list, false, 0);
+    const moves = &list.moves;
+    var count: usize = 0;
+    count = generateTacticalPawnMoves(side, pos, moves, count, false, 0);
+    count = generateTacticalLeaperMoves(side, pos, .knight, attacks.knightAttacksFrom, moves, count, false, 0);
+    count = generateTacticalSliderMoves(side, pos, .bishop, attacks.bishopAttacksOnTheFly, moves, count, false, 0);
+    count = generateTacticalSliderMoves(side, pos, .rook, attacks.rookAttacksOnTheFly, moves, count, false, 0);
+    count = generateTacticalSliderMoves(side, pos, .queen, attacks.queenAttacksOnTheFly, moves, count, false, 0);
+    count = generateTacticalLeaperMoves(side, pos, .king, attacks.kingAttacksFrom, moves, count, false, 0);
+    list.count = count;
 }
 
 fn generatePawnMoves(
     comptime side: types.Color,
     pos: *const position.Position,
-    list: *move_mod.MoveList,
+    moves: *[move_mod.MAX_MOVES]move_mod.Move,
+    start_count: usize,
     comptime masked: bool,
     forbidden: bitboard.Bitboard,
-) void {
-    var pawns = pos.pieceBitboard(side, .pawn);
-    const opponent_occ = pos.occupancyFor(side.other());
-    const forward_delta: i8 = if (side == .white) 1 else -1;
+) usize {
+    const opponent_occ = if (masked) pos.occupancyFor(side.other()) & ~forbidden else pos.occupancyFor(side.other());
+    const empty = ~pos.occupied;
+    const ep = if (!masked) pos.en_passant else null;
+    const ep_mask: bitboard.Bitboard = if (ep) |ep_sq| bitboard.bit(ep_sq) else 0;
+    const push_sources = if (side == .white) (empty >> 8) else (empty << 8);
+    const active_pawns = push_sources | pawnCapturersTo(side, opponent_occ | ep_mask);
+    var pawns = pos.pieceBitboard(side, .pawn) & active_pawns;
+    if (pawns == 0) return start_count;
+
     const start_rank: u3 = if (side == .white) 1 else 6;
     const promotion_from_rank: u3 = if (side == .white) 6 else 1;
+    var count = start_count;
 
     while (pawns != 0) {
         const from = bitboard.popLsbUnchecked(&pawns);
-        const file = from.file();
+        const from_idx: u6 = @intFromEnum(from);
         const rank = from.rank();
 
-        const one_step_rank_i: i8 = @as(i8, @intCast(rank)) + forward_delta;
-        if (one_step_rank_i >= 0 and one_step_rank_i < 8) {
-            const one_step = square.Square.fromCoords(file, @intCast(one_step_rank_i));
-            if (!pos.isSquareOccupied(one_step)) {
-                if (rank == promotion_from_rank) {
-                    addPromotions(list, from, one_step, false);
-                } else {
-                    list.add(move_mod.Move.init(from, one_step, .quiet));
-                    if (rank == start_rank) {
-                        const two_step_rank_i = one_step_rank_i + forward_delta;
-                        if (two_step_rank_i >= 0 and two_step_rank_i < 8) {
-                            const two_step = square.Square.fromCoords(file, @intCast(two_step_rank_i));
-                            if (!pos.isSquareOccupied(two_step)) {
-                                list.add(move_mod.Move.init(from, two_step, .double_push));
-                            }
-                        }
+        const one_step: square.Square = @enumFromInt(if (side == .white) from_idx + 8 else from_idx - 8);
+        if ((empty & bitboard.bit(one_step)) != 0) {
+            if (rank == promotion_from_rank) {
+                appendPromotions(moves, &count, from, one_step, false);
+            } else {
+                appendMove(moves, &count, move_mod.Move.init(from, one_step, .quiet));
+                if (rank == start_rank) {
+                    const two_step: square.Square = @enumFromInt(if (side == .white) from_idx + 16 else from_idx - 16);
+                    if ((empty & bitboard.bit(two_step)) != 0) {
+                        appendMove(moves, &count, move_mod.Move.init(from, two_step, .double_push));
                     }
                 }
             }
         }
 
-        var capture_targets = attacks.pawnAttacksFrom(side, from) & opponent_occ;
-        if (masked) capture_targets &= ~forbidden;
+        const pawn_attacks = attacks.pawnAttacksFrom(side, from);
+        var capture_targets = pawn_attacks & opponent_occ;
         while (capture_targets != 0) {
             const to = bitboard.popLsbUnchecked(&capture_targets);
             if (rank == promotion_from_rank) {
-                addPromotions(list, from, to, true);
+                appendPromotions(moves, &count, from, to, true);
             } else {
-                list.add(move_mod.Move.init(from, to, .capture));
+                appendMove(moves, &count, move_mod.Move.init(from, to, .capture));
             }
         }
 
         // The fused caller guarantees that no pawn of the side to move attacks
         // `pos.en_passant` (legal.canFuseLegality), so on that path this block
         // emits nothing.
-        if (!masked) {
-            if (pos.en_passant) |ep_square| {
-                const ep_mask = bitboard.bit(ep_square);
-                if ((attacks.pawnAttacksFrom(side, from) & ep_mask) != 0) {
-                    list.add(move_mod.Move.init(from, ep_square, .en_passant));
-                }
+        if (!masked and ep_mask != 0) {
+            @branchHint(.unlikely);
+            if ((pawn_attacks & ep_mask) != 0) {
+                appendMove(moves, &count, move_mod.Move.init(from, ep.?, .en_passant));
             }
         }
     }
+    return count;
 }
 
 fn generateTacticalPawnMoves(
     comptime side: types.Color,
     pos: *const position.Position,
-    list: *move_mod.MoveList,
+    moves: *[move_mod.MAX_MOVES]move_mod.Move,
+    start_count: usize,
     comptime masked: bool,
     forbidden: bitboard.Bitboard,
-) void {
-    var pawns = pos.pieceBitboard(side, .pawn);
-    const opponent_occ = pos.occupancyFor(side.other());
-    const forward_delta: i8 = if (side == .white) 1 else -1;
+) usize {
+    const opponent_occ = if (masked) pos.occupancyFor(side.other()) & ~forbidden else pos.occupancyFor(side.other());
+    const empty = ~pos.occupied;
+    const ep = if (!masked) pos.en_passant else null;
+    const ep_mask: bitboard.Bitboard = if (ep) |ep_sq| bitboard.bit(ep_sq) else 0;
+    const promo_push_sources = if (side == .white) ((empty >> 8) & RANK_7) else ((empty << 8) & RANK_2);
+    const active_pawns = promo_push_sources | pawnCapturersTo(side, opponent_occ | ep_mask);
+    var pawns = pos.pieceBitboard(side, .pawn) & active_pawns;
+    if (pawns == 0) return start_count;
+
     const promotion_from_rank: u3 = if (side == .white) 6 else 1;
+    var count = start_count;
 
     while (pawns != 0) {
         const from = bitboard.popLsbUnchecked(&pawns);
-        const file = from.file();
+        const from_idx: u6 = @intFromEnum(from);
         const rank = from.rank();
 
         if (rank == promotion_from_rank) {
-            const one_step_rank_i: i8 = @as(i8, @intCast(rank)) + forward_delta;
-            if (one_step_rank_i >= 0 and one_step_rank_i < 8) {
-                const one_step = square.Square.fromCoords(file, @intCast(one_step_rank_i));
-                if (!pos.isSquareOccupied(one_step)) addPromotions(list, from, one_step, false);
-            }
+            const one_step: square.Square = @enumFromInt(if (side == .white) from_idx + 8 else from_idx - 8);
+            if ((empty & bitboard.bit(one_step)) != 0) appendPromotions(moves, &count, from, one_step, false);
         }
 
-        var capture_targets = attacks.pawnAttacksFrom(side, from) & opponent_occ;
-        if (masked) capture_targets &= ~forbidden;
+        const pawn_attacks = attacks.pawnAttacksFrom(side, from);
+        var capture_targets = pawn_attacks & opponent_occ;
         while (capture_targets != 0) {
             const to = bitboard.popLsbUnchecked(&capture_targets);
             if (rank == promotion_from_rank) {
-                addPromotions(list, from, to, true);
+                appendPromotions(moves, &count, from, to, true);
             } else {
-                list.add(move_mod.Move.init(from, to, .capture));
+                appendMove(moves, &count, move_mod.Move.init(from, to, .capture));
             }
         }
 
         // The fused caller guarantees that no pawn of the side to move attacks
         // `pos.en_passant` (legal.canFuseLegality), so on that path this block
         // emits nothing.
-        if (!masked) {
-            if (pos.en_passant) |ep_square| {
-                const ep_mask = bitboard.bit(ep_square);
-                if ((attacks.pawnAttacksFrom(side, from) & ep_mask) != 0) {
-                    list.add(move_mod.Move.init(from, ep_square, .en_passant));
-                }
+        if (!masked and ep_mask != 0) {
+            @branchHint(.unlikely);
+            if ((pawn_attacks & ep_mask) != 0) {
+                appendMove(moves, &count, move_mod.Move.init(from, ep.?, .en_passant));
             }
         }
     }
+    return count;
 }
 
 /// Pseudo-legal QUIET moves that give DIRECT check to the enemy king. No
@@ -443,77 +607,94 @@ fn generateQuietChecksFor(comptime side: types.Color, pos: *const position.Posit
     const ksq = bitboard.popLsb(&king_bb) orelse return;
     const occ = pos.occupied;
     const empty = ~occ;
+    const moves = &list.moves;
+    var count: usize = 0;
 
     // Squares from which each piece type delivers check under CURRENT occupancy.
     // Filling `to` never blocks its own ray and emptying `from` only opens lines,
     // so every generated move checks; see the doc comment for the rare misses.
-    const knight_checks = attacks.knightAttacksFrom(ksq) & empty;
-    const bishop_checks = attacks.bishopAttacksOnTheFly(ksq, occ) & empty;
-    const rook_checks = attacks.rookAttacksOnTheFly(ksq, occ) & empty;
-    const pawn_checks = attacks.pawnAttacksFrom(enemy, ksq) & empty;
-
     var knights = pos.pieceBitboard(side, .knight);
-    while (knights != 0) {
-        const from = bitboard.popLsbUnchecked(&knights);
-        var targets = attacks.knightAttacksFrom(from) & knight_checks;
-        while (targets != 0) {
-            const to = bitboard.popLsbUnchecked(&targets);
-            list.add(move_mod.Move.init(from, to, .quiet));
+    if (knights != 0) {
+        const knight_checks = attacks.knightAttacksFrom(ksq) & empty;
+        if (knight_checks != 0) {
+            while (knights != 0) {
+                const from = bitboard.popLsbUnchecked(&knights);
+                var targets = attacks.knightAttacksFrom(from) & knight_checks;
+                while (targets != 0) {
+                    const to = bitboard.popLsbUnchecked(&targets);
+                    appendMove(moves, &count, move_mod.Move.init(from, to, .quiet));
+                }
+            }
         }
     }
+
     var bishops = pos.pieceBitboard(side, .bishop);
-    while (bishops != 0) {
-        const from = bitboard.popLsbUnchecked(&bishops);
-        var targets = attacks.bishopAttacksOnTheFly(from, occ) & bishop_checks;
-        while (targets != 0) {
-            const to = bitboard.popLsbUnchecked(&targets);
-            list.add(move_mod.Move.init(from, to, .quiet));
-        }
-    }
     var rooks = pos.pieceBitboard(side, .rook);
-    while (rooks != 0) {
-        const from = bitboard.popLsbUnchecked(&rooks);
-        var targets = attacks.rookAttacksOnTheFly(from, occ) & rook_checks;
-        while (targets != 0) {
-            const to = bitboard.popLsbUnchecked(&targets);
-            list.add(move_mod.Move.init(from, to, .quiet));
+    var queens = pos.pieceBitboard(side, .queen);
+    const bishop_checks = if ((bishops | queens) != 0) attacks.bishopAttacksOnTheFly(ksq, occ) & empty else 0;
+    const rook_checks = if ((rooks | queens) != 0) attacks.rookAttacksOnTheFly(ksq, occ) & empty else 0;
+
+    if (bishops != 0 and bishop_checks != 0) {
+        while (bishops != 0) {
+            const from = bitboard.popLsbUnchecked(&bishops);
+            var targets = attacks.bishopAttacksOnTheFly(from, occ) & bishop_checks;
+            while (targets != 0) {
+                const to = bitboard.popLsbUnchecked(&targets);
+                appendMove(moves, &count, move_mod.Move.init(from, to, .quiet));
+            }
         }
     }
-    var queens = pos.pieceBitboard(side, .queen);
-    while (queens != 0) {
-        const from = bitboard.popLsbUnchecked(&queens);
-        const from_attacks = attacks.bishopAttacksOnTheFly(from, occ) | attacks.rookAttacksOnTheFly(from, occ);
-        var targets = from_attacks & (bishop_checks | rook_checks);
-        while (targets != 0) {
-            const to = bitboard.popLsbUnchecked(&targets);
-            list.add(move_mod.Move.init(from, to, .quiet));
+    if (rooks != 0 and rook_checks != 0) {
+        while (rooks != 0) {
+            const from = bitboard.popLsbUnchecked(&rooks);
+            var targets = attacks.rookAttacksOnTheFly(from, occ) & rook_checks;
+            while (targets != 0) {
+                const to = bitboard.popLsbUnchecked(&targets);
+                appendMove(moves, &count, move_mod.Move.init(from, to, .quiet));
+            }
+        }
+    }
+    const queen_checks = bishop_checks | rook_checks;
+    if (queens != 0 and queen_checks != 0) {
+        while (queens != 0) {
+            const from = bitboard.popLsbUnchecked(&queens);
+            const from_attacks = attacks.bishopAttacksOnTheFly(from, occ) | attacks.rookAttacksOnTheFly(from, occ);
+            var targets = from_attacks & queen_checks;
+            while (targets != 0) {
+                const to = bitboard.popLsbUnchecked(&targets);
+                appendMove(moves, &count, move_mod.Move.init(from, to, .quiet));
+            }
         }
     }
 
     // Pawn pushes landing on a checking square. A checking landing square is
     // never on the promotion rank (the king would have to stand off-board), so
     // these are always plain pushes.
-    const forward_delta: i8 = if (side == .white) 1 else -1;
-    const start_rank: i8 = if (side == .white) 1 else 6;
     const my_pawns = pos.pieceBitboard(side, .pawn);
-    var pawn_targets = pawn_checks;
-    while (pawn_targets != 0) {
-        const to = bitboard.popLsbUnchecked(&pawn_targets);
-        const from_rank_i: i8 = @as(i8, @intCast(to.rank())) - forward_delta;
-        if (from_rank_i < 0 or from_rank_i > 7) continue;
-        const from_sq = square.Square.fromCoords(to.file(), @intCast(from_rank_i));
-        if ((my_pawns & bitboard.bit(from_sq)) != 0) {
-            list.add(move_mod.Move.init(from_sq, to, .quiet));
-            continue;
-        }
-        const dbl_from_rank_i = from_rank_i - forward_delta;
-        if (dbl_from_rank_i == start_rank and !pos.isSquareOccupied(from_sq)) {
-            const dbl_from = square.Square.fromCoords(to.file(), @intCast(dbl_from_rank_i));
-            if ((my_pawns & bitboard.bit(dbl_from)) != 0) {
-                list.add(move_mod.Move.init(dbl_from, to, .double_push));
+    if (my_pawns != 0) {
+        const forward_delta: i8 = if (side == .white) 1 else -1;
+        const start_rank: i8 = if (side == .white) 1 else 6;
+        var pawn_targets = attacks.pawnAttacksFrom(enemy, ksq) & empty;
+        while (pawn_targets != 0) {
+            const to = bitboard.popLsbUnchecked(&pawn_targets);
+            const from_rank_i: i8 = @as(i8, @intCast(to.rank())) - forward_delta;
+            if (from_rank_i < 0 or from_rank_i > 7) continue;
+            const from_sq = square.Square.fromCoords(to.file(), @intCast(from_rank_i));
+            const from_mask = bitboard.bit(from_sq);
+            if ((my_pawns & from_mask) != 0) {
+                appendMove(moves, &count, move_mod.Move.init(from_sq, to, .quiet));
+                continue;
+            }
+            const dbl_from_rank_i = from_rank_i - forward_delta;
+            if (dbl_from_rank_i == start_rank and (empty & from_mask) != 0) {
+                const dbl_from = square.Square.fromCoords(to.file(), @intCast(dbl_from_rank_i));
+                if ((my_pawns & bitboard.bit(dbl_from)) != 0) {
+                    appendMove(moves, &count, move_mod.Move.init(dbl_from, to, .double_push));
+                }
             }
         }
     }
+    list.count = count;
 }
 
 fn generateLeaperMoves(
@@ -521,13 +702,16 @@ fn generateLeaperMoves(
     pos: *const position.Position,
     comptime piece_type: piece.PieceType,
     comptime attack_fn: fn (square.Square) bitboard.Bitboard,
-    list: *move_mod.MoveList,
+    moves: *[move_mod.MAX_MOVES]move_mod.Move,
+    start_count: usize,
     comptime masked: bool,
     forbidden: bitboard.Bitboard,
-) void {
+) usize {
     var pieces = pos.pieceBitboard(side, piece_type);
+    if (pieces == 0) return start_count;
     const blocked = if (masked) pos.occupancyFor(side) | forbidden else pos.occupancyFor(side);
     const opp_occ = pos.occupancyFor(side.other());
+    var count = start_count;
 
     while (pieces != 0) {
         const from = bitboard.popLsbUnchecked(&pieces);
@@ -535,9 +719,10 @@ fn generateLeaperMoves(
         while (targets != 0) {
             const to = bitboard.popLsbUnchecked(&targets);
             const flag: move_mod.MoveFlag = if ((opp_occ & bitboard.bit(to)) != 0) .capture else .quiet;
-            list.add(move_mod.Move.init(from, to, flag));
+            appendMove(moves, &count, move_mod.Move.init(from, to, flag));
         }
     }
+    return count;
 }
 
 fn generateTacticalLeaperMoves(
@@ -545,21 +730,25 @@ fn generateTacticalLeaperMoves(
     pos: *const position.Position,
     comptime piece_type: piece.PieceType,
     comptime attack_fn: fn (square.Square) bitboard.Bitboard,
-    list: *move_mod.MoveList,
+    moves: *[move_mod.MAX_MOVES]move_mod.Move,
+    start_count: usize,
     comptime masked: bool,
     forbidden: bitboard.Bitboard,
-) void {
+) usize {
     var pieces = pos.pieceBitboard(side, piece_type);
+    if (pieces == 0) return start_count;
     const opp_occ = if (masked) pos.occupancyFor(side.other()) & ~forbidden else pos.occupancyFor(side.other());
+    var count = start_count;
 
     while (pieces != 0) {
         const from = bitboard.popLsbUnchecked(&pieces);
         var targets = attack_fn(from) & opp_occ;
         while (targets != 0) {
             const to = bitboard.popLsbUnchecked(&targets);
-            list.add(move_mod.Move.init(from, to, .capture));
+            appendMove(moves, &count, move_mod.Move.init(from, to, .capture));
         }
     }
+    return count;
 }
 
 fn generateSliderMoves(
@@ -567,14 +756,17 @@ fn generateSliderMoves(
     pos: *const position.Position,
     comptime piece_type: piece.PieceType,
     comptime attack_fn: fn (square.Square, bitboard.Bitboard) bitboard.Bitboard,
-    list: *move_mod.MoveList,
+    moves: *[move_mod.MAX_MOVES]move_mod.Move,
+    start_count: usize,
     comptime masked: bool,
     forbidden: bitboard.Bitboard,
-) void {
+) usize {
     var pieces = pos.pieceBitboard(side, piece_type);
+    if (pieces == 0) return start_count;
     const blocked = if (masked) pos.occupancyFor(side) | forbidden else pos.occupancyFor(side);
     const opp_occ = pos.occupancyFor(side.other());
     const occupied = pos.occupancy();
+    var count = start_count;
 
     while (pieces != 0) {
         const from = bitboard.popLsbUnchecked(&pieces);
@@ -582,9 +774,10 @@ fn generateSliderMoves(
         while (targets != 0) {
             const to = bitboard.popLsbUnchecked(&targets);
             const flag: move_mod.MoveFlag = if ((opp_occ & bitboard.bit(to)) != 0) .capture else .quiet;
-            list.add(move_mod.Move.init(from, to, flag));
+            appendMove(moves, &count, move_mod.Move.init(from, to, flag));
         }
     }
+    return count;
 }
 
 fn generateTacticalSliderMoves(
@@ -592,22 +785,26 @@ fn generateTacticalSliderMoves(
     pos: *const position.Position,
     comptime piece_type: piece.PieceType,
     comptime attack_fn: fn (square.Square, bitboard.Bitboard) bitboard.Bitboard,
-    list: *move_mod.MoveList,
+    moves: *[move_mod.MAX_MOVES]move_mod.Move,
+    start_count: usize,
     comptime masked: bool,
     forbidden: bitboard.Bitboard,
-) void {
+) usize {
     var pieces = pos.pieceBitboard(side, piece_type);
+    if (pieces == 0) return start_count;
     const opp_occ = if (masked) pos.occupancyFor(side.other()) & ~forbidden else pos.occupancyFor(side.other());
     const occupied = pos.occupancy();
+    var count = start_count;
 
     while (pieces != 0) {
         const from = bitboard.popLsbUnchecked(&pieces);
         var targets = attack_fn(from, occupied) & opp_occ;
         while (targets != 0) {
             const to = bitboard.popLsbUnchecked(&targets);
-            list.add(move_mod.Move.init(from, to, .capture));
+            appendMove(moves, &count, move_mod.Move.init(from, to, .capture));
         }
     }
+    return count;
 }
 
 fn generateCastlingMoves(comptime side: types.Color, pos: *const position.Position, list: *move_mod.MoveList) void {
@@ -656,15 +853,6 @@ fn generateCastlingMoves(comptime side: types.Color, pos: *const position.Positi
             }
         }
     }
-}
-
-fn addPromotions(list: *move_mod.MoveList, from: square.Square, to: square.Square, is_capture: bool) void {
-    const flags = if (is_capture)
-        [_]move_mod.MoveFlag{ .promo_knight_capture, .promo_bishop_capture, .promo_rook_capture, .promo_queen_capture }
-    else
-        [_]move_mod.MoveFlag{ .promo_knight, .promo_bishop, .promo_rook, .promo_queen };
-
-    inline for (flags) |flag| list.add(move_mod.Move.init(from, to, flag));
 }
 
 test "start position has 20 pseudo legal moves" {

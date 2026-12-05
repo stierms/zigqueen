@@ -64,7 +64,10 @@ fn parseWithHash(fen: []const u8, comptime compute_hash: bool) FenError!position
         return error.InvalidKingCount;
     }
 
-    if (compute_hash) pos.zobrist_key = zobrist.hashPosition(&pos);
+    // A target no legal capture can use is dropped as after a double push
+    // (make_unmake.dropIllegalEnPassant): a pinned capturer does not count.
+    if (pos.en_passant != null and !@import("../movegen/legal.zig").enPassantLegal(&pos)) pos.en_passant = null;
+    if (compute_hash) zobrist.initHashes(&pos);
     return pos;
 }
 
@@ -240,7 +243,8 @@ fn validateEnPassant(pos: *const position.Position, ep: square.Square) FenError!
 
 /// Whether a pawn of the side to move attacks the (validated) target. The
 /// squares it would capture from are the squares an opponent pawn standing on
-/// the target attacks. Pseudo-legal, like the rule in make_unmake.
+/// the target attacks. Pseudo-legal; parse then also asks for a legal
+/// capture (legal.enPassantLegal), like makeMove.
 fn enPassantTargetUsable(pos: *const position.Position, ep: square.Square) bool {
     const side = pos.side_to_move;
     const pawn: piece.Piece = if (side == .white) .white_pawn else .black_pawn;
@@ -320,8 +324,10 @@ test "fen keeps an en passant target only when the side to move can capture" {
     // Own pawn or a piece beside the pushed pawn: no capture, no target.
     try std.testing.expectEqual(@as(?square.Square, null), (try parse("4k3/8/8/2pp4/8/8/8/4K3 w - d6 0 2")).en_passant);
     try std.testing.expectEqual(@as(?square.Square, null), (try parse("4k3/8/8/3pN3/8/8/8/4K3 w - d6 0 2")).en_passant);
-    // A pinned capturer still keeps it (pseudo-legal rule).
-    try std.testing.expectEqual(@as(?square.Square, .e6), (try parse("k2r4/8/8/3Pp3/8/8/8/3K4 w - e6 0 2")).en_passant);
+    // A pinned capturer does not keep it (the capture would be illegal), and
+    // the position hashes like "-".
+    try std.testing.expectEqual(@as(?square.Square, null), (try parse("k2r4/8/8/3Pp3/8/8/8/3K4 w - e6 0 2")).en_passant);
+    try std.testing.expectEqual((try parse("k2r4/8/8/3Pp3/8/8/8/3K4 w - - 0 2")).zobrist_key, (try parse("k2r4/8/8/3Pp3/8/8/8/3K4 w - e6 0 2")).zobrist_key);
     // The dropped target hashes like "-".
     const with_target = try parse("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1");
     const without = try parse("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1");

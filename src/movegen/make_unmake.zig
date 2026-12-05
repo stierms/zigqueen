@@ -16,6 +16,7 @@ pub const StateInfo = struct {
     previous_halfmove_clock: u16 = 0,
     previous_fullmove_number: u16 = 1,
     previous_zobrist_key: u64 = 0,
+    previous_sub_keys: [5]u64 = [_]u64{0} ** 5,
 };
 
 pub inline fn isIrreversibleMove(moving_piece: piece.Piece, mv: move_mod.Move) bool {
@@ -37,18 +38,35 @@ pub fn makeMove(pos: *position.Position, mv: move_mod.Move, state: *StateInfo) a
     const moving_piece = pos.pieceAt(mv.from);
     std.debug.assert(moving_piece != .none);
 
-    state.* = .{
-        .captured_piece = .none,
-        .moved_piece = moving_piece,
-        .previous_en_passant = pos.en_passant,
-        .previous_castling_rights = pos.castling_rights,
-        .previous_halfmove_clock = pos.halfmove_clock,
-        .previous_fullmove_number = pos.fullmove_number,
-        .previous_zobrist_key = pos.zobrist_key,
+    state.moved_piece = moving_piece;
+    state.previous_en_passant = pos.en_passant;
+    state.previous_castling_rights = pos.castling_rights;
+    state.previous_halfmove_clock = pos.halfmove_clock;
+    state.previous_fullmove_number = pos.fullmove_number;
+    state.previous_zobrist_key = pos.zobrist_key;
+    state.previous_sub_keys = .{
+        pos.sub_keys[0],
+        pos.sub_keys[1],
+        pos.sub_keys[2],
+        pos.sub_keys[3],
+        pos.sub_keys[4],
     };
 
-    applyMove(pos, mv, moving_piece, side, &state.captured_piece);
-    return pos.zobrist_key;
+    return applyMove(pos, mv, moving_piece, side, &state.captured_piece);
+}
+
+/// Clears a target that no legal en passant capture can use, with its key
+/// (fp2-ground P7 / D3): a capturer pinned to its king (along the rank the
+/// two pawns leave, or along a diagonal or file), or a check the capture
+/// does not answer, leaves no target, so the position has the key it has
+/// when reached without the double push and its repetitions are counted.
+/// Cold: only after a double push beside an enemy pawn.
+pub noinline fn dropIllegalEnPassant(pos: *position.Position) void {
+    @branchHint(.cold);
+    const ep = pos.en_passant orelse return;
+    if (@import("legal.zig").enPassantLegal(pos)) return;
+    pos.zobrist_key ^= zobrist.EN_PASSANT_FILE_KEYS[ep.file()];
+    pos.en_passant = null;
 }
 
 /// The zobrist key `makeMove(pos, mv)` would produce, for prefetch hints only.
@@ -69,11 +87,12 @@ pub inline fn prefetchKeyAfter(pos: *const position.Position, mv: move_mod.Move)
 
 /// Whether the target square a double push of `side` leaves behind can be
 /// taken en passant, i.e. an enemy pawn stands beside the pushed pawn (the
-/// squares a `side` pawn on the target would attack). Only then are the
-/// target and its key recorded: a target no pawn can use is not part of the
-/// position, and recording it gave identical positions two keys (missed
-/// repetitions, unshared TT entries; C-EP-KEY). Pseudo-legal: a capture that
-/// a pin would forbid still counts, as in the FEN target rule.
+/// squares a `side` pawn on the target would attack). Only then is the
+/// target recorded: a target no pawn can use is not part of the position,
+/// and recording it gave identical positions two keys (missed repetitions,
+/// unshared TT entries; C-EP-KEY). Pseudo-legal; makeMove then drops a
+/// target no legal capture can use (dropIllegalEnPassant), which
+/// prefetchKeyAfter does not see (a wasted hint only).
 pub inline fn doublePushTargetCapturable(pos: *const position.Position, side: types.Color, mv: move_mod.Move) bool {
     const target = betweenSquare(mv.from, mv.to);
     return (attacks.pawnAttacksFrom(side, target) & pos.pieceBitboard(side.other(), .pawn)) != 0;
@@ -122,6 +141,91 @@ pub fn makeMoveForLegality(pos: *position.Position, mv: move_mod.Move) void {
     }
 }
 
+/// Apply `mv` to piece placement (`pieces`, `occupancies`, `occupied`, `mailbox`,
+/// `king_squares`) and `side_to_move` ONLY — no Zobrist hashing, sub-keys,
+/// castling rights, en passant, or clocks. Used by lazy NNUE accumulator
+/// materialization (`eval/backend.zig`) when replaying a scratch board.
+pub noinline fn makeMoveBoardOnly(pos: *position.Position, mv: move_mod.Move) void {
+    const side = pos.side_to_move;
+    const moving_piece = pos.pieceAt(mv.from);
+    std.debug.assert(moving_piece != .none);
+
+    if (@intFromEnum(mv.flag) < @intFromEnum(move_mod.MoveFlag.castle)) {
+        const captured = pos.pieceAt(mv.to);
+        std.debug.assert((captured != .none) == (mv.flag == .capture));
+        removeIfAnyWithoutHashNoMailbox(pos, captured, mv.to);
+        movePieceWithoutHashOntoCleared(pos, moving_piece, mv.from, mv.to);
+    } else switch (mv.flag) {
+        .quiet, .capture, .double_push => unreachable,
+        .en_passant => {
+            const capture_square = enPassantCapturedPawnSquare(side, mv.to);
+            removePieceWithoutHash(pos, pos.pieceAt(capture_square), capture_square);
+            movePieceWithoutHash(pos, moving_piece, mv.from, mv.to);
+        },
+        .castle => {
+            movePieceWithoutHash(pos, moving_piece, mv.from, mv.to);
+            applyCastleRookMoveWithoutHash(pos, side, mv.to);
+        },
+        .promo_knight,
+        .promo_bishop,
+        .promo_rook,
+        .promo_queen,
+        => {
+            removePieceWithoutHash(pos, moving_piece, mv.from);
+            addPieceWithoutHash(pos, promotedPiece(side, mv), mv.to);
+        },
+        .promo_knight_capture,
+        .promo_bishop_capture,
+        .promo_rook_capture,
+        .promo_queen_capture,
+        => {
+            removePieceWithoutHash(pos, pos.pieceAt(mv.to), mv.to);
+            removePieceWithoutHash(pos, moving_piece, mv.from);
+            addPieceWithoutHash(pos, promotedPiece(side, mv), mv.to);
+        },
+    }
+    pos.side_to_move = side.other();
+}
+
+/// Undo `mv` on piece placement and `side_to_move` ONLY (companion to
+/// `makeMoveBoardOnly` for lazy NNUE accumulator materialization). Reads only
+/// `state.moved_piece` and `state.captured_piece`.
+pub noinline fn unmakeMoveBoardOnly(pos: *position.Position, mv: move_mod.Move, state: *const StateInfo) void {
+    const side = pos.side_to_move.other();
+    pos.side_to_move = side;
+
+    if (@intFromEnum(mv.flag) < @intFromEnum(move_mod.MoveFlag.castle)) {
+        undoNormalBranchless(pos, mv, state);
+    } else switch (mv.flag) {
+        .quiet, .capture, .double_push => unreachable,
+        .en_passant => {
+            movePieceWithoutHash(pos, state.moved_piece, mv.to, mv.from);
+            restoreCaptured(pos, state.captured_piece, enPassantCapturedPawnSquare(side, mv.to));
+        },
+        .castle => {
+            movePieceWithoutHash(pos, state.moved_piece, mv.to, mv.from);
+            undoCastleRookMove(pos, side, mv.to);
+        },
+        .promo_knight,
+        .promo_bishop,
+        .promo_rook,
+        .promo_queen,
+        => {
+            removePieceWithoutHash(pos, promotedPiece(side, mv), mv.to);
+            addPieceWithoutHash(pos, state.moved_piece, mv.from);
+        },
+        .promo_knight_capture,
+        .promo_bishop_capture,
+        .promo_rook_capture,
+        .promo_queen_capture,
+        => {
+            removePieceWithoutHash(pos, promotedPiece(side, mv), mv.to);
+            addPieceWithoutHash(pos, state.moved_piece, mv.from);
+            restoreCaptured(pos, state.captured_piece, mv.to);
+        },
+    }
+}
+
 pub fn unmakeMove(pos: *position.Position, mv: move_mod.Move, state: *const StateInfo) align(64) void { // align(64): pins hot entry placement (layout stability, not call speed)
     const side = pos.side_to_move.other();
 
@@ -133,9 +237,8 @@ pub fn unmakeMove(pos: *position.Position, mv: move_mod.Move, state: *const Stat
 
     if (@intFromEnum(mv.flag) < @intFromEnum(move_mod.MoveFlag.castle)) {
         // Quiet, capture and double push share one branch-free path: the
-        // captured piece is .none unless the move captured (see restoreIfAny).
-        movePieceWithoutHash(pos, state.moved_piece, mv.to, mv.from);
-        restoreIfAny(pos, state.captured_piece, mv.to);
+        // captured piece is .none unless the move captured (see undoNormalBranchless).
+        undoNormalBranchless(pos, mv, state);
     } else switch (mv.flag) {
         .quiet, .capture, .double_push => unreachable,
         .en_passant => {
@@ -166,20 +269,19 @@ pub fn unmakeMove(pos: *position.Position, mv: move_mod.Move, state: *const Stat
     }
 
     pos.zobrist_key = state.previous_zobrist_key;
+    inline for (0..5) |i| pos.sub_keys[i] = state.previous_sub_keys[i];
 }
 
 pub fn makeNullMove(pos: *position.Position, state: *StateInfo) void {
     const side = pos.side_to_move;
 
-    state.* = .{
-        .captured_piece = .none,
-        .moved_piece = .none,
-        .previous_en_passant = pos.en_passant,
-        .previous_castling_rights = pos.castling_rights,
-        .previous_halfmove_clock = pos.halfmove_clock,
-        .previous_fullmove_number = pos.fullmove_number,
-        .previous_zobrist_key = pos.zobrist_key,
-    };
+    state.captured_piece = .none;
+    state.moved_piece = .none;
+    state.previous_en_passant = pos.en_passant;
+    state.previous_castling_rights = pos.castling_rights;
+    state.previous_halfmove_clock = pos.halfmove_clock;
+    state.previous_fullmove_number = pos.fullmove_number;
+    state.previous_zobrist_key = pos.zobrist_key;
 
     if (pos.en_passant) |ep| pos.zobrist_key ^= zobrist.EN_PASSANT_FILE_KEYS[ep.file()];
     pos.en_passant = null;
@@ -204,12 +306,12 @@ fn applyMove(
     moving_piece: piece.Piece,
     side: types.Color,
     captured_piece: *piece.Piece,
-) void {
+) u64 {
     const opponent = side.other();
 
     if (pos.en_passant) |ep| pos.zobrist_key ^= zobrist.EN_PASSANT_FILE_KEYS[ep.file()];
-    const old_castling_index = zobrist.castlingIndex(pos.castling_rights);
     pos.en_passant = null;
+    pos.side_to_move = opponent;
 
     // Branch-free clock updates: reset (all-zero mask) on an irreversible
     // move, else count; the full-move number steps after Black's move.
@@ -221,13 +323,28 @@ fn applyMove(
     if (flag < @intFromEnum(move_mod.MoveFlag.castle)) {
         // Quiet, capture and double push share one branch-free path: the
         // target holds the captured piece, or .none for the two quiet kinds,
-        // and removing .none changes nothing (removeIfAny).
+        // and removing .none changes nothing (removeIfAnyNoMailbox).
         const captured = pos.pieceAt(mv.to);
         std.debug.assert((captured != .none) == (mv.flag == .capture));
         captured_piece.* = captured;
-        removeIfAny(pos, captured, mv.to);
-        movePiece(pos, moving_piece, mv.from, mv.to);
-        if (flag == @intFromEnum(move_mod.MoveFlag.double_push) and doublePushTargetCapturable(pos, side, mv)) pos.en_passant = betweenSquare(mv.from, mv.to);
+        removeIfAnyNoMailbox(pos, captured, mv.to);
+        movePieceOntoCleared(pos, moving_piece, mv.from, mv.to);
+        if (flag == @intFromEnum(move_mod.MoveFlag.double_push)) {
+            @branchHint(.unlikely);
+            std.debug.assert(moving_piece == .white_pawn or moving_piece == .black_pawn);
+            std.debug.assert(captured == .none);
+            // A double pawn push never affects castling rights; finalize key
+            // and drop an illegal en passant target here so the common tail
+            // never needs to inspect `pos.en_passant` or `mv.flag`.
+            pos.zobrist_key ^= zobrist.SIDE_TO_MOVE_KEY;
+            if (doublePushTargetCapturable(pos, side, mv)) {
+                const ep = betweenSquare(mv.from, mv.to);
+                pos.en_passant = ep;
+                pos.zobrist_key ^= zobrist.EN_PASSANT_FILE_KEYS[ep.file()];
+                dropIllegalEnPassant(pos);
+            }
+            return pos.zobrist_key;
+        }
     } else switch (mv.flag) {
         .quiet, .capture, .double_push => unreachable,
         .en_passant => {
@@ -237,6 +354,7 @@ fn applyMove(
             movePiece(pos, moving_piece, mv.from, mv.to);
         },
         .castle => {
+            captured_piece.* = .none;
             movePiece(pos, moving_piece, mv.from, mv.to);
             applyCastleRookMove(pos, side, mv.to);
         },
@@ -245,6 +363,7 @@ fn applyMove(
         .promo_rook,
         .promo_queen,
         => {
+            captured_piece.* = .none;
             removePiece(pos, moving_piece, mv.from);
             addPiece(pos, promotedPiece(side, mv), mv.to);
         },
@@ -263,18 +382,23 @@ fn applyMove(
     // Castling rights lost to this move (see KING_RIGHTS): the mover's, and a
     // rook captured on its home corner. An en passant capture takes a pawn,
     // which owns no right, so `mv.to` serves as its capture square here.
+    // Once both sides have lost castling rights (most middlegame/endgame
+    // subtrees), `rights == 0` stays constant and skips all five table loads
+    // plus both castling Zobrist key loads.
+    var key = pos.zobrist_key ^ zobrist.SIDE_TO_MOVE_KEY;
     const rights: u4 = @bitCast(pos.castling_rights);
-    const lost = KING_RIGHTS[@intFromEnum(moving_piece)] |
-        (CORNER_RIGHT[@intFromEnum(mv.from)] & ROOK_RIGHTS[@intFromEnum(moving_piece)]) |
-        (CORNER_RIGHT[@intFromEnum(mv.to)] & ROOK_RIGHTS[@intFromEnum(captured_piece.*)]);
-    pos.castling_rights = @bitCast(rights & ~lost);
-
-    // Unchanged rights xor the same key twice (a no-op), so no branch.
-    const new_castling_index = zobrist.castlingIndex(pos.castling_rights);
-    pos.zobrist_key ^= zobrist.CASTLING_KEYS[old_castling_index] ^ zobrist.CASTLING_KEYS[new_castling_index];
-    if (pos.en_passant) |ep| pos.zobrist_key ^= zobrist.EN_PASSANT_FILE_KEYS[ep.file()];
-    pos.side_to_move = opponent;
-    pos.zobrist_key ^= zobrist.SIDE_TO_MOVE_KEY;
+    if (rights != 0) {
+        const lost = KING_RIGHTS[@intFromEnum(moving_piece)] |
+            (CORNER_RIGHT[@intFromEnum(mv.from)] & ROOK_RIGHTS[@intFromEnum(moving_piece)]) |
+            (CORNER_RIGHT[@intFromEnum(mv.to)] & ROOK_RIGHTS[@intFromEnum(captured_piece.*)]);
+        const new_rights = rights & ~lost;
+        if (new_rights != rights) {
+            pos.castling_rights = @bitCast(new_rights);
+            key ^= zobrist.CASTLING_KEYS[rights] ^ zobrist.CASTLING_KEYS[new_rights];
+        }
+    }
+    pos.zobrist_key = key;
+    return key;
 }
 
 // Castling-right bits (`position.CastlingRights` as u4: white king side 1,
@@ -373,12 +497,20 @@ fn promotedPiece(side: types.Color, mv: move_mod.Move) piece.Piece {
 }
 
 fn addPiece(pos: *position.Position, p: piece.Piece, sq: square.Square) void {
-    pos.zobrist_key ^= pieceKey(p, sq);
+    const pi = @intFromEnum(p);
+    const key = zobrist.pieceSquareRow(pi)[@intFromEnum(sq)];
+    pos.zobrist_key ^= key;
+    pos.sub_keys[zobrist.SUB_GROUP_A[pi]] ^= key;
+    pos.sub_keys[zobrist.SUB_GROUP_B[pi]] ^= key;
     addPieceWithoutHash(pos, p, sq);
 }
 
 fn removePiece(pos: *position.Position, p: piece.Piece, sq: square.Square) void {
-    pos.zobrist_key ^= pieceKey(p, sq);
+    const pi = @intFromEnum(p);
+    const key = zobrist.pieceSquareRow(pi)[@intFromEnum(sq)];
+    pos.zobrist_key ^= key;
+    pos.sub_keys[zobrist.SUB_GROUP_A[pi]] ^= key;
+    pos.sub_keys[zobrist.SUB_GROUP_B[pi]] ^= key;
     removePieceWithoutHash(pos, p, sq);
 }
 
@@ -396,7 +528,10 @@ fn movePiece(pos: *position.Position, p: piece.Piece, from: square.Square, to: s
     const ci = pieceColorIndex(p);
 
     const key_row = zobrist.pieceSquareRow(piece_index);
-    pos.zobrist_key ^= key_row[from_index] ^ key_row[to_index];
+    const key_delta = key_row[from_index] ^ key_row[to_index];
+    pos.zobrist_key ^= key_delta;
+    pos.sub_keys[zobrist.SUB_GROUP_A[piece_index]] ^= key_delta;
+    pos.sub_keys[zobrist.SUB_GROUP_B[piece_index]] ^= key_delta;
     pieceSlot(pos, p).* ^= delta;
     pos.occupancies[ci] ^= delta;
     pos.occupied ^= delta;
@@ -457,56 +592,139 @@ fn restoreCaptured(pos: *position.Position, captured: piece.Piece, sq: square.Sq
 
 /// `removePiece` for a piece that may be .none (then nothing changes: a zero
 /// mask, the all-zero key row 12, and any valid bitboard slot), without a
-/// branch on it.
-inline fn removeIfAny(pos: *position.Position, p: piece.Piece, sq: square.Square) void {
+/// branch on it. Omits writing `pos.mailbox[sq]` because the immediately
+/// following `movePieceOntoCleared` overwrites `pos.mailbox[sq]`.
+inline fn removeIfAnyNoMailbox(pos: *position.Position, p: piece.Piece, sq: square.Square) void {
     std.debug.assert(p != .white_king and p != .black_king);
     const sq_index = @intFromEnum(sq);
+    const piece_index = @intFromEnum(p);
     const mask = (@as(bitboard.Bitboard, 1) << sq_index) & (0 -% @as(bitboard.Bitboard, @intFromBool(p != .none)));
-    pos.zobrist_key ^= zobrist.pieceSquareRow(@intFromEnum(p))[sq_index];
+    const cap_key = zobrist.pieceSquareRow(piece_index)[sq_index];
+    pos.zobrist_key ^= cap_key;
+    pos.sub_keys[zobrist.SUB_GROUP_A[piece_index]] ^= cap_key;
+    pos.sub_keys[zobrist.SUB_GROUP_B[piece_index]] ^= cap_key;
     const flat: *[12]bitboard.Bitboard = @ptrCast(&pos.pieces);
-    flat[@min(@intFromEnum(p), 11)] &= ~mask;
+    flat[@min(piece_index, 11)] &= ~mask;
     pos.occupancies[pieceColorIndex(p)] &= ~mask;
     pos.occupied &= ~mask;
-    pos.mailbox[sq_index] = .none;
 }
 
-/// `restoreCaptured` without a branch on .none (see removeIfAny); also
-/// writes the mailbox square (.none stays .none).
-inline fn restoreIfAny(pos: *position.Position, p: piece.Piece, sq: square.Square) void {
+/// `movePiece` when `to` has already been cleared from piece/occupancy bitboards
+/// by `removeIfAnyNoMailbox` (mailbox[to] is overwritten directly here).
+inline fn movePieceOntoCleared(pos: *position.Position, p: piece.Piece, from: square.Square, to: square.Square) void {
+    std.debug.assert(p != .none);
+    std.debug.assert(pos.pieceAt(from) == p);
+    std.debug.assert((pos.occupied & bitboard.bit(to)) == 0);
+
+    const from_index = @intFromEnum(from);
+    const to_index = @intFromEnum(to);
+    const from_mask = @as(bitboard.Bitboard, 1) << from_index;
+    const to_mask = @as(bitboard.Bitboard, 1) << to_index;
+    const delta = from_mask | to_mask;
+    const piece_index = @intFromEnum(p);
+    const ci = pieceColorIndex(p);
+
+    const key_row = zobrist.pieceSquareRow(piece_index);
+    const key_delta = key_row[from_index] ^ key_row[to_index];
+    pos.zobrist_key ^= key_delta;
+    pos.sub_keys[zobrist.SUB_GROUP_A[piece_index]] ^= key_delta;
+    pos.sub_keys[zobrist.SUB_GROUP_B[piece_index]] ^= key_delta;
+    pieceSlot(pos, p).* ^= delta;
+    pos.occupancies[ci] ^= delta;
+    pos.occupied ^= delta;
+    pos.mailbox[from_index] = .none;
+    pos.mailbox[to_index] = p;
+    updateKingSquareForMove(pos, p, to);
+}
+
+/// `removeIfAnyNoMailbox` without updating Zobrist or sub-keys.
+inline fn removeIfAnyWithoutHashNoMailbox(pos: *position.Position, p: piece.Piece, sq: square.Square) void {
     std.debug.assert(p != .white_king and p != .black_king);
     const sq_index = @intFromEnum(sq);
+    const piece_index = @intFromEnum(p);
     const mask = (@as(bitboard.Bitboard, 1) << sq_index) & (0 -% @as(bitboard.Bitboard, @intFromBool(p != .none)));
     const flat: *[12]bitboard.Bitboard = @ptrCast(&pos.pieces);
-    flat[@min(@intFromEnum(p), 11)] |= mask;
-    pos.occupancies[pieceColorIndex(p)] |= mask;
-    pos.occupied |= mask;
-    pos.mailbox[sq_index] = p;
+    flat[@min(piece_index, 11)] &= ~mask;
+    pos.occupancies[pieceColorIndex(p)] &= ~mask;
+    pos.occupied &= ~mask;
+}
+
+/// `movePieceWithoutHash` when `to` has already been cleared from bitboards.
+inline fn movePieceWithoutHashOntoCleared(pos: *position.Position, p: piece.Piece, from: square.Square, to: square.Square) void {
+    std.debug.assert(p != .none);
+    std.debug.assert(pos.pieceAt(from) == p);
+    std.debug.assert((pos.occupied & bitboard.bit(to)) == 0);
+
+    const from_mask = bitboard.bit(from);
+    const to_mask = bitboard.bit(to);
+    const delta = from_mask | to_mask;
+    const ci = pieceColorIndex(p);
+
+    pieceSlot(pos, p).* ^= delta;
+    pos.occupancies[ci] ^= delta;
+    pos.occupied ^= delta;
+    pos.mailbox[@intFromEnum(from)] = .none;
+    pos.mailbox[@intFromEnum(to)] = p;
+    updateKingSquareForMove(pos, p, to);
+}
+
+/// Branch-free undo of quiet, capture, and double-push moves. Keeps the moved
+/// and captured phases sequential so `unmakeMove` stays 0-push shrink-wrapped
+/// on caller-saved registers, while eliminating the redundant intermediate
+/// stores to `pos.occupied` and `pos.mailbox[to]`.
+inline fn undoNormalBranchless(pos: *position.Position, mv: move_mod.Move, state: *const StateInfo) void {
+    const moved = state.moved_piece;
+    std.debug.assert(moved != .none);
+    std.debug.assert(pos.pieceAt(mv.to) == moved);
+    std.debug.assert(pos.pieceAt(mv.from) == .none);
+
+    const to_index = @intFromEnum(mv.to);
+    const from_index = @intFromEnum(mv.from);
+    const to_mask = @as(bitboard.Bitboard, 1) << to_index;
+    const from_mask = @as(bitboard.Bitboard, 1) << from_index;
+    const delta = to_mask | from_mask;
+    const flat: *[12]bitboard.Bitboard = @ptrCast(&pos.pieces);
+
+    flat[@intFromEnum(moved)] ^= delta;
+    pos.occupancies[pieceColorIndex(moved)] ^= delta;
+    const occ_after_move = pos.occupied ^ delta;
+    pos.mailbox[from_index] = moved;
+    updateKingSquareForMove(pos, moved, mv.from);
+
+    const captured = state.captured_piece;
+    std.debug.assert(captured != .white_king and captured != .black_king);
+    const cap_mask = to_mask & (0 -% @as(bitboard.Bitboard, @intFromBool(captured != .none)));
+    flat[@min(@intFromEnum(captured), 11)] |= cap_mask;
+    pos.occupancies[pieceColorIndex(captured)] |= cap_mask;
+    pos.occupied = occ_after_move | cap_mask;
+    pos.mailbox[to_index] = captured;
 }
 
 inline fn updateKingSquareForAdd(pos: *position.Position, p: piece.Piece, sq: square.Square) void {
     switch (p) {
-        .white_king => pos.king_squares[@intFromEnum(types.Color.white)] = sq,
-        .black_king => pos.king_squares[@intFromEnum(types.Color.black)] = sq,
+        .white_king => pos.king_squares[@intFromEnum(types.Color.white)] = @intFromEnum(sq),
+        .black_king => pos.king_squares[@intFromEnum(types.Color.black)] = @intFromEnum(sq),
         else => {},
     }
 }
 
 inline fn updateKingSquareForRemove(pos: *position.Position, p: piece.Piece) void {
     switch (p) {
-        .white_king => pos.king_squares[@intFromEnum(types.Color.white)] = null,
-        .black_king => pos.king_squares[@intFromEnum(types.Color.black)] = null,
+        .white_king => pos.king_squares[@intFromEnum(types.Color.white)] = position.Position.KING_NONE,
+        .black_king => pos.king_squares[@intFromEnum(types.Color.black)] = position.Position.KING_NONE,
         else => {},
     }
 }
 
 inline fn updateKingSquareForMove(pos: *position.Position, p: piece.Piece, to: square.Square) void {
-    // The mover's colour slot is rewritten either way (with its own value
-    // unless a king moved), the value picked by index: a select on the
-    // optional compiled to branches on the piece.
+    // True branchless single-byte update: eliminates both the previous
+    // `[2]?Square` stack STLF stall (>55% of makeMove and >65% of unmakeMove)
+    // and any branch mispredicts in king-active endgames.
     const slot = &pos.king_squares[pieceColorIndex(p)];
-    const is_king = (p == .white_king) or (p == .black_king);
-    const choices = [2]?square.Square{ slot.*, to };
-    slot.* = choices[@intFromBool(is_king)];
+    const is_king: u8 = @intFromBool(p == .white_king) | @intFromBool(p == .black_king);
+    const mask: u8 = 0 -% is_king;
+    const cur = slot.*;
+    slot.* = cur ^ ((cur ^ @as(u8, @intFromEnum(to))) & mask);
 }
 
 inline fn pieceColorIndex(p: piece.Piece) usize {
@@ -520,10 +738,6 @@ inline fn pieceSlot(pos: *position.Position, p: piece.Piece) *bitboard.Bitboard 
     std.debug.assert(@intFromEnum(p) < 12);
     const flat: *[12]bitboard.Bitboard = @ptrCast(&pos.pieces);
     return &flat[@intFromEnum(p)];
-}
-
-fn pieceKey(p: piece.Piece, sq: square.Square) u64 {
-    return zobrist.pieceSquareRow(@intFromEnum(p))[@intFromEnum(sq)];
 }
 
 fn expectRoundTrip(fen_text: []const u8, mv: move_mod.Move) !void {
@@ -577,6 +791,37 @@ test "double push records and hashes the en passant target only when it can be u
     _ = makeMove(&black_push, try findLegalMoveBySpec(&black_push, .c7, .c5, .double_push), &state);
     try std.testing.expectEqual(@as(?square.Square, .c6), black_push.en_passant);
     try std.testing.expectEqual(zobrist_check.hashPosition(&black_push), black_push.zobrist_key);
+}
+
+test "a double push beside a pinned pawn leaves no target, and its repetitions are counted" {
+    const fen = @import("../core/fen.zig");
+    const zobrist_check = @import("../core/zobrist.zig");
+    const repetition = @import("../search/repetition.zig");
+    // d4xe3 would open the fourth rank from h4 to the king on a4.
+    var pos = try fen.parse("8/8/8/8/k2p3R/8/4P3/4K3 w - - 0 1");
+    var states: [9]StateInfo = undefined;
+    var history = repetition.History{};
+    history.push(pos.zobrist_key);
+    const line = [_][2]square.Square{ .{ .e2, .e4 }, .{ .a4, .a5 }, .{ .e1, .e2 }, .{ .a5, .a4 }, .{ .e2, .e1 }, .{ .a4, .a5 }, .{ .e1, .e2 }, .{ .a5, .a4 }, .{ .e2, .e1 } };
+    for (line, 0..) |pair, i| {
+        const flag: move_mod.MoveFlag = if (i == 0) .double_push else .quiet;
+        const key = makeMove(&pos, try findLegalMoveBySpec(&pos, pair[0], pair[1], flag), &states[i]);
+        try std.testing.expectEqual(zobrist_check.hashPosition(&pos), key);
+        if (i == 0) {
+            try std.testing.expectEqual(@as(?square.Square, null), pos.en_passant);
+            try std.testing.expectEqual(key, (try fen.parse("8/8/8/8/k2pP2R/8/8/4K3 b - - 0 1")).zobrist_key);
+        }
+        history.push(key);
+    }
+    // The position after e2e4 has occurred three times: a claimable draw.
+    try std.testing.expect(history.isClaimableCurrentRepetition(pos.halfmove_clock));
+
+    // The same push with the capture legal (no rook on the fourth rank): the target stays.
+    var free = try fen.parse("8/8/8/8/k2p4/8/4P3/4K2R w - - 0 1");
+    const key = makeMove(&free, try findLegalMoveBySpec(&free, .e2, .e4, .double_push), &states[0]);
+    try std.testing.expectEqual(@as(?square.Square, .e3), free.en_passant);
+    try std.testing.expectEqual(zobrist_check.hashPosition(&free), key);
+    try std.testing.expect(key != (try fen.parse("8/8/8/8/k2pP3/8/8/4K2R b - - 0 1")).zobrist_key);
 }
 
 test "prefetch key matches the made key for double pushes" {
@@ -691,6 +936,7 @@ test "deterministic legal sequence preserves hash integrity and round-trips" {
         moves[count] = mv;
         _ = makeMove(&pos, mv, &states[count]);
         try std.testing.expectEqual(zobrist.hashPosition(&pos), pos.zobrist_key);
+        try std.testing.expectEqual(zobrist.hashSubKeys(&pos), pos.sub_keys[0..5].*);
         count += 1;
     }
 
@@ -698,9 +944,43 @@ test "deterministic legal sequence preserves hash integrity and round-trips" {
         count -= 1;
         unmakeMove(&pos, moves[count], &states[count]);
         try std.testing.expectEqual(zobrist.hashPosition(&pos), pos.zobrist_key);
+        try std.testing.expectEqual(zobrist.hashSubKeys(&pos), pos.sub_keys[0..5].*);
     }
 
     try std.testing.expect(position.Position.eql(&original, &pos));
+}
+
+fn verifySubKeysWalk(pos: *position.Position, depth: u8) !void {
+    try std.testing.expectEqual(zobrist.hashPosition(pos), pos.zobrist_key);
+    try std.testing.expectEqual(zobrist.hashSubKeys(pos), pos.sub_keys[0..5].*);
+    if (depth == 0) return;
+
+    const legal = @import("legal.zig");
+    var list = move_mod.MoveList.init();
+    legal.generate(pos, &list);
+    for (list.slice()) |mv| {
+        var state: StateInfo = undefined;
+        _ = makeMove(pos, mv, &state);
+        try verifySubKeysWalk(pos, depth - 1);
+        unmakeMove(pos, mv, &state);
+        try std.testing.expectEqual(zobrist.hashPosition(pos), pos.zobrist_key);
+        try std.testing.expectEqual(zobrist.hashSubKeys(pos), pos.sub_keys[0..5].*);
+    }
+}
+
+test "incremental sub-hashes match full recomputation across perft trees and special moves" {
+    const fen = @import("../core/fen.zig");
+    const suites = [_]struct { fen: []const u8, depth: u8 }{
+        .{ .fen = fen.STARTPOS_FEN, .depth = 3 },
+        .{ .fen = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", .depth = 2 },
+        .{ .fen = "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", .depth = 2 },
+        .{ .fen = "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", .depth = 3 },
+        .{ .fen = "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", .depth = 2 },
+    };
+    for (suites) |suite| {
+        var pos = try fen.parse(suite.fen);
+        try verifySubKeysWalk(&pos, suite.depth);
+    }
 }
 
 test "prefetchKeyAfter matches makeMove on quiet moves, captures and double pushes" {
@@ -725,4 +1005,42 @@ test "prefetchKeyAfter matches makeMove on quiet moves, captures and double push
         checked += 1;
     }
     try std.testing.expect(checked > 20);
+}
+
+test "makeMoveBoardOnly and unmakeMoveBoardOnly match full make/unmake piece placement" {
+    const fen = @import("../core/fen.zig");
+    const legal = @import("legal.zig");
+    const fens = [_][]const u8{
+        fen.STARTPOS_FEN,
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "4k3/P7/8/3pP3/8/8/8/4K3 w - d6 0 1",
+        "1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1",
+    };
+    for (fens) |f| {
+        const base = try fen.parse(f);
+        var list = move_mod.MoveList.init();
+        legal.generate(&base, &list);
+        for (list.slice()) |mv| {
+            var full = base;
+            var board = base;
+            var state: StateInfo = .{};
+            _ = makeMove(&full, mv, &state);
+            makeMoveBoardOnly(&board, mv);
+            try std.testing.expectEqual(full.pieces, board.pieces);
+            try std.testing.expectEqual(full.occupancies, board.occupancies);
+            try std.testing.expectEqual(full.occupied, board.occupied);
+            try std.testing.expectEqual(full.mailbox, board.mailbox);
+            try std.testing.expectEqual(full.king_squares, board.king_squares);
+            try std.testing.expectEqual(full.side_to_move, board.side_to_move);
+
+            unmakeMove(&full, mv, &state);
+            unmakeMoveBoardOnly(&board, mv, &state);
+            try std.testing.expectEqual(base.pieces, board.pieces);
+            try std.testing.expectEqual(base.occupancies, board.occupancies);
+            try std.testing.expectEqual(base.occupied, board.occupied);
+            try std.testing.expectEqual(base.mailbox, board.mailbox);
+            try std.testing.expectEqual(base.king_squares, board.king_squares);
+            try std.testing.expectEqual(base.side_to_move, board.side_to_move);
+        }
+    }
 }

@@ -4,6 +4,7 @@ const build_options = @import("build_options");
 const basin = @import("basin.zig");
 const core_types = @import("../core/types.zig");
 const move_mod = @import("../core/move.zig");
+const position = @import("../core/position.zig");
 const eval_backend = @import("../eval/backend.zig");
 const nnue768 = @import("../eval/nnue768.zig");
 const eval_cache_mod = @import("eval_cache.zig");
@@ -58,6 +59,11 @@ const StaticSearchBoundClass = enum {
 pub const SearchContext = struct {
     /// Borrowed only while Engine.search owns the admitted job.
     tablebases: ?*const @import("syzygy.zig").Job = null,
+    /// The same job where quiescence probes the tables at the horizon
+    /// (qsearch.searchDepth, from_horizon only): set by the engine for a
+    /// search whose root the tables do not cover and that is not a `go mate`
+    /// search (engine.zig tbFrontierJob); null otherwise.
+    tb_frontier: ?*const @import("syzygy.zig").Job = null,
     repetition: repetition.History,
     stack: stack.SearchStack = .{},
     /// Per-thread finny (accumulator-refresh) cache; reset each search via prepareRoot.
@@ -72,6 +78,9 @@ pub const SearchContext = struct {
     nodes: u64 = 0,
     seldepth: u16 = 0,
     stopped: bool = false,
+    /// Do not buy a second short-scout revisit inside the one already
+    /// running. Per search thread; restored before the stopped check.
+    quiet_revisit_active: bool = false,
     /// Depth of the root pass being searched (the bound on accumulated
     /// extension scales with it). Set by root.searchDepthWindow.
     root_depth: u16 = 0,
@@ -110,31 +119,31 @@ pub const SearchContext = struct {
     /// Optional UCI info sink. Set per search by the worker; null for
     /// tools/tests (search runs identically, just silent).
     info_emitter: ?search_info.InfoEmitter = null,
-    /// negamax's tried-quiet lists, one slot per ply, kept out of its stack
-    /// frame (Windows x64 runs ___chkstk_ms on every call of a frame >= 4 KB).
-    /// Ownership: a node claims slot `ply` just before its move loop and
-    /// releases it on return. Every search call made from inside that loop is
-    /// at ply + 1, plies never decrease down a call chain, and the only
+    /// negamax's tried-move lists (quiets and captures), one slot per ply, kept
+    /// out of its stack frame (Windows x64 runs ___chkstk_ms on every call of a
+    /// frame >= 4 KB). Ownership: a node claims slot `ply` just before its move
+    /// loop and releases it on return. Every search call made from inside that
+    /// loop is at ply + 1, plies never decrease down a call chain, and the only
     /// same-ply calls (null-move verification, singular verification) are made
     /// before the caller's loop starts. So at most one frame per ply is inside
     /// its loop and no child can write a live slot. Safe builds assert it.
-    tried_quiets: [stack.MAX_PLY]stack.TriedQuiets = undefined,
+    tried_moves: [stack.MAX_PLY]stack.TriedMoves = undefined,
     /// Test builds only: a root cycle tie-break's verifying search is running
     /// (root.zig). Still set when the search has ended = it was cut inside one.
     cycle_tie_verifying: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
-    tried_quiets_claimed: if (std.debug.runtime_safety) [stack.MAX_PLY]bool else void =
+    tried_moves_claimed: if (std.debug.runtime_safety) [stack.MAX_PLY]bool else void =
         if (std.debug.runtime_safety) [_]bool{false} ** stack.MAX_PLY else {},
 
-    pub inline fn claimTriedQuiets(self: *SearchContext, ply: usize) *stack.TriedQuiets {
+    pub inline fn claimTriedMoves(self: *SearchContext, ply: usize) *stack.TriedMoves {
         if (comptime std.debug.runtime_safety) {
-            std.debug.assert(!self.tried_quiets_claimed[ply]);
-            self.tried_quiets_claimed[ply] = true;
+            std.debug.assert(!self.tried_moves_claimed[ply]);
+            self.tried_moves_claimed[ply] = true;
         }
-        return &self.tried_quiets[ply];
+        return &self.tried_moves[ply];
     }
 
-    pub inline fn releaseTriedQuiets(self: *SearchContext, ply: usize) void {
-        if (comptime std.debug.runtime_safety) self.tried_quiets_claimed[ply] = false;
+    pub inline fn releaseTriedMoves(self: *SearchContext, ply: usize) void {
+        if (comptime std.debug.runtime_safety) self.tried_moves_claimed[ply] = false;
     }
 
     /// Sets the clock pressure of this search and, with it, its table
@@ -150,11 +159,22 @@ pub const SearchContext = struct {
     /// The key of a position in this search's table context: added to the
     /// position key in every table access of the search (tt_probe, tt_store,
     /// the prefetches, the root's table move). `halfmove_clock` is the clock
-    /// of the position the key is for. One load: zero while the pressure is
-    /// off, so that search reads and writes the entries a search without the
-    /// term would.
+    /// of the position the key is for. Fast-pathed on the search-constant
+    /// `progress_pressure` flag: zero while pressure is off (>95% of searches),
+    /// skipping the clamp and the 808-byte `table_keys` load completely.
     pub inline fn tableKey(self: *const SearchContext, halfmove_clock: u16) u64 {
-        return self.table_keys[@min(halfmove_clock, progress.MAX_CLOCK)];
+        if (!self.progress_pressure) return 0;
+        const keys: *const [progress.CLOCK_KEYS]u64 = &self.table_keys;
+        return keys[@min(halfmove_clock, progress.MAX_CLOCK)];
+    }
+
+    /// Table-context key for a child position prefetched before `mv` is made;
+    /// skips `progress.clockAfter` (`pieceAt(mv.from)` + clock clamp) when
+    /// pressure is off.
+    pub inline fn tableKeyAfter(self: *const SearchContext, pos: *const position.Position, mv: move_mod.Move) u64 {
+        if (!self.progress_pressure) return 0;
+        const keys: *const [progress.CLOCK_KEYS]u64 = &self.table_keys;
+        return keys[@min(progress.clockAfter(pos, mv), progress.MAX_CLOCK)];
     }
 
     /// Runtime record flags, comptime-false when diagnostic stats are compiled
@@ -263,6 +283,16 @@ pub const SearchContext = struct {
         if (comptime !stats_enabled) return;
         self.stats.eval_cache_probes += 1;
         if (hit) self.stats.eval_cache_hits += 1;
+    }
+
+    pub inline fn noteTbFrontierProbe(self: *SearchContext) void {
+        if (comptime !stats_enabled) return;
+        self.stats.tb_frontier_probes += 1;
+    }
+
+    pub inline fn noteTbFrontierHit(self: *SearchContext) void {
+        if (comptime !stats_enabled) return;
+        self.stats.tb_frontier_hits += 1;
     }
 
     pub fn noteQsearchEvalCacheProbe(self: *SearchContext, hit: bool) void {
@@ -973,4 +1003,39 @@ fn noteLmrHistorySign(history_score: i32, nonpositive: *u64, positive: *u64) voi
     } else {
         nonpositive.* += 1;
     }
+}
+
+test "tableKey and tableKeyAfter match TableContext with pressure off and on" {
+    const fen = @import("../core/fen.zig");
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var ctx = try std.testing.allocator.create(SearchContext);
+    defer std.testing.allocator.destroy(ctx);
+    ctx.* = .{
+        .repetition = .{},
+        .control = time.Controller.init(&stop_flag, .{}),
+    };
+    ctx.root_color = .white;
+
+    const pos = try fen.parse("4k3/8/8/3p4/4P3/8/8/R3K3 w - - 15 20");
+    const moves = [_]move_mod.Move{
+        move_mod.Move.init(.a1, .a2, .quiet), // clock 15 -> 16 (crosses bucket boundary)
+        move_mod.Move.init(.e4, .e5, .quiet), // pawn move -> clock 0
+        move_mod.Move.init(.e4, .d5, .capture), // capture -> clock 0
+    };
+
+    for ([_]bool{ false, true }) |pressure| {
+        ctx.setProgressPressure(pressure, 16);
+        for ([_]u16{ 0, 15, 16, 50, 100, 140 }) |clk| {
+            try std.testing.expectEqual(ctx.table_context.key(clk), ctx.tableKey(clk));
+        }
+        for (moves) |mv| {
+            try std.testing.expectEqual(ctx.tableKey(progress.clockAfter(&pos, mv)), ctx.tableKeyAfter(&pos, mv));
+        }
+    }
+}
+
+test "SearchContext fits inside one 2 MiB huge page and FinnyTable fits inside 512 KiB L2" {
+    try std.testing.expect(@sizeOf(SearchContext) < 2 * 1024 * 1024);
+    try std.testing.expect(@sizeOf(nnue768.FinnyTable) < 512 * 1024);
+    try std.testing.expectEqual(@as(usize, 6912), @sizeOf(nnue768.Accumulator));
 }

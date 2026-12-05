@@ -255,8 +255,9 @@ pub fn enumerateColors(pos: *const position.Position, out_white: *PerspBits, out
     out_white.* = [_]u64{0} ** WORDS;
     out_black.* = [_]u64{0} ** WORDS;
     const occ = pos.occupied;
-    const wflip: u6 = if (pos.king_squares[0].?.file() > 3) 7 else 0;
-    const bflip: u6 = if (pos.king_squares[1].?.file() > 3) 7 else 0;
+    std.debug.assert(pos.king_squares[0] < position.Position.KING_NONE and pos.king_squares[1] < position.Position.KING_NONE);
+    const wflip: u6 = if ((pos.king_squares[0] & 7) > 3) 7 else 0;
+    const bflip: u6 = if ((pos.king_squares[1] & 7) > 3) 7 else 0;
 
     inline for ([_]types.Color{ .white, .black }) |ac| {
         const ac_idx = @intFromEnum(ac);
@@ -307,7 +308,9 @@ pub const MAX_ACTIVE: usize = 30 * 31;
 /// feature appears once (one per attacker-target pair). Returns the count.
 pub fn enumeratePerspList(pos: *const position.Position, comptime persp: types.Color, out: *[MAX_ACTIVE]u16) usize {
     const occ = pos.occupied;
-    const flip: u6 = if (pos.king_squares[@intFromEnum(persp)].?.file() > 3) 7 else 0;
+    const ksq = pos.king_squares[@intFromEnum(persp)];
+    std.debug.assert(ksq < position.Position.KING_NONE);
+    const flip: u6 = if ((ksq & 7) > 3) 7 else 0;
     const orient: u6 = (if (persp == .black) 56 else 0) ^ flip;
     var n: usize = 0;
     inline for ([_]types.Color{ .white, .black }) |ac| {
@@ -357,10 +360,13 @@ pub const ROW_PREFETCH_BYTES: usize = 256;
 /// rays: 88. Removes: <= 2 (R) groups (16) + the same 80 (T) features: 96.
 pub const MAX_MOVE_FEATURES: usize = 128;
 
-pub inline fn kingFlips(pos: *const position.Position) struct { w: u6, b: u6 } {
+pub const KingFlips = struct { w: u6, b: u6 };
+
+pub inline fn kingFlips(pos: *const position.Position) KingFlips {
+    std.debug.assert(pos.king_squares[0] < position.Position.KING_NONE and pos.king_squares[1] < position.Position.KING_NONE);
     return .{
-        .w = if (pos.king_squares[0].?.file() > 3) 7 else 0,
-        .b = if (pos.king_squares[1].?.file() > 3) 7 else 0,
+        .w = if ((pos.king_squares[0] & 7) > 3) 7 else 0,
+        .b = if ((pos.king_squares[1] & 7) > 3) 7 else 0,
     };
 }
 
@@ -601,6 +607,14 @@ pub const has_avx2 = blk: {
     break :blk std.Target.x86.featureSetHas(@import("builtin").cpu.features, .avx2);
 };
 
+pub const has_avx512vbmi = blk: {
+    const builtin = @import("builtin");
+    if (builtin.cpu.arch != .x86_64 or builtin.zig_backend != .stage2_llvm) break :blk false;
+    break :blk std.Target.x86.featureSetHas(builtin.cpu.features, .avx512vbmi) and
+        std.Target.x86.featureSetHas(builtin.cpu.features, .avx512bw) and
+        std.Target.x86.featureSetHas(builtin.cpu.features, .evex512);
+};
+
 /// Direction steps (rank, file) in rotational order, and the knight jump each
 /// direction owns: the jump half a step clockwise of it (our assignment).
 const RAY_STEP = [8][2]i32{ .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 }, .{ -1, 1 }, .{ -1, 0 }, .{ -1, -1 }, .{ 0, -1 }, .{ 1, -1 } };
@@ -612,10 +626,19 @@ const SLOT_NONE: u8 = 0xFF;
 
 /// SLOT_SQ[s][slot]: the square in that slot of s's row, or SLOT_OFF.
 /// SLOT_OF[s][t]: the slot of square t in s's row, or SLOT_NONE.
-const SlotTables = struct { sq: [64][64]u8 align(64), of: [64][64]u8 align(64) };
+/// onboard[s]: bit k is 1 iff `sq[s][k] != SLOT_OFF` (for AVX-512VBMI zero-masked `vpermb`).
+const SlotTables = struct {
+    sq: [64][64]u8 align(64),
+    of: [64][64]u8 align(64),
+    onboard: [64]u64 align(64),
+};
 const SLOTS: SlotTables = blk: {
     @setEvalBranchQuota(1_000_000);
-    var st: SlotTables = .{ .sq = .{.{SLOT_OFF} ** 64} ** 64, .of = .{.{SLOT_NONE} ** 64} ** 64 };
+    var st: SlotTables = .{
+        .sq = .{.{SLOT_OFF} ** 64} ** 64,
+        .of = .{.{SLOT_NONE} ** 64} ** 64,
+        .onboard = .{0} ** 64,
+    };
     for (0..64) |s| {
         const r: i32 = @intCast(s / 8);
         const f: i32 = @intCast(s % 8);
@@ -629,9 +652,14 @@ const SLOTS: SlotTables = blk: {
                 if (nr >= 0 and nr < 8 and nf >= 0 and nf < 8) st.sq[s][8 * d + k] = @intCast(nr * 8 + nf);
             }
         }
+        var mask: u64 = 0;
         for (0..64) |i| {
-            if (st.sq[s][i] != SLOT_OFF) st.of[s][st.sq[s][i]] = @intCast(i);
+            if (st.sq[s][i] != SLOT_OFF) {
+                st.of[s][st.sq[s][i]] = @intCast(i);
+                mask |= @as(u64, 1) << @intCast(i);
+            }
         }
+        st.onboard[s] = mask;
     }
     break :blk st;
 };
@@ -743,8 +771,40 @@ inline fn raySpan(x: u64) u64 {
     return hi -% (hi >> 7);
 }
 
-/// The board in class bytes, and its four 16-byte quarters in both lanes.
-const ClassBoard = struct {
+/// The board in class bytes: on AVX-512VBMI, one 64-byte ZMM (`vpshufb`) gathered
+/// in a single zero-masked `vpermb` per focus square; on AVX2, its four 16-byte
+/// quarters in both lanes gathered via four `vpshufb` + three blends.
+const ClassBoard = if (has_avx512vbmi) struct {
+    board: V64,
+
+    inline fn of(pos: *const position.Position) ClassBoard {
+        const lut64: V64 = comptime blk: {
+            var t: [64]u8 = undefined;
+            for (0..4) |q| @memcpy(t[16 * q ..][0..16], &PIECE_CLASS);
+            break :blk t;
+        };
+        const mb: *const [64]u8 = @ptrCast(&pos.mailbox);
+        const idx: V64 = mb.*;
+        const b = asm ("vpshufb %[idx], %[tbl], %[out]"
+            : [out] "=v" (-> V64),
+            : [tbl] "v" (lut64),
+              [idx] "v" (idx),
+        );
+        return .{ .board = b };
+    }
+
+    /// The board seen from `s`: class byte per slot (off-board slots zeroed via
+    /// `SLOTS.onboard[s]` mask in a single zero-masked AVX-512VBMI `vpermb`).
+    inline fn view(cb: *const ClassBoard, s: u6) V64 {
+        const idx: V64 = SLOTS.sq[s];
+        return asm ("vpermb %[board], %[idx], %[out] {%[k]}{z}"
+            : [out] "=v" (-> V64),
+            : [board] "v" (cb.board),
+              [idx] "v" (idx),
+              [k] "{k1}" (SLOTS.onboard[s]),
+        );
+    }
+} else struct {
     q: [4]V32,
 
     inline fn of(pos: *const position.Position) ClassBoard {
@@ -832,9 +892,200 @@ const RayFocus = struct {
 /// emitMoveDelta move by move).
 pub fn emitMoveDeltaRay2(pos: *const position.Position, changes: []const SquareChange, sink: anytype) void {
     std.debug.assert(changes.len == 2);
+    if (changes[0].old != .none and changes[0].new == .none and changes[1].new != .none) {
+        emitMoveDeltaRay2Ordered(pos, changes[0], changes[1], sink);
+        return;
+    }
+    if (changes[1].old != .none and changes[1].new == .none and changes[0].new != .none) {
+        emitMoveDeltaRay2Ordered(pos, changes[1], changes[0], sink);
+        return;
+    }
     const flips = kingFlips(pos);
     const cb = ClassBoard.of(pos);
     for (0..2) |i| emitRayFocus(pos, &cb, changes[i], changes[1 - i], flips.w, flips.b, sink);
+}
+
+/// Pure-scalar emission masks extracted from `ClassBoard` for a 2-square move.
+/// Separating the AVX2 class-board/view gathers from the scalar emission loops
+/// prevents LLVM from keeping `ClassBoard` (4 YMM) and `V64` (2 YMM) live
+/// across `sink.emitPair` loops (which previously caused ~119 YMM stack
+/// spills/reloads in `FullThreatState.advanceMoveImpl`).
+const Ray2Plan = struct {
+    // Focus 0: vacated `from_chg.sq`
+    tg_f: u64,
+    att_f: u64,
+    sl_f: u64,
+    near1_f: u64,
+    sc_f: u8,
+    // Focus 1: arrival `to_chg.sq`
+    // Capture (`to_chg.old != .none`) populates `t_a = tg_t_old`, `t_b = att_t_old`;
+    // quiet (`to_chg.old == .none`) populates `t_a = sl_t`, `t_b = nearu_t`.
+    t_a: u64,
+    t_b: u64,
+    tg_t_new: u64,
+    att_t_new: u64,
+    sc_t: u8,
+};
+
+inline fn extractRay2Plan(pos: *const position.Position, from_chg: SquareChange, to_chg: SquareChange) Ray2Plan {
+    const cb = ClassBoard.of(pos);
+    const zero: V64 = @splat(0);
+    const sliders_at: V64 = SLIDERS_AT;
+
+    // Focus 0: vacated `from_chg.sq` (`new == .none`, partner `to_chg` occupied post-move).
+    const vf = cb.view(from_chg.sq);
+    const occ1_f = ~@as(u64, @bitCast(vf == zero));
+    const sc_f = SLOTS.of[from_chg.sq][to_chg.sq];
+    const cbit_f: u64 = if (sc_f != SLOT_NONE) @as(u64, 1) << @intCast(sc_f & 63) else 0;
+    std.debug.assert((occ1_f & cbit_f) == cbit_f);
+    const occ0_f = (occ1_f & ~cbit_f) | (if (to_chg.old != .none) cbit_f else 0);
+    const near0_f = nearestPerRay(occ0_f);
+    const near1_f = nearestPerRay(occ1_f); // == nearu since occ1 | cbit == occ1
+    const seen_f = near1_f & ~cbit_f;
+    const kc_f = KEPT_CLASS[@intFromEnum(from_chg.old)];
+    const k1_f = slotsWith(vf, @splat(kc_f));
+    const k0_f = (k1_f & ~cbit_f) | (if (PIECE_CLASS[@intFromEnum(to_chg.old)] & kc_f != 0) cbit_f else 0);
+    const tg_f = OUT_SLOTS[@intFromEnum(from_chg.old)] & near0_f & k0_f;
+    const att_f = slotsWith(vf, INCOMING[@intFromEnum(from_chg.old.pieceType())]) & seen_f;
+    const sl_f = slotsWith(vf, sliders_at) & seen_f;
+
+    // Focus 1: arrival `to_chg.sq` (`new != .none`, partner `from_chg` occupied pre-move).
+    const vt = cb.view(to_chg.sq);
+    const occ1_t = ~@as(u64, @bitCast(vt == zero));
+    const sc_t = SLOTS.of[to_chg.sq][from_chg.sq];
+    const cbit_t: u64 = if (sc_t != SLOT_NONE) @as(u64, 1) << @intCast(sc_t & 63) else 0;
+    const near1_t = nearestPerRay(occ1_t);
+    const nearu_t = nearestPerRay(occ1_t | cbit_t); // == near0 since from_chg.old != .none
+    const seen_t = nearu_t & ~cbit_t;
+    var t_a: u64 = undefined;
+    var t_b: u64 = undefined;
+    if (to_chg.old != .none) {
+        const kc_old = KEPT_CLASS[@intFromEnum(to_chg.old)];
+        const k1_old = slotsWith(vt, @splat(kc_old));
+        const k0_old = (k1_old & ~cbit_t) | (if (PIECE_CLASS[@intFromEnum(from_chg.old)] & kc_old != 0) cbit_t else 0);
+        t_a = OUT_SLOTS[@intFromEnum(to_chg.old)] & nearu_t & k0_old;
+        t_b = slotsWith(vt, INCOMING[@intFromEnum(to_chg.old.pieceType())]) & seen_t;
+    } else {
+        t_a = slotsWith(vt, sliders_at) & seen_t;
+        t_b = nearu_t;
+    }
+    const kc_new = KEPT_CLASS[@intFromEnum(to_chg.new)];
+    const tg_t_new = OUT_SLOTS[@intFromEnum(to_chg.new)] & near1_t & slotsWith(vt, @splat(kc_new));
+    const att_t_new = slotsWith(vt, INCOMING[@intFromEnum(to_chg.new.pieceType())]) & seen_t;
+
+    return .{
+        .tg_f = tg_f,
+        .att_f = att_f,
+        .sl_f = sl_f,
+        .near1_f = near1_f,
+        .sc_f = sc_f,
+        .t_a = t_a,
+        .t_b = t_b,
+        .tg_t_new = tg_t_new,
+        .att_t_new = att_t_new,
+        .sc_t = sc_t,
+    };
+}
+
+/// Specialized slot-space delta for every legal 2-square move (quiet, capture,
+/// promotion), with `from_chg` (`old != .none, new == .none`) and `to_chg`
+/// (`new != .none`, `old` = `.none` or captured non-king) already ordered.
+/// Eliminates the 4 dead branches/loops (add/incoming-new on `from`, xray-add
+/// on `to`) and 2 redundant `nearestPerRay` computations (`nearu == near1` on
+/// `from` because `to` is occupied post-move; `near0 == nearu` on `to` because
+/// `from` was occupied pre-move). Bit-exact with `emitMoveDeltaRay2`.
+pub inline fn emitMoveDeltaRay2Ordered(pos: *const position.Position, from_chg: SquareChange, to_chg: SquareChange, sink: anytype) void {
+    std.debug.assert(from_chg.old != .none and from_chg.new == .none and to_chg.new != .none);
+    std.debug.assert(to_chg.old != .white_king and to_chg.old != .black_king);
+    const plan = extractRay2Plan(pos, from_chg, to_chg);
+    const flips = kingFlips(pos);
+    const wflip = flips.w;
+    const bflip = flips.b;
+    const mb = &pos.mailbox;
+
+    // Focus 0: vacated `from_chg.sq` (`new == .none`, partner `to_chg` occupied post-move).
+    {
+        const s = from_chg.sq;
+        const row = &SLOTS.sq[s];
+
+        var tg = plan.tg_f;
+        if (tg != 0) {
+            std.debug.assert(@intFromEnum(from_chg.old.pieceType()) < 5);
+            const g = GroupPair.of(from_chg.old, s, wflip, bflip);
+            while (tg != 0) : (tg &= tg - 1) {
+                const slot: u8 = @ctz(tg);
+                const t: u6 = @intCast(row[slot]);
+                g.emit(false, t, if (slot == plan.sc_f) to_chg.old else mb[t], wflip, bflip, sink);
+            }
+        }
+        var att = plan.att_f;
+        while (att != 0) : (att &= att - 1) {
+            const x: u6 = @intCast(row[@ctz(att)]);
+            GroupPair.of(mb[x], x, wflip, bflip).emit(false, s, from_chg.old, wflip, bflip, sink);
+        }
+        emitRayXraySliders(true, pos, s, plan.sl_f, plan.near1_f, plan.sc_f, to_chg.old, wflip, bflip, sink);
+    }
+
+    // Focus 1: arrival `to_chg.sq` (`new != .none`, partner `from_chg` occupied pre-move).
+    {
+        const s = to_chg.sq;
+        const row = &SLOTS.sq[s];
+
+        if (to_chg.old != .none) {
+            var tg = plan.t_a;
+            if (tg != 0) {
+                const g = GroupPair.of(to_chg.old, s, wflip, bflip);
+                while (tg != 0) : (tg &= tg - 1) {
+                    const slot: u8 = @ctz(tg);
+                    const t: u6 = @intCast(row[slot]);
+                    g.emit(false, t, if (slot == plan.sc_t) from_chg.old else mb[t], wflip, bflip, sink);
+                }
+            }
+            var att = plan.t_b;
+            while (att != 0) : (att &= att - 1) {
+                const x: u6 = @intCast(row[@ctz(att)]);
+                GroupPair.of(mb[x], x, wflip, bflip).emit(false, s, to_chg.old, wflip, bflip, sink);
+            }
+        } else {
+            emitRayXraySliders(false, pos, s, plan.t_a, plan.t_b, plan.sc_t, from_chg.old, wflip, bflip, sink);
+        }
+
+        var tg = plan.tg_t_new;
+        if (tg != 0) {
+            std.debug.assert(@intFromEnum(to_chg.new.pieceType()) < 5);
+            const g = GroupPair.of(to_chg.new, s, wflip, bflip);
+            while (tg != 0) : (tg &= tg - 1) {
+                const t: u6 = @intCast(row[@ctz(tg)]);
+                g.emit(true, t, mb[t], wflip, bflip, sink);
+            }
+        }
+        var att = plan.att_t_new;
+        while (att != 0) : (att &= att - 1) {
+            const x: u6 = @intCast(row[@ctz(att)]);
+            GroupPair.of(mb[x], x, wflip, bflip).emit(true, s, to_chg.new, wflip, bflip, sink);
+        }
+    }
+}
+
+inline fn emitRayXraySliders(comptime add: bool, pos: *const position.Position, s: u6, sl: u64, near: u64, sc: u8, c_old: piece.Piece, wflip: u6, bflip: u6, sink: anytype) void {
+    if (sl == 0) return;
+    const row = &SLOTS.sq[s];
+    const mb = &pos.mailbox;
+    const beyond = std.math.rotr(u64, near & ~KNIGHT_SLOTS, 32);
+    const valid = raySpan(sl) & raySpan(beyond);
+    var a = sl & valid;
+    var v = beyond & valid;
+    while (a != 0) : ({
+        a &= a - 1;
+        v &= v - 1;
+    }) {
+        const x: u6 = @intCast(row[@ctz(a)]);
+        const vslot: u8 = (@as(u8, @ctz(v)) + 32) & 63;
+        const vt: u6 = @intCast(row[vslot]);
+        const vp = if (!add and vslot == sc) c_old else mb[vt];
+        const g = GroupPair.of(mb[x], x, wflip, bflip);
+        if (g.isFeature(vp)) g.emit(add, vt, vp, wflip, bflip, sink);
+    }
 }
 
 inline fn emitRayFocus(pos: *const position.Position, cb: *const ClassBoard, f: SquareChange, o: SquareChange, wflip: u6, bflip: u6, sink: anytype) void {
@@ -1247,6 +1498,35 @@ test "full-threats ray-slot walk equals the direct delta over game trees and ran
             try checkRayMove(&pos, mv);
             var st: make_unmake.StateInfo = .{};
             _ = make_unmake.makeMove(&pos, mv, &st);
+        }
+    }
+}
+
+test "full-threats ClassBoard.view and SLOTS.onboard match scalar reference across all 64 squares" {
+    if (comptime !has_avx2) return error.SkipZigTest;
+    for (0..64) |s| {
+        for (0..64) |k| {
+            const bit = (SLOTS.onboard[s] >> @intCast(k)) & 1;
+            const want_bit: u64 = @intFromBool(SLOTS.sq[s][k] != SLOT_OFF);
+            try std.testing.expectEqual(want_bit, bit);
+        }
+    }
+    const fens = [_][]const u8{
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "1k6/1P6/8/8/8/8/6p1/K6R w - - 0 1",
+    };
+    for (fens) |f| {
+        const pos = try fen.parse(f);
+        const cb = ClassBoard.of(&pos);
+        for (0..64) |s| {
+            const got: [64]u8 = cb.view(@intCast(s));
+            for (0..64) |k| {
+                const sq = SLOTS.sq[s][k];
+                const want: u8 = if (sq == SLOT_OFF) 0 else PIECE_CLASS[@intFromEnum(pos.mailbox[sq])];
+                try std.testing.expectEqual(want, got[k]);
+            }
         }
     }
 }

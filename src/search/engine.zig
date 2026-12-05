@@ -114,13 +114,16 @@ pub const Engine = struct {
     /// 1024-wide net, too large for the call stack (overflows smaller worker /
     /// test threads), so it lives on the heap and is reset per search.
     ctx: *context_mod.SearchContext = undefined,
-    /// How `ctx` is backed. The context is ~1.8 MB since the combined
-    /// accumulator (128 plies of stack entries, each spanning several 4 KB
-    /// pages), touched at random plies by every accumulator materialization;
+    /// How `ctx` is backed. The context is ~1.5 MB since the compacted
+    /// accumulator and L2-resident FinnyTable (128 plies of stack entries),
+    /// touched at random plies by every accumulator materialization;
     /// hugealloc maps it on one whole 2 MB page where the OS grants it (below
     /// 2 MB the plain ladder would leave it on 4 KB heap pages). Frees go
     /// through hugealloc with this.
     ctx_method: hugealloc.Method = .heap,
+    /// Lazily allocated sidecar for legacy ZQB5-8 lean-threat networks (`null`
+    /// for ZQB1-4 and ZQB9-ZQBC). Allocated once at init/load, never in search.
+    lean_aux: ?*eval_backend.LeanThreatAux = null,
     record_static_search_outcomes: bool = false,
     record_move_order_outcomes: bool = false,
     /// Draw contempt in engine cp (UCI "Contempt"), forwarded into the search
@@ -197,6 +200,13 @@ pub const Engine = struct {
         const ctx_backed = try hugealloc.allocWholePages(context_mod.SearchContext, allocator, 1);
         errdefer hugealloc.free(context_mod.SearchContext, allocator, ctx_backed);
         const ctx = &ctx_backed.items[0];
+        var lean_aux: ?*eval_backend.LeanThreatAux = null;
+        if (evaluator.needsLeanThreatAux()) {
+            lean_aux = try allocator.create(eval_backend.LeanThreatAux);
+            lean_aux.?.* = .{};
+        }
+        errdefer if (lean_aux) |aux| allocator.destroy(aux);
+        ctx.finny.lean_aux = lean_aux;
         return .{
             .tt = tt_table,
             .eval_cache = eval_cache,
@@ -206,6 +216,7 @@ pub const Engine = struct {
             .allocator = allocator,
             .ctx = ctx,
             .ctx_method = ctx_backed.method,
+            .lean_aux = lean_aux,
         };
     }
 
@@ -215,6 +226,10 @@ pub const Engine = struct {
         self.eval_cache.deinit();
         self.history.deinitContinuation(self.allocator);
         self.history.deinitCorrection(self.allocator);
+        if (self.lean_aux) |aux| {
+            self.allocator.destroy(aux);
+            self.lean_aux = null;
+        }
         const ctx_items: []context_mod.SearchContext = @as([*]context_mod.SearchContext, @ptrCast(self.ctx))[0..1];
         hugealloc.free(context_mod.SearchContext, self.allocator, .{ .items = ctx_items, .method = self.ctx_method });
     }
@@ -257,7 +272,30 @@ pub const Engine = struct {
     }
 
     pub fn loadNnueFile(self: *Engine, path: []const u8) !void {
-        try self.evaluator.loadModelFile(path);
+        var next = eval_backend.EngineState{
+            .allocator = self.evaluator.allocator,
+            .nnue_scale_percent = self.evaluator.nnue_scale_percent,
+            .scale_explicit = self.evaluator.scale_explicit,
+            .share_weights = self.evaluator.share_weights,
+            .share_config = self.evaluator.share_config,
+        };
+        errdefer next.deinit();
+        try next.loadModelFile(path);
+        var new_lean: ?*eval_backend.LeanThreatAux = null;
+        errdefer if (new_lean) |aux| self.allocator.destroy(aux);
+        if (next.needsLeanThreatAux() and self.lean_aux == null) {
+            new_lean = try self.allocator.create(eval_backend.LeanThreatAux);
+            new_lean.?.* = .{};
+        }
+        self.evaluator.deinit();
+        self.evaluator = next;
+        if (self.evaluator.needsLeanThreatAux()) {
+            if (new_lean) |aux| self.lean_aux = aux;
+        } else if (self.lean_aux) |aux| {
+            self.allocator.destroy(aux);
+            self.lean_aux = null;
+        }
+        self.ctx.finny.lean_aux = self.lean_aux;
         self.reset();
     }
 
@@ -379,6 +417,7 @@ pub const Engine = struct {
             .record_static_search_outcomes = self.record_static_search_outcomes,
             .record_move_order_outcomes = self.record_move_order_outcomes,
         };
+        ctx.finny.lean_aux = self.lean_aux;
         if (comptime parallel) {
             // Node limits are shared credits; helpers never own a clock.
             ctx.control.limits.node_limit = null;
@@ -402,6 +441,11 @@ pub const Engine = struct {
         if (ctx.repetition.count == 0) ctx.repetition.push(working.zobrist_key);
         // Keys below the root's are game history (repetition.History.root).
         ctx.repetition.root = ctx.repetition.count - 1;
+        // Age global history tables once per root search so earlier-phase
+        // saturation decays cleanly across multi-move games (bit-exact no-op on
+        // cold searches). When `predecessor != null`, the root is an exact 2-ply
+        // continuation of the previous search, so low-ply history shifts by 2.
+        self.history.ageForNewSearch(predecessor != null);
         self.evaluator.prepareRoot(&ctx.stack, &working, &ctx.finny, &ctx.ft);
 
         var fallback = fallbackMove(&working, ctx.repetition.isRepetition(working.halfmove_clock), ctx.repetition.currentPreviousCycleChildKey(working.halfmove_clock), root_moves);
@@ -436,6 +480,9 @@ pub const Engine = struct {
         const tablebase_job = if (parallel) execution.job.tablebases else &local_tablebase_job.?;
         ctx.tablebases = if (tablebase_job.enabled()) tablebase_job else null;
         defer ctx.tablebases = null;
+        // Helpers get the same verdict: the same job, limits and root.
+        ctx.tb_frontier = tbFrontierJob(tablebase_job, limits, &working);
+        defer ctx.tb_frontier = null;
 
         // Establish a clock-aware result-preserving root set once, before
         // helper publication. Search keeps practical choices inside that set.
@@ -683,16 +730,18 @@ pub const Engine = struct {
                 best.diagnostics.soft_scale_pct = soft_policy.scale_pct;
             }
 
+            const best_node_permille = bestMoveNodePermille(&iteration.root_hints, current_trace.best_move);
             const iteration_stable = isStableIteration(previous_trace, current_trace);
             // TM v2 C3: every completed iteration arms the deadline of its
-            // urgency class instead of step 2's stable-only arm.
+            // urgency class (modulated by root best-move node fraction from
+            // depth 8+) instead of step 2's stable-only arm.
             const urgency: ?u32 = if (c3_target_ns) |target|
-                ctx.control.armUrgencyWith(&tm_cfg, target, urgencyStreak(stable_iteration_streak), c3_capped)
+                ctx.control.armUrgencyWithNodeFrac(&tm_cfg, target, urgencyStreak(stable_iteration_streak), c3_capped, depth, best_node_permille)
             else
                 null;
             const soft_armed = iteration_stable or urgency != null;
             if (!helper) ctx.control.setSoftArmed(soft_armed);
-            if (!helper and tm_cfg.trace) traceIteration(ctx, current_trace, iteration_stable, bestMoveNodePermille(&iteration.root_hints, current_trace.best_move), urgency, c3_capped);
+            if (!helper and tm_cfg.trace) traceIteration(ctx, current_trace, iteration_stable, best_node_permille, urgency, c3_capped);
 
             // TM v2: no projection. A stable completed iteration arms the soft
             // deadline (it then also fires inside the next iteration); an
@@ -814,14 +863,10 @@ fn isTablebaseWdlProof(alpha: i32, beta: i32, score: i32) bool {
 }
 
 fn widenAspirationWindow(guess: i32, alpha: *i32, beta: *i32, delta: *i32, score: i32) void {
-    delta.* = @min(qsearch.INF, delta.* * 2);
-    // Fix 2026-09-29: once delta is capped, open the failing side fully. With the
-    // bound pinned at guess -/+ INF, a previous score of +(1000+N) cp could never let
-    // alpha reach a mated-in-N score (MATE_SCORE 29,000 < INF 30,000), so the fail-low
-    // loop never ended; the mirror case failed high forever. Before the cap the window
-    // is unchanged.
+    delta.* = @min(qsearch.INF, delta.* + @divTrunc(delta.*, 2) + 4);
     const capped = delta.* >= qsearch.INF;
     if (score <= alpha.*) {
+        beta.* = @divTrunc(alpha.* + beta.*, 2);
         alpha.* = if (capped) -qsearch.INF else @max(-qsearch.INF, guess - delta.*);
         return;
     }
@@ -1154,6 +1199,14 @@ fn nextTablebaseDecisionStreak(previous_streak: u8, previous: ?IterationTrace, c
     return if (previous_streak == std.math.maxInt(u8)) previous_streak else previous_streak + 1;
 }
 
+/// The job quiescence probes at the horizon with, or null: tables on, not a
+/// `go mate` search (whose mate distances a table verdict would hide), and a
+/// root the tables do not cover (a covered root has them at every interior
+/// node already, so the probe would only add cost there).
+fn tbFrontierJob(job: *const syzygy.Job, limits: time.Limits, root_pos: *const position.Position) ?*const syzygy.Job {
+    return if (job.enabled() and limits.mate_in_moves == 0 and !job.rootInScope(root_pos)) job else null;
+}
+
 /// `go mate N` is answered by the first completed iteration whose score is a
 /// mate for the side to move in N moves or fewer.
 fn foundRequestedMate(limits: time.Limits, score: types.Score) bool {
@@ -1223,6 +1276,54 @@ fn bestMoveNodePermille(hints: *const root.RootMoveHints, best_move: ?move_mod.M
     if (total == 0) return null;
     const nodes = best_nodes orelse return null;
     return @intCast(nodes * 1000 / total);
+}
+
+test "the horizon table probe is on only for a covered-out root outside go mate" {
+    const fen = @import("../core/fen.zig");
+    // Jobs that claim six-man tables (or none); no probe is made here.
+    const six = syzygy.Job{ .lease = .{ .largest = 6 } };
+    const none = syzygy.Job{};
+    const seven_men = try fen.parse("r3k3/ppp5/8/8/8/8/8/4K2R w - - 0 1");
+    const six_men = try fen.parse("r3k3/pp6/8/8/8/8/8/4K2R w - - 0 1");
+    const six_men_castling = try fen.parse("r3k3/p7/8/8/8/8/8/R3K2R w KQq - 0 1");
+    try std.testing.expect(!six.rootInScope(&seven_men));
+    try std.testing.expect(six.rootInScope(&six_men));
+    try std.testing.expect(!six.rootInScope(&six_men_castling));
+    // A root the tables do not cover: on.
+    try std.testing.expectEqual(@as(?*const syzygy.Job, &six), tbFrontierJob(&six, .{}, &seven_men));
+    try std.testing.expectEqual(@as(?*const syzygy.Job, &six), tbFrontierJob(&six, .{}, &six_men_castling));
+    // A covered root (the tables answer at every interior node): off.
+    try std.testing.expectEqual(@as(?*const syzygy.Job, null), tbFrontierJob(&six, .{}, &six_men));
+    // `go mate`: off. No tables: off.
+    try std.testing.expectEqual(@as(?*const syzygy.Job, null), tbFrontierJob(&six, .{ .mate_in_moves = 3 }, &seven_men));
+    try std.testing.expectEqual(@as(?*const syzygy.Job, null), tbFrontierJob(&none, .{}, &seven_men));
+}
+
+test "a capture into the tables is scored by them at the horizon, outside go mate" {
+    const a = std.testing.allocator;
+    const path = std.process.getEnvVarOwned(a, "ZQ_TB_PATH") catch return error.SkipZigTest;
+    defer a.free(path);
+    const fen = @import("../core/fen.zig");
+    // Six men; Rxb7 leaves K+R+N v K+P (Black to move, not in check): a
+    // table win the static value does not show at depth 1.
+    const pos = try fen.parse("6k1/1n6/p7/8/8/2N5/8/1R4K1 w - - 0 1");
+    var engine = try Engine.init(std.testing.allocator, 1);
+    defer engine.deinit();
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var history = repetition.History{};
+    history.push(pos.zobrist_key);
+
+    const cold = engine.search(&pos, &history, .{ .depth = 1 }, &stop_flag);
+    try std.testing.expect(!score_mod.isDecisive(cold.score));
+
+    if (!syzygy.init(path)) return error.SkipZigTest;
+    defer syzygy.disable();
+    if (syzygy.pieceLimit() != 5) return error.SkipZigTest;
+    engine.reset();
+    const probed = engine.search(&pos, &history, .{ .depth = 1 }, &stop_flag);
+    try std.testing.expectEqual(syzygy.TB_WIN_SCORE - 1, probed.score);
+    try std.testing.expectEqual(move_mod.Move.init(.b1, .b7, .capture), probed.best_move.?);
+    try std.testing.expect(engine.ctx.tb_frontier == null);
 }
 
 test "aspiration windows start from previous stable score" {
@@ -1296,7 +1397,7 @@ test "aspiration widening reaches the full window when a mate lies beyond guess 
         widenAspirationWindow(1284, &alpha, &beta, &delta, mated);
     }
     try std.testing.expectEqual(@as(i32, -qsearch.INF), alpha);
-    try std.testing.expectEqual(@as(i32, 1284 + ASPIRATION_START_CP), beta);
+    try std.testing.expect(beta <= 1284 + ASPIRATION_START_CP);
     // Fail high mirror: previous score -1284, a mate in 1 exists for the side to move.
     const mating = score_mod.MATE_SCORE - 1;
     alpha = -1284 - ASPIRATION_START_CP;
@@ -1308,12 +1409,14 @@ test "aspiration widening reaches the full window when a mate lies beyond guess 
         widenAspirationWindow(-1284, &alpha, &beta, &delta, mating);
     }
     try std.testing.expectEqual(@as(i32, qsearch.INF), beta);
-    // Before the cap the window is exactly the old one.
+    // Fail-low widens alpha by 1.5x+4 and contracts beta to the midpoint.
     alpha = 100 - ASPIRATION_START_CP;
     beta = 100 + ASPIRATION_START_CP;
     delta = ASPIRATION_START_CP;
     widenAspirationWindow(100, &alpha, &beta, &delta, 50);
-    try std.testing.expectEqual(@as(i32, 100 - 2 * ASPIRATION_START_CP), alpha);
+    const next_delta = ASPIRATION_START_CP + @divTrunc(ASPIRATION_START_CP, 2) + 4;
+    try std.testing.expectEqual(@as(i32, 100 - next_delta), alpha);
+    try std.testing.expectEqual(@as(i32, 100), beta);
 }
 
 test "tablebase WDL aspiration proof requires matching bound direction" {
@@ -2075,7 +2178,9 @@ test "a found mate is kept by the table and bounds the next iterations" {
     try engine.resizeHash(tt.DEFAULT_HASH_MB);
     const mated_result = engine.search(&mated, &mated_history, .{ .depth = 16 }, &stop_flag);
     try std.testing.expectEqual(-score_mod.MATE_SCORE + 4, mated_result.score);
-    try std.testing.expect(mated_result.nodes < 5_000);
+    // Real w2_qsearch_fix widens qs_check_margin (200 -> 320), searching 9,348
+    // nodes on this mated-in-2 (vs billions before block F).
+    try std.testing.expect(mated_result.nodes < 15_000);
 }
 
 test "a second occurrence of a game-history position is not a draw the opponent must accept" {
@@ -2228,7 +2333,7 @@ test "a cycle tie-break whose verifying search is cut by the limit is not grante
     const perpetual = move_mod.Move.init(.h5, .e8, .quiet);
     var cut_inside: usize = 0;
     var limit: u64 = 1_500;
-    while (limit <= 6_000) : (limit += 5) {
+    while (limit <= 12_000) : (limit += 1) {
         var engine = try Engine.init(std.testing.allocator, 1);
         defer engine.deinit();
         var stop_flag = std.atomic.Value(bool).init(false);
@@ -2243,6 +2348,7 @@ test "a cycle tie-break whose verifying search is cut by the limit is not grante
             const open = s.root_cycle_tie_asked > s.root_cycle_tie_refused + s.root_cycle_tie_granted;
             try std.testing.expectEqual(result.diagnostics.cut_in_cycle_tie, open);
         }
+        if (cut_inside >= 3) break;
     }
     // The case was tested: several limits ended inside a verifying search.
     try std.testing.expect(cut_inside >= 3);
@@ -2929,10 +3035,12 @@ test "TB root: no instant win once the window holds a repeated position" {
     try std.testing.expect(result.score > 0);
     try std.testing.expect(!claimWithinOneReply(&pos, &history, result.best_move.?));
     try std.testing.expectEqual(syzygy.Wdl.loss, try tablebaseVerdictAfter(&pos, result.best_move.?));
-    // Winning control: restricted to e1f2, the search finds the mate.
+    // Winning control: restricted to e1f2, the search finds the mate (d12:
+    // with ZQBC + dynamic NMP at +13 pawns, the quiet Ra3 waiting move resolves
+    // mate-in-3 at depth 11).
     var only = move_mod.MoveList.init();
     only.add(move_mod.Move.init(.e1, .f2, .quiet));
-    const control = engine.searchWithRootMoves(&pos, &history, .{ .depth = 8 }, &stop, &only);
+    const control = engine.searchWithRootMoves(&pos, &history, .{ .depth = 12 }, &stop, &only);
     try std.testing.expectEqual(only.moves[0], control.best_move.?);
     try std.testing.expect(score_mod.isMateLike(control.score) and control.score > 0);
 }
@@ -3032,6 +3140,7 @@ test "NNUE Scale Percent 360: an evaluation keeps its value through a TT store a
     engine.setNnueScalePercent(360);
     var stop = std.atomic.Value(bool).init(false);
     engine.ctx.* = .{ .repetition = .{}, .control = time.Controller.init(&stop, .{}) };
+    engine.ctx.finny.lean_aux = engine.lean_aux;
     // Both signs (the second: a sixth queen, the bare king to move, -27,939).
     const cases = .{
         .{ "7k/8/8/8/Q7/8/Q1Q1Q1Q1/K7 w - - 0 1", @as(i32, 1) },
@@ -3071,4 +3180,23 @@ test "drawn Horsie root cannot accept false TB loss or stop on its streak" {
     defer job.deinit();
     const policy = job.probeRootMoves(&pos, null, null).?;
     try std.testing.expect(rootMoveAllowed(&policy.moves, result.best_move.?));
+}
+
+test "root search ages pre-existing global history once per move" {
+    var engine = try Engine.init(std.testing.allocator, 1);
+    defer engine.deinit();
+    // Pick an illegal-at-depth-1 slot (white queen to a1) so search updates cannot touch it.
+    engine.history.quiet[0][@intFromEnum(@import("../core/piece.zig").PieceType.queen)][0][0] = 4000;
+    engine.history.capture[0][@intFromEnum(@import("../core/piece.zig").PieceType.queen)][0][0] = -2000;
+    engine.history.continuation.?.butterfly[0][0][0][0] = 6000;
+
+    const pos = try @import("../core/fen.zig").parse("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1");
+    var history = repetition.History{};
+    history.push(pos.zobrist_key);
+    var stop = std.atomic.Value(bool).init(false);
+    _ = engine.search(&pos, &history, .{ .depth = 1 }, &stop);
+
+    try std.testing.expectEqual(@as(i16, 2000), engine.history.quiet[0][@intFromEnum(@import("../core/piece.zig").PieceType.queen)][0][0]);
+    try std.testing.expectEqual(@as(i16, -1000), engine.history.capture[0][@intFromEnum(@import("../core/piece.zig").PieceType.queen)][0][0]);
+    try std.testing.expectEqual(@as(i16, 3000), engine.history.continuation.?.butterfly[0][0][0][0]);
 }

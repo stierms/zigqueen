@@ -1,8 +1,8 @@
 const std = @import("std");
-const build_options = @import("build_options");
 const move_mod = @import("../core/move.zig");
 const piece = @import("../core/piece.zig");
 const position = @import("../core/position.zig");
+const square = @import("../core/square.zig");
 const types = @import("../core/types.zig");
 const make_unmake = @import("../movegen/make_unmake.zig");
 const nnue768 = @import("../eval/nnue768.zig");
@@ -17,7 +17,10 @@ pub const AccState = enum(u2) { clean, dirty_move, dirty_null };
 
 pub const StackEntry = struct {
     state: make_unmake.StateInfo = .{},
-    acc: nnue768.Accumulator = .{},
+    /// Index into `SearchStack.accs` holding this ply's accumulator. Normal
+    /// moves write slot `ply`; null moves alias `parent.acc_slot` directly with
+    /// zero bytes copied (avoiding a 6.4 KB accumulator copy on every NMP probe).
+    acc_slot: u8 = 0,
     acc_state: AccState = .clean,
     /// Deferred applyMove input (valid while acc_state == .dirty_move): the move
     /// that produced this ply. Everything else applyMove needs is recovered at
@@ -41,33 +44,62 @@ pub const StackEntry = struct {
     /// this node (extension_bound.zig bounds it). Written by the parent before it
     /// searches the node.
     ext_sum: u8 = 0,
-    /// LMR reduction used by the parent to reach this child. The release
-    /// flavour stores no field bytes; shallow_arms' accessors compile away.
-    parent_lmr_reduction: if (build_options.tuning) u16 else void = if (build_options.tuning) 0 else {},
+    /// Number of move-loop beta cutoffs taken by children at this ply across
+    /// the parent's sibling moves. Sits in existing struct padding (zero size
+    /// growth) and drives extra LMR once sibling cutoffs accumulate (`> 3`).
+    cutoff_cnt: u8 = 0,
+    /// LMR reduction used by the parent to reach this child. Sits in existing
+    /// struct padding next to `ext_sum` and `cutoff_cnt` (zero size growth).
+    parent_lmr_reduction: u8 = 0,
 };
 
-/// Quiet moves one negamax node searched without a cutoff, with their moving
-/// piece types (the history malus input at a later quiet cutoff). Slots live
-/// in SearchContext.tried_quiets, one per ply.
-pub const TriedQuiets = struct {
+fn initEntries() [MAX_PLY]StackEntry {
+    var out = [_]StackEntry{.{}} ** MAX_PLY;
+    for (&out, 0..) |*e, i| e.acc_slot = @intCast(i);
+    return out;
+}
+
+/// One capture searched without a cutoff: enough to penalize its capture-history
+/// slot on a later beta cutoff (quiet or tactical).
+pub const TriedCapture = struct {
+    to: square.Square,
+    moved_piece: piece.PieceType,
+    captured_piece: piece.PieceType,
+};
+
+pub const MAX_TRIED_CAPTURES: usize = 64;
+
+/// Quiet and capture moves one negamax node searched without a cutoff (the
+/// history malus inputs at a later beta cutoff). Slots live in
+/// SearchContext.tried_moves, one per ply, keeping negamax's frame < 4 KB.
+pub const TriedMoves = struct {
     moves: [move_mod.MAX_MOVES]move_mod.Move,
     pieces: [move_mod.MAX_MOVES]piece.PieceType,
+    captures: [MAX_TRIED_CAPTURES]TriedCapture,
 };
 
 pub const SearchStack = struct {
-    entries: [MAX_PLY]StackEntry = [_]StackEntry{.{}} ** MAX_PLY,
+    /// Hot per-ply search state (compact ~128B stride, all 128 plies fit in
+    /// ~16 KB = 100% L1D & DTLB resident instead of 18 KB/ply apart).
+    entries: [MAX_PLY]StackEntry = initEntries(),
     /// Length of the contiguous CLEAN accumulator prefix on the live line: every
-    /// entry in 0..=clean_depth holds the accumulator for its own ply, and every
+    /// entry in 0..=clean_depth has a valid `acc_slot` in `accs`, and every
     /// ply made since the last materialization is above it. Maintained by
     /// prepareRoot (0), onMakeMove/onMakeNullMove (min with the parent ply) and
-    /// ensureMaterialized (set to the materialized ply) — perf-r5: the walk used
-    /// to REDISCOVER this by scanning acc_state down from `ply`, one dependent
-    /// load per ply into entries that sit ~18KB (>1 page) apart.
+    /// ensureMaterialized (set to the materialized ply).
     clean_depth: usize = 0,
+    /// Cold accumulator storage split out of `StackEntry` so `negamax`/`qsearch`
+    /// never stride across multi-KB NNUE accumulators when touching `ply-2..ply+1`.
+    accs: [MAX_PLY]nnue768.Accumulator = [_]nnue768.Accumulator{.{}} ** MAX_PLY,
 
     pub fn entry(self: *SearchStack, ply: usize) *StackEntry {
         std.debug.assert(ply < self.entries.len);
         return &self.entries[ply];
+    }
+
+    pub inline fn acc(self: *SearchStack, ply: usize) *nnue768.Accumulator {
+        std.debug.assert(ply < self.entries.len);
+        return &self.accs[self.entries[ply].acc_slot];
     }
 };
 

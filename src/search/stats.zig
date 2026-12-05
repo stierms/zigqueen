@@ -198,6 +198,10 @@ pub const SearchStats = struct {
     // miss, so hits/probes IS the hit-after-TT-miss rate.
     eval_cache_probes: u64 = 0,
     eval_cache_hits: u64 = 0,
+    /// Quiescence's horizon table probes (qsearch.searchDepth, ctx.tb_frontier)
+    /// and those the tables answered.
+    tb_frontier_probes: u64 = 0,
+    tb_frontier_hits: u64 = 0,
     eval_cache_q_probes: u64 = 0,
     eval_cache_q_hits: u64 = 0,
     quiet_futility_prunes: u64 = 0,
@@ -304,6 +308,21 @@ pub const SearchStats = struct {
     lmr_deep_reductions: u64 = 0,
     lmr_cut_deep_reductions: u64 = 0,
     lmr_all_deep_reductions: u64 = 0,
+    /// Forward quiet futility with the countermove as its second exemption
+    /// (root.zig futilityExemptSecond), moves futility would prune without
+    /// an exemption, not giving check: the countermove only it exempts
+    /// (saved; then searched: raised alpha / cut), and the second killer only
+    /// the killer rule exempts (denied; of them where the countermove is not
+    /// a legal move of the node; searched in a build without the swap:
+    /// raised alpha / cut).
+    futility_counter_saved: u64 = 0,
+    futility_counter_saved_raised: u64 = 0,
+    futility_counter_saved_cut: u64 = 0,
+    futility_killer_b_denied: u64 = 0,
+    futility_killer_b_denied_counter_illegal: u64 = 0,
+    futility_killer_b_denied_searched: u64 = 0,
+    futility_killer_b_denied_raised: u64 = 0,
+    futility_killer_b_denied_cut: u64 = 0,
     lmr_researches: u64 = 0,
     lmr_pv_researches: u64 = 0,
     lmr_nonpv_researches: u64 = 0,

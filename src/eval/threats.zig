@@ -65,8 +65,9 @@ pub fn enumerateColors(pos: *const position.Position, out_white: *PerspBits, out
     out_white.* = [_]u64{0} ** WORDS;
     out_black.* = [_]u64{0} ** WORDS;
     const occ = pos.occupied;
-    const wflip: u6 = if (pos.king_squares[0].?.file() > 3) 7 else 0;
-    const bflip: u6 = if (pos.king_squares[1].?.file() > 3) 7 else 0;
+    std.debug.assert(pos.king_squares[0] < position.Position.KING_NONE and pos.king_squares[1] < position.Position.KING_NONE);
+    const wflip: u6 = if ((pos.king_squares[0] & 7) > 3) 7 else 0;
+    const bflip: u6 = if ((pos.king_squares[1] & 7) > 3) 7 else 0;
 
     inline for ([_]types.Color{ .white, .black }) |ac| {
         const ac_idx = @intFromEnum(ac);

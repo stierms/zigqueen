@@ -94,7 +94,7 @@ OUT=$(cd -- "$OUT" && pwd)
 
 echo "== zig build ($VARIANT, zigqueen $VERSION)"
 (cd "$ROOT" && zig build "${BUILD_ARGS[@]}" "$@" \
-  --cache-dir "$OUT/cache" --global-cache-dir "$OUT/gcache" --prefix "$OUT/zig-out" \
+  --cache-dir "$OUT/cache" --global-cache-dir "${PGO_GCACHE:-$OUT/gcache}" --prefix "$OUT/zig-out" \
   --verbose-link 2> "$OUT/link.log")
 LINE=$(grep -- "$LTO_KEY" "$OUT/link.log" | grep -v -- 'zigqueen-stats' | head -1 | sed -E "s/^(error: )?$LINKER //")
 [[ -n "$LINE" ]] || { echo "no LTO link line in $OUT/link.log" >&2; exit 1; }
@@ -126,10 +126,18 @@ if [[ "$MODE" == train ]]; then
   if [[ -n "${PGO_TB:-}" ]]; then
     if [[ -z "$EXE" ]]; then TB=(--tb "$PGO_TB"); else TB=(--tb "$(wslpath -w "$PGO_TB")"); fi
   fi
+  PROFRAWS=("$OUT/zq.profraw")
   python3 -I "$ROOT/scripts/pgo/profsnap.py" "$GEN" "$OUT/zq.profraw" --depth16 \
     --pos "$ROOT/scripts/pgo/train-positions.json" --nodes "$NODES" "${TB[@]}"
-  "$PD" merge -o "$OUT/$VARIANT.profdata" "$OUT/zq.profraw"
-  "$PD" merge --text -o "$OUT/$VARIANT.proftext" "$OUT/zq.profraw"
+  if [[ "$CPU" == avx2 ]]; then
+    # Also train the pure-AVX2 L1 path so an AVX-VNNI host profiles both kernels.
+    ZQ_PGO_NO_VNNI=1 WSLENV="${WSLENV:+${WSLENV}:}ZQ_PGO_NO_VNNI" \
+      python3 -I "$ROOT/scripts/pgo/profsnap.py" "$GEN" "$OUT/zq-novnni.profraw" --depth16 \
+      --pos "$ROOT/scripts/pgo/train-positions.json" --nodes "$NODES" "${TB[@]}"
+    PROFRAWS+=("$OUT/zq-novnni.profraw")
+  fi
+  "$PD" merge -o "$OUT/$VARIANT.profdata" "${PROFRAWS[@]}"
+  "$PD" merge --text -o "$OUT/$VARIANT.proftext" "${PROFRAWS[@]}"
   "$PD" show --showcs "$OUT/$VARIANT.profdata" | sed -n '2,6p'
   sha256sum "$OUT/$VARIANT.profdata"
   exit 0

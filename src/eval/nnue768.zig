@@ -105,24 +105,33 @@ pub const MAGIC9 = "ZQB9";
 /// pawn_inputs (1,488) and u32 pawn_layout (2) after threat_inputs; the body
 /// appends i8 pawn_w8[pawn_inputs*hidden] and f32 pawn_psqtw[pawn_inputs].
 pub const MAGIC_A = "ZQBA";
+/// ZQBB: ZQBA upgraded with bucketed PSQT (`psqt_buckets`, e.g. 8) and a
+/// zero-death symmetric dual-activation + skip head:
+///   L1: hidden -> l2_size (i8 QAT), t = clamp(z1, -1, 1), a1 = [t, t^2]
+///   L2: 2*l2_size -> l3_size (f32), u = clamp(z2, -1, 1), a2 = [u, u^2, t]
+///   L3: 2*l3_size + l2_size -> 1 (f32), eval = (L3 + psqt[bucket]) * scale.
+pub const MAGIC_B = "ZQBB";
+/// ZQBC: v3 split-width asymmetric FT (Block A = HalfKA+PP1+FullThreats60k,
+/// Block B = HalfKA+PP1 only, up to 32 king buckets), rounded pairwise
+/// activation `(a*b + 128) >> 8`, QB=128 L1 PosSkip head, and hybrid PSQT
+/// (8-bucket HalfKA+PP1 Q11/Q12 + 1-bucket shared Threat Q20).
+pub const MAGIC_C = "ZQBC";
 /// Pawn-pair rows of a ZQBA net (PP1); 0 for every other format.
 pub const MAX_PAWN_INPUTS: usize = pawnpairs_mod.NUM_FEATURES;
 /// Chess768 per-king-bucket input block (2 colors * 6 piece types * 64 squares).
 /// HalfKA nets have `768 * king_buckets` total inputs; `768` is the bucket stride.
 pub const INPUTS: usize = 768;
 /// Largest hidden width supported; bounds the per-ply incremental accumulators
-/// carried in the search stack and the finny-refresh entries. The deployed net is
-/// 2048-wide (v3.0.0 capacity step, up from 1024 in v1.5.0/v2.x). The wider
-/// accumulator scales the per-ply applyMove copy + the output-layer dot, so it
-/// costs nps — but eval scales up with TC and search is deep enough to absorb it
-/// (the 512->1024 step won +27 despite a similar hit). Heap-allocated SearchContext,
-/// so the larger accumulator/finny arrays don't threaten the stack.
-pub const MAX_HIDDEN: usize = 2048;
+/// carried in the search stack and the finny-refresh entries. 1600 = 1536 + 64
+/// (64B-aligned, covers ZQBC h=1536 plus the 15 inline HalfKA outlier scratch
+/// lanes), keeping `FinnyTable` inside Zen 3's 512 KB L2 cache and
+/// `SearchContext` inside a single 2 MB huge page.
+pub const MAX_HIDDEN: usize = 1600;
 /// Largest output-bucket count supported.
 pub const MAX_BUCKETS: usize = 16;
 /// Largest king-bucket count supported (input side, HalfKA). Bounds the feature
-/// table and the widest feature-weight matrix.
-pub const MAX_KING_BUCKETS: usize = 16;
+/// table and the widest feature-weight matrix (32 for ZQBC full half-board).
+pub const MAX_KING_BUCKETS: usize = 32;
 /// Widest feature-input dimension = 768 * MAX_KING_BUCKETS.
 pub const MAX_INPUTS: usize = INPUTS * MAX_KING_BUCKETS;
 /// Lean threat feature count (ZQB5-8): attacker(10) x target_sq(64) x attacked_rel(12) = 7680.
@@ -174,19 +183,45 @@ const header8_bytes = MAGIC8.len + @sizeOf(u32) * 8 + @sizeOf(i32) * 3 + 64;
 const header9_bytes = header8_bytes; // ZQB9: identical header fields, full-threat block in the body
 // ZQBA: ZQB9's fields + pawn_inputs, pawn_layout (2 u32) before scale.
 const headerA_bytes = header9_bytes + @sizeOf(u32) * 2;
+// ZQBB: ZQBA's fields + psqt_buckets (1 u32) before scale.
+const headerB_bytes = headerA_bytes + @sizeOf(u32);
+// ZQBC: magic(4) + 11 u32 (version, ft_a, ft_b, kb, threat, pawn, buckets, l1, l2, psqt_buckets, flags)
+// + 4 i32 (scale, qa, qb, reserved) + 32 u8 half-board king-bucket table = 96 bytes.
+const headerC_bytes = MAGIC_C.len + @sizeOf(u32) * 11 + @sizeOf(i32) * 4 + 32;
 
 pub const LoadError = error{ InvalidMagic, UnsupportedShape, TruncatedFile } || std.mem.Allocator.Error;
+
+pub const EvalV3Fn = *const fn (
+    net: *const Net,
+    bucket: usize,
+    us: *const [MAX_HIDDEN]i16,
+    them: *const [MAX_HIDDEN]i16,
+    psqt: i64,
+    scale_percent: u16,
+) callconv(kernel_cc) i32;
 
 pub const Net = struct {
     scale: i32,
     qa: i32,
     qb: i32,
     hidden: usize,
+    /// Threat feature-transformer output width (`== hidden` for ZQB5..ZQBB,
+    /// `== ft_a < hidden` for ZQBC split-width asymmetric FT where Block B
+    /// `[threat_hidden..hidden)` carries HalfKA + PP1 with zero threats).
+    threat_hidden: usize = 0,
     buckets: usize, // output material buckets (1 for ZQB1)
     king_buckets: usize = 1, // input king buckets (1 = Chess768, no king-relativity)
     mirror: bool = false, // horizontal (file) mirroring of features by king file
     table: [64]u8 = [_]u8{0} ** 64, // king square -> king bucket (all-zero for Chess768)
     feature_weights: []align(64) i16, // (768*king_buckets)*hidden, row-major [feature*hidden + h]
+    // Compact bit-exact HalfKA representation for large ZQBC nets: dense clamped i8
+    // rows with an inline 64-byte outlier tail (`stride = h + 64`, 15 branchless
+    // `(col, rem)` slots + 4-byte overflow descriptor) on the same 2 MB huge page,
+    // plus a tiny L1-resident overflow slice (~9 KB for ZQBC v3) for the ~2.2% of
+    // rows with >15 outliers. When active, `feature_weights` is freed at load time.
+    feature_weights_i8: []align(64) i8 = &.{},
+    halfka_row_stride: usize = 0, // h + HALFKA_TAIL_BYTES when feature_weights_i8 is active
+    halfka_out_packed: []u32 = &.{}, // cold overflow entries: (col_u16 | (rem_i16 << 16))
     feature_bias: []i16, // hidden
     output_weights: []align(64) i16, // buckets*2*hidden, bucket-major (bucket b at [b*2h ..][0..2h])
     output_biases: []i16, // buckets
@@ -213,12 +248,26 @@ pub const Net = struct {
     // anchor is bucketed WITH the readout so per-phase material lives in the head,
     // not in threat-entangled readout corrections — the w1024+b8 collapse lesson).
     psqtw: []i32 = &.{}, // (inputs + threat_inputs) * psqt_buckets, Q20
-    psqtb: []i64 = &.{}, // psqt_buckets entries, Q20
+    // Packed 16-byte/feature 8-bucket PSQT for ZQBB (Q12 when max|w|<=7.5, Q11 when <=15.5):
+    // halves memory footprint (2.36 MB -> 1.18 MB), 64-byte aligned (zero cache-line splits),
+    // and lets RowSink.sumPsqt accumulate with two YMM i32 registers (vpmovsxwd) instead of four i64.
+    psqtw16: []align(64) i16 = &.{},
+    psqtb: []i64 = &.{}, // psqt_buckets entries, Q(psqt_q) (or Q20 when threat_psqt_shared)
     psqt_buckets: usize = 1,
+    psqt_q: u6 = PSQT_Q,
+    /// True for ZQBB/ZQBC hybrid PSQT: HalfKA PSQT (and PP1 PSQT when
+    /// `pawn_psqt_bucketed` is set) is 8-bucket Q12/Q11 packed in `psqtw16`,
+    /// while Threat PSQT is 1-bucket Q20 in `psqtw`.
+    threat_psqt_shared: bool = false,
+    /// True for ZQBC hybrid PSQT: PP1 pawn-pair PSQT is 8-bucket Q12/Q11 in
+    /// `psqtw16[(inputs + p) * 8 ..]` (accumulated into `psqt_tw/tb[0..8]`),
+    /// while 1-bucket Q20 Threat PSQT lives in `psqtw[0..threat_inputs]`
+    /// (accumulated into `psqt_tw/tb[8]`).
+    pawn_psqt_bucketed: bool = false,
     // ZQB6: threat rows stored i8 (separate from the i16 HalfKA feature_weights, which
     // then hold ONLY the HalfKA rows). Empty for ZQB5 (threat rows live in
     // feature_weights at [inputs + idx], i16). len != 0 selects the i8 kernels.
-    threat_w8: []align(64) i8 = &.{}, // threat_inputs*hidden, row-major
+    threat_w8: []align(64) i8 = &.{}, // threat_inputs*threat_hidden, row-major
     // ZQBA: pawn-pair rows (PP1), i8 like threat_w8, row-major [idx*hidden + h].
     // Their PSQT weights follow the threat block in psqtw
     // ([inputs + threat_inputs + idx]). pawn_inputs == 0: no pawn block.
@@ -230,6 +279,18 @@ pub const Net = struct {
     // layer weights are dequantised to f32 at load (l1 from i8/qb; l2/l3 already f32),
     // output-major [out][in]. Empty/unused for ZQB1/2/3 (output_weights path instead).
     multilayer: bool = false,
+    /// True for ZQBB/ZQBC: symmetric dual-activation `[t, t^2]` (or bipolar SCReLU
+    /// `[p^2, n^2]` when `bipolar_head` is set, or PosSkip when `posskip_head` is set).
+    dual_head: bool = false,
+    /// True for ZQBB with hdr[11] bit 10 (`0x400`): Bipolar SCReLU
+    /// `[clamp(z,0,1)^2, clamp(-z,0,1)^2]` + `L1->L3` linear skip `t = clamp(z1,-1,1)`.
+    bipolar_head: bool = false,
+    /// True for ZQBB/ZQBC positive-only dual-act + linear-skip head (`0x600`):
+    /// `c1=clamp(z1,0,1)`, `a1=[c1, c1^2]`, `a2=[clamp(z2,0,1)^2, c1]`.
+    posskip_head: bool = false,
+    /// True for ZQBC flag `0x800`: rounded pairwise activation `((a * b) + 128) >> 8`
+    /// (bit-exact with `vpmulhrsw(a << 7, b)` and CUDA `roundf(a*b/256)`).
+    rounded_pairwise: bool = false,
     /// How many values of the layers after the first were below TAIL_FLUSH in
     /// the file and were read as zero (readTailF32); bench reports it.
     tail_flushed: u32 = 0,
@@ -253,17 +314,28 @@ pub const Net = struct {
     l1_fused: []align(64) i8 = &.{},
     l1_res_w: []align(64) i16 = &.{},
     l1_residual: [MAX_BUCKETS]L1Residual = [_]L1Residual{.{}} ** MAX_BUCKETS,
+    l1_dual_residual: [MAX_BUCKETS]DualL1Residual = [_]DualL1Residual{.{}} ** MAX_BUCKETS,
     // AVX2 builds: the running CPU has AVX-VNNI (VEX vpdpbusd on ymm), so the
     // fused l1 multiplies with it instead of vpmaddubsw + vpmaddwd (initL1Fused).
     l1_avxvnni: bool = false,
+    // Direct per-bucket V3 fused AVX2/AVX-VNNI entry points populated at load
+    // time so evaluateFull9Incremental avoids the multi-format dispatch tree.
+    eval_v3_fn: [MAX_BUCKETS]?EvalV3Fn = [_]?EvalV3Fn{null} ** MAX_BUCKETS,
     // Output bucket per piece count (0..64), filled at load from bucketIndex so
     // the per-eval lookup replaces its two runtime divisions (same values).
     bucket_of_count: [65]u8 = [_]u8{0} ** 65,
+    // Precomputed `256.0 / (qb * qa^2)` so the fused/hot readout avoids a
+    // per-eval float division (`vdivss`).
+    l1_dequant: f32 = 0,
     l1_bias: []f32 = &.{}, // [l2_size]
     l2_weights: []f32 = &.{}, // [l3_size*l2_size], output-major
     // ZQB8: transposed copy built at load ([k*l3n + k3]) so l2 vectorizes over OUTPUTS
     // (broadcast-FMA; no per-row horizontal reduces / scalar screlu chains).
     l2_weights_t: []align(64) f32 = &.{},
+    // ZQBB/ZQBC Dual16 compacted interleaved L2 weights ([bucket][kk][0..2][l2_w]):
+    // pre-permuted into `info.order[0..live]` with linear/quadratic (or pos/neg)
+    // halves adjacent (zero runtime `order[kk]` gather, zero 2 KB stride jumps).
+    l2_weights_ord: []align(64) f32 = &.{},
     l2_bias: []f32 = &.{}, // [l3_size]
     l3_weights: []f32 = &.{}, // [l3_size]
     l3_bias: []f32 = &.{}, // [buckets]
@@ -279,6 +351,7 @@ pub const Net = struct {
 
     pub const WeightMethods = struct {
         feature_weights: hugealloc.Method = .heap,
+        feature_weights_i8: hugealloc.Method = .heap,
         output_weights: hugealloc.Method = .heap,
         threat_w8: hugealloc.Method = .heap,
         pawn_w8: hugealloc.Method = .heap,
@@ -303,11 +376,14 @@ pub const Net = struct {
     pub fn freeWeightSlices(self: *Net, allocator: std.mem.Allocator) void {
         std.debug.assert(self.shared_blob == null);
         freeWeights(i16, allocator, self.feature_weights, self.weight_methods.feature_weights);
+        freeWeights(i8, allocator, self.feature_weights_i8, self.weight_methods.feature_weights_i8);
+        allocator.free(self.halfka_out_packed);
         allocator.free(self.feature_bias);
         freeWeights(i16, allocator, self.output_weights, self.weight_methods.output_weights);
         allocator.free(self.output_biases);
         if (self.threats) {
             allocator.free(self.psqtw);
+            allocator.free(self.psqtw16);
             allocator.free(self.psqtb);
         }
         freeWeights(i8, allocator, self.threat_w8, self.weight_methods.threat_w8);
@@ -325,6 +401,7 @@ pub const Net = struct {
         allocator.free(self.l1_blocked);
         allocator.free(self.l1_fused);
         allocator.free(self.l1_res_w);
+        allocator.free(self.l2_weights_ord);
     }
 
     /// Output bucket index from total piece count, matching bullet's
@@ -352,7 +429,7 @@ pub const Net = struct {
 pub fn isBulletFile(header: []const u8) bool {
     if (header.len < MAGIC.len) return false;
     const m = header[0..MAGIC.len];
-    return std.mem.eql(u8, m, MAGIC) or std.mem.eql(u8, m, MAGIC2) or std.mem.eql(u8, m, MAGIC3) or std.mem.eql(u8, m, MAGIC4) or std.mem.eql(u8, m, MAGIC5) or std.mem.eql(u8, m, MAGIC6) or std.mem.eql(u8, m, MAGIC7) or std.mem.eql(u8, m, MAGIC8) or std.mem.eql(u8, m, MAGIC9) or std.mem.eql(u8, m, MAGIC_A);
+    return std.mem.eql(u8, m, MAGIC) or std.mem.eql(u8, m, MAGIC2) or std.mem.eql(u8, m, MAGIC3) or std.mem.eql(u8, m, MAGIC4) or std.mem.eql(u8, m, MAGIC5) or std.mem.eql(u8, m, MAGIC6) or std.mem.eql(u8, m, MAGIC7) or std.mem.eql(u8, m, MAGIC8) or std.mem.eql(u8, m, MAGIC9) or std.mem.eql(u8, m, MAGIC_A) or std.mem.eql(u8, m, MAGIC_B) or std.mem.eql(u8, m, MAGIC_C);
 }
 
 /// Largest legal file (MAX_INPUTS wide HalfKA, MAX_HIDDEN), plus slack for the
@@ -364,16 +441,17 @@ fn maxFileBytes() usize {
     const widest_i16 = widest_feat * MAX_HIDDEN + MAX_HIDDEN + MAX_BUCKETS * 2 * MAX_HIDDEN + MAX_BUCKETS;
     const psqt_bytes = (widest_feat + 1) * MAX_BUCKETS * @sizeOf(f32); // ZQB7: per-bucket PSQT columns
     const lean = header5_bytes + widest_i16 * @sizeOf(i16) + psqt_bytes + 4096;
-    // Widest ZQB9: HalfKA i16 rows + bucketed layerstacks + the 60,144-row i8 threat
-    // block + the single-head PSQT over HalfKA+full-threat features.
-    const full_feat = MAX_INPUTS + MAX_FULL_THREAT_INPUTS;
+    // Widest ZQB9/ZQBA/ZQBB: HalfKA i16 rows + bucketed dual-head layerstacks +
+    // 60,144-row i8 threats + 1,488-row i8 pawn pairs + bucketed PSQT.
+    const full_feat = MAX_INPUTS + MAX_FULL_THREAT_INPUTS + MAX_PAWN_INPUTS;
+    const dual_l2_in = 2 * MAX_L2;
+    const dual_l3_in = 2 * MAX_L3 + MAX_L2;
     const layer_bytes = MAX_BUCKETS * (MAX_L2 * MAX_HIDDEN) +
-        MAX_BUCKETS * (MAX_L2 + MAX_L3 * MAX_L2 + MAX_L3 + MAX_L3 + 1) * @sizeOf(f32);
-    const full = header9_bytes + (MAX_INPUTS * MAX_HIDDEN + MAX_HIDDEN) * @sizeOf(i16) + layer_bytes +
-        MAX_FULL_THREAT_INPUTS * MAX_HIDDEN + (full_feat + 1) * @sizeOf(f32) + 4096;
-    // ZQBA: the ZQB9 body plus the i8 pawn-pair rows and their f32 PSQT column.
-    const pawn = (headerA_bytes - header9_bytes) + MAX_PAWN_INPUTS * MAX_HIDDEN + MAX_PAWN_INPUTS * @sizeOf(f32);
-    return @max(lean, full + pawn);
+        MAX_BUCKETS * (MAX_L2 + MAX_L3 * dual_l2_in + MAX_L3 + dual_l3_in + 1) * @sizeOf(f32);
+    const full = headerB_bytes + (MAX_INPUTS * MAX_HIDDEN + MAX_HIDDEN) * @sizeOf(i16) + layer_bytes +
+        (MAX_FULL_THREAT_INPUTS + MAX_PAWN_INPUTS) * MAX_HIDDEN +
+        (full_feat + 1) * MAX_BUCKETS * @sizeOf(f32) + 4096;
+    return @max(lean, full);
 }
 
 pub fn loadFile(allocator: std.mem.Allocator, path: []const u8) !*Net {
@@ -404,10 +482,498 @@ fn maybeSimFtI8(net: *Net) void {
 pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !*Net {
     const net = try loadFromBytesInner(allocator, bytes);
     maybeSimFtI8(net);
+    if (comptime L1_FUSED_AVX2) {
+        if (!cpuHasAvxVnni()) permuteFtColumnsForAvx2L1(net, allocator);
+    }
+    initHalfkaI8(net, allocator);
     initL1BytePairs(net, allocator);
     initL1Blocked(net, allocator);
     initL1Fused(net, allocator);
     return net;
+}
+
+/// Deterministic load-time FT column-pair permutation (`P_A`, `P_B`) for ZQBC v3
+/// split-width nets on non-VNNI AVX2 CPUs (e.g. Zen 3). Permuting paired columns
+/// `(j, j + half)` within Block A (`[0..ft_a)`) and Block B (`[ft_a..h)`) across
+/// `feature_weights`, `feature_bias`, `pawn_w8`, `threat_w8`, and matching L1
+/// columns `(j, h/2 + j)` across all buckets simultaneously is 100% bit-exact
+/// (column-independent FT adds, identical pairwise products, exact integer i32
+/// L1 dot products) and collapses Zen 3 64B `vpmaddubsw` overflow residuals by
+/// ~99.8% (531 -> <=1 ops across all 8 buckets on the default net).
+fn permuteFtColumnsForAvx2L1(net: *Net, allocator: std.mem.Allocator) void {
+    if (!net.full_threats or !net.dual_head or !net.posskip_head or !net.rounded_pairwise) return;
+    if (net.l2_size != DUAL16_L1 or net.l3_size != DUAL_L2) return;
+    const h = net.hidden;
+    const ft_a = net.threat_hidden;
+    if (ft_a == 0 or ft_a >= h) return;
+    const ft_b = h - ft_a;
+    if (h % 128 != 0 or ft_a % 128 != 0 or ft_b % 128 != 0) return;
+    const inputs = net.king_buckets * INPUTS;
+    if (net.feature_weights.len != inputs * h or net.feature_bias.len != h) return;
+    if (net.pawn_w8.len != net.pawn_inputs * h or net.threat_w8.len != net.threat_inputs * ft_a) return;
+    if (net.l1_weights.len != net.buckets * DUAL16_L1 * h) return;
+    if (net.buckets == 0 or net.buckets > MAX_BUCKETS) return;
+
+    var total_live: usize = 0;
+    for (0..net.buckets) |b| total_live += net.l1_dual_residual[b].live;
+    if (total_live == 0) return;
+
+    const max_x: i32 = (@as(i32, net.qa) * net.qa + 128) >> 8;
+    const safe_lim: i16 = @intCast(if (max_x > 0) @min(@divTrunc(32767, max_x), 129) else 128);
+
+    const ha = ft_a / 2;
+    const hb = ft_b / 2;
+    const half = h / 2;
+    const m_rows = 2 * total_live;
+    const m_vecs = (m_rows + 15) / 16;
+    const m_pad = m_vecs * 16;
+
+    const max_n = @max(ha, hb);
+    const pos_cols = allocator.alignedAlloc(i16, .@"32", max_n * m_pad) catch return;
+    defer allocator.free(pos_cols);
+    const neg_cols = allocator.alignedAlloc(i16, .@"32", max_n * m_pad) catch return;
+    defer allocator.free(neg_cols);
+
+    var perm_a: [MAX_HIDDEN / 2]u16 = undefined;
+    var perm_b: [MAX_HIDDEN / 2]u16 = undefined;
+    for (0..ha) |j| perm_a[j] = @intCast(j);
+    for (0..hb) |j| perm_b[j] = @intCast(j);
+
+    // Solve Block A (us [0..ha) and them [half..half+ha) jointly).
+    fillBlockConstraints(net, 0, half, ha, m_pad, pos_cols[0 .. ha * m_pad], neg_cols[0 .. ha * m_pad]);
+    const changed_a = solveFtBlockPerm(allocator, pos_cols[0 .. ha * m_pad], neg_cols[0 .. ha * m_pad], ha, m_vecs, safe_lim, perm_a[0..ha]);
+
+    // Solve Block B (us [ha..half) and them [half+ha..h) jointly).
+    fillBlockConstraints(net, ha, half + ha, hb, m_pad, pos_cols[0 .. hb * m_pad], neg_cols[0 .. hb * m_pad]);
+    const changed_b = solveFtBlockPerm(allocator, pos_cols[0 .. hb * m_pad], neg_cols[0 .. hb * m_pad], hb, m_vecs, safe_lim, perm_b[0..hb]);
+
+    if (!changed_a and !changed_b) return;
+
+    var tmp16: [MAX_HIDDEN]i16 = undefined;
+    var tmp8: [MAX_HIDDEN]i8 = undefined;
+
+    for (0..inputs) |f| {
+        permuteRowSplit(i16, net.feature_weights[f * h ..][0..h], tmp16[0..h], ft_a, perm_a[0..ha], perm_b[0..hb]);
+    }
+    permuteRowSplit(i16, net.feature_bias[0..h], tmp16[0..h], ft_a, perm_a[0..ha], perm_b[0..hb]);
+    for (0..net.pawn_inputs) |p| {
+        permuteRowSplit(i8, net.pawn_w8[p * h ..][0..h], tmp8[0..h], ft_a, perm_a[0..ha], perm_b[0..hb]);
+    }
+    if (changed_a) {
+        for (0..net.threat_inputs) |t| {
+            const row = net.threat_w8[t * ft_a ..][0..ft_a];
+            @memcpy(tmp8[0..ft_a], row);
+            for (0..ha) |j| {
+                const src: usize = perm_a[j];
+                row[j] = tmp8[src];
+                row[ha + j] = tmp8[ha + src];
+            }
+        }
+    }
+    for (0..net.buckets * DUAL16_L1) |r| {
+        const row = net.l1_weights[r * h ..][0..h];
+        @memcpy(tmp8[0..h], row);
+        for (0..ha) |j| {
+            const src: usize = perm_a[j];
+            row[j] = tmp8[src];
+            row[half + j] = tmp8[half + src];
+        }
+        for (0..hb) |j| {
+            const src: usize = perm_b[j];
+            row[ha + j] = tmp8[ha + src];
+            row[half + ha + j] = tmp8[half + ha + src];
+        }
+    }
+}
+
+fn fillBlockConstraints(
+    net: *const Net,
+    us_off: usize,
+    them_off: usize,
+    n: usize,
+    m_pad: usize,
+    pos_cols: []i16,
+    neg_cols: []i16,
+) void {
+    @memset(pos_cols, 0);
+    @memset(neg_cols, 0);
+    const h = net.hidden;
+    var m: usize = 0;
+    for (0..net.buckets) |b| {
+        const info = &net.l1_dual_residual[b];
+        for (0..info.live) |s| {
+            const orig: usize = info.order[s];
+            const row = net.l1_weights[(b * DUAL16_L1 + orig) * h ..][0..h];
+            for (0..n) |j| {
+                const wu: i16 = row[us_off + j];
+                const wt: i16 = row[them_off + j];
+                const base = j * m_pad;
+                pos_cols[base + m] = @max(wu, 0);
+                neg_cols[base + m] = @max(-wu, 0);
+                pos_cols[base + m + 1] = @max(wt, 0);
+                neg_cols[base + m + 1] = @max(-wt, 0);
+            }
+            m += 2;
+        }
+    }
+}
+
+fn permuteRowSplit(
+    comptime T: type,
+    row: []T,
+    tmp: []T,
+    ft_a: usize,
+    perm_a: []const u16,
+    perm_b: []const u16,
+) void {
+    const ha = perm_a.len;
+    const hb = perm_b.len;
+    @memcpy(tmp, row);
+    for (0..ha) |j| {
+        const src: usize = perm_a[j];
+        row[j] = tmp[src];
+        row[ha + j] = tmp[ha + src];
+    }
+    for (0..hb) |j| {
+        const src: usize = perm_b[j];
+        row[ft_a + j] = tmp[ft_a + src];
+        row[ft_a + hb + j] = tmp[ft_a + hb + src];
+    }
+}
+
+const PermGroupBad = struct { ovf: u32, ex: u32 };
+
+inline fn evalGroupBadVec(gp: [*]const i16, gn: [*]const i16, m_vecs: usize, lim: @Vector(16, i16)) PermGroupBad {
+    const zero16: @Vector(16, i16) = @splat(0);
+    var ovf: u32 = 0;
+    var ex_v: @Vector(16, i32) = @splat(0);
+    for (0..m_vecs) |v| {
+        const pv: @Vector(16, i16) = (gp + v * 16)[0..16].*;
+        const nv: @Vector(16, i16) = (gn + v * 16)[0..16].*;
+        ovf += @popCount(@as(u16, @bitCast(pv > lim))) + @popCount(@as(u16, @bitCast(nv > lim)));
+        ex_v += @as(@Vector(16, i32), @max(pv - lim, zero16)) + @as(@Vector(16, i32), @max(nv - lim, zero16));
+    }
+    return .{ .ovf = ovf, .ex = @intCast(@reduce(.Add, ex_v)) };
+}
+
+fn solveFtBlockPerm(
+    allocator: std.mem.Allocator,
+    pos_cols: []const i16,
+    neg_cols: []const i16,
+    n: usize,
+    m_vecs: usize,
+    safe_lim: i16,
+    perm_out: []u16,
+) bool {
+    const ng = n / 4;
+    const m_pad = m_vecs * 16;
+    const lim: @Vector(16, i16) = @splat(safe_lim);
+    const zero16: @Vector(16, i16) = @splat(0);
+
+    // Measure baseline violations under the identity layout (fusedGroupColumns).
+    var orig_ovf: u32 = 0;
+    var orig_ex: u32 = 0;
+    for (0..ng) |g| {
+        const cols = fusedGroupColumns(g / 16, g % 16);
+        const p0 = pos_cols.ptr + cols[0] * m_pad;
+        const p1 = pos_cols.ptr + cols[1] * m_pad;
+        const p2 = pos_cols.ptr + cols[2] * m_pad;
+        const p3 = pos_cols.ptr + cols[3] * m_pad;
+        const n0 = neg_cols.ptr + cols[0] * m_pad;
+        const n1 = neg_cols.ptr + cols[1] * m_pad;
+        const n2 = neg_cols.ptr + cols[2] * m_pad;
+        const n3 = neg_cols.ptr + cols[3] * m_pad;
+        var ex_v: @Vector(16, i32) = @splat(0);
+        for (0..m_vecs) |v| {
+            const o = v * 16;
+            const sp: @Vector(16, i16) = @as(@Vector(16, i16), (p0 + o)[0..16].*) + @as(@Vector(16, i16), (p1 + o)[0..16].*) + @as(@Vector(16, i16), (p2 + o)[0..16].*) + @as(@Vector(16, i16), (p3 + o)[0..16].*);
+            const sn: @Vector(16, i16) = @as(@Vector(16, i16), (n0 + o)[0..16].*) + @as(@Vector(16, i16), (n1 + o)[0..16].*) + @as(@Vector(16, i16), (n2 + o)[0..16].*) + @as(@Vector(16, i16), (n3 + o)[0..16].*);
+            orig_ovf += @popCount(@as(u16, @bitCast(sp > lim))) + @popCount(@as(u16, @bitCast(sn > lim)));
+            ex_v += @as(@Vector(16, i32), @max(sp - lim, zero16)) + @as(@Vector(16, i32), @max(sn - lim, zero16));
+        }
+        orig_ex += @intCast(@reduce(.Add, ex_v));
+    }
+    if (orig_ovf == 0) return false;
+
+    const g_pos = allocator.alignedAlloc(i16, .@"32", ng * m_pad) catch return false;
+    defer allocator.free(g_pos);
+    const g_neg = allocator.alignedAlloc(i16, .@"32", ng * m_pad) catch return false;
+    defer allocator.free(g_neg);
+    @memset(g_pos, 0);
+    @memset(g_neg, 0);
+
+    var order: [MAX_HIDDEN / 2]u16 = undefined;
+    var scores: [MAX_HIDDEN / 2]i64 = undefined;
+    for (0..n) |j| {
+        order[j] = @intCast(j);
+        const pc = pos_cols[j * m_pad ..][0..m_pad];
+        const nc = neg_cols[j * m_pad ..][0..m_pad];
+        var sum: i64 = 0;
+        var mx: i16 = 0;
+        for (0..m_pad) |m| {
+            const a = pc[m] + nc[m];
+            sum += a;
+            if (a > mx) mx = a;
+        }
+        scores[j] = sum + 8 * @as(i64, mx);
+    }
+    const SortCtx = struct {
+        sc: *const [MAX_HIDDEN / 2]i64,
+        fn lessThan(ctx: @This(), a: u16, b: u16) bool {
+            const sa = ctx.sc[a];
+            const sb = ctx.sc[b];
+            if (sa != sb) return sa > sb;
+            return a < b;
+        }
+    };
+    std.mem.sort(u16, order[0..n], SortCtx{ .sc = &scores }, SortCtx.lessThan);
+
+    var groups: [MAX_HIDDEN / 8][4]u16 = undefined;
+    var g_sz = [_]u8{0} ** (MAX_HIDDEN / 8);
+
+    // Greedy bin-pack: assign heaviest columns first minimizing (ovf, excess, quadratic margin).
+    for (order[0..n]) |j_u16| {
+        const j: usize = j_u16;
+        const pj = pos_cols.ptr + j * m_pad;
+        const nj = neg_cols.ptr + j * m_pad;
+        var best_g: usize = 0;
+        var best_ovf: u32 = std.math.maxInt(u32);
+        var best_ex: u32 = std.math.maxInt(u32);
+        var best_quad: i64 = std.math.maxInt(i64);
+        var best_sz: u8 = 255;
+
+        for (0..ng) |g| {
+            if (g_sz[g] == 4) continue;
+            const gp = g_pos.ptr + g * m_pad;
+            const gn = g_neg.ptr + g * m_pad;
+            var ovf: u32 = 0;
+            var ex_v: @Vector(16, i32) = @splat(0);
+            var q_v: @Vector(16, i32) = @splat(0);
+            for (0..m_vecs) |v| {
+                const o = v * 16;
+                const np = @as(@Vector(16, i16), (gp + o)[0..16].*) + @as(@Vector(16, i16), (pj + o)[0..16].*);
+                const nn = @as(@Vector(16, i16), (gn + o)[0..16].*) + @as(@Vector(16, i16), (nj + o)[0..16].*);
+                ovf += @popCount(@as(u16, @bitCast(np > lim))) + @popCount(@as(u16, @bitCast(nn > lim)));
+                ex_v += @as(@Vector(16, i32), @max(np - lim, zero16)) + @as(@Vector(16, i32), @max(nn - lim, zero16));
+                const np32: @Vector(16, i32) = np;
+                const nn32: @Vector(16, i32) = nn;
+                q_v += np32 * np32 + nn32 * nn32;
+            }
+            const ex: u32 = @intCast(@reduce(.Add, ex_v));
+            const quad: i64 = @reduce(.Add, @as(@Vector(16, i64), q_v));
+            const better = if (ovf != best_ovf)
+                ovf < best_ovf
+            else if (ex != best_ex)
+                ex < best_ex
+            else if (quad != best_quad)
+                quad < best_quad
+            else
+                g_sz[g] < best_sz;
+            if (better) {
+                best_g = g;
+                best_ovf = ovf;
+                best_ex = ex;
+                best_quad = quad;
+                best_sz = g_sz[g];
+            }
+        }
+        groups[best_g][g_sz[best_g]] = j_u16;
+        g_sz[best_g] += 1;
+        const gp = g_pos.ptr + best_g * m_pad;
+        const gn = g_neg.ptr + best_g * m_pad;
+        for (0..m_vecs) |v| {
+            const o = v * 16;
+            (gp + o)[0..16].* = @as(@Vector(16, i16), (gp + o)[0..16].*) + @as(@Vector(16, i16), (pj + o)[0..16].*);
+            (gn + o)[0..16].* = @as(@Vector(16, i16), (gn + o)[0..16].*) + @as(@Vector(16, i16), (nj + o)[0..16].*);
+        }
+    }
+
+    // Bounded 2-swap polish targeting any remaining violating groups.
+    var base_pa: [MAX_BUCKETS * DUAL16_L1 * 2 + 16]i16 align(32) = undefined;
+    var base_na: [MAX_BUCKETS * DUAL16_L1 * 2 + 16]i16 align(32) = undefined;
+    if (m_pad <= base_pa.len) {
+        for (0..8) |_| {
+            var improved = false;
+            for (0..ng) |ga| {
+                const gpa = g_pos.ptr + ga * m_pad;
+                const gna = g_neg.ptr + ga * m_pad;
+                var bad_a = evalGroupBadVec(gpa, gna, m_vecs, lim);
+                if (bad_a.ovf == 0) continue;
+                for (0..4) |sa| {
+                    const ja: usize = groups[ga][sa];
+                    const pa = pos_cols.ptr + ja * m_pad;
+                    const na_p = neg_cols.ptr + ja * m_pad;
+                    for (0..m_vecs) |v| {
+                        const o = v * 16;
+                        base_pa[o..][0..16].* = @as(@Vector(16, i16), (gpa + o)[0..16].*) - @as(@Vector(16, i16), (pa + o)[0..16].*);
+                        base_na[o..][0..16].* = @as(@Vector(16, i16), (gna + o)[0..16].*) - @as(@Vector(16, i16), (na_p + o)[0..16].*);
+                    }
+                    var found = false;
+                    var best_gb: usize = 0;
+                    var best_sb: usize = 0;
+                    var best_ovf: u32 = std.math.maxInt(u32);
+                    var best_ex: u32 = std.math.maxInt(u32);
+                    for (0..ng) |gb| {
+                        if (gb == ga) continue;
+                        const gpb = g_pos.ptr + gb * m_pad;
+                        const gnb = g_neg.ptr + gb * m_pad;
+                        const bad_b = evalGroupBadVec(gpb, gnb, m_vecs, lim);
+                        const old_ovf = bad_a.ovf + bad_b.ovf;
+                        const old_ex = bad_a.ex + bad_b.ex;
+                        for (0..4) |sb| {
+                            const jb: usize = groups[gb][sb];
+                            const pb = pos_cols.ptr + jb * m_pad;
+                            const nb_p = neg_cols.ptr + jb * m_pad;
+                            var novf: u32 = 0;
+                            var ex_v: @Vector(16, i32) = @splat(0);
+                            for (0..m_vecs) |v| {
+                                const o = v * 16;
+                                const npa = @as(@Vector(16, i16), base_pa[o..][0..16].*) + @as(@Vector(16, i16), (pb + o)[0..16].*);
+                                const nna = @as(@Vector(16, i16), base_na[o..][0..16].*) + @as(@Vector(16, i16), (nb_p + o)[0..16].*);
+                                const npb = @as(@Vector(16, i16), (gpb + o)[0..16].*) - @as(@Vector(16, i16), (pb + o)[0..16].*) + @as(@Vector(16, i16), (pa + o)[0..16].*);
+                                const nnb = @as(@Vector(16, i16), (gnb + o)[0..16].*) - @as(@Vector(16, i16), (nb_p + o)[0..16].*) + @as(@Vector(16, i16), (na_p + o)[0..16].*);
+                                novf += @popCount(@as(u16, @bitCast(npa > lim))) + @popCount(@as(u16, @bitCast(nna > lim))) +
+                                    @popCount(@as(u16, @bitCast(npb > lim))) + @popCount(@as(u16, @bitCast(nnb > lim)));
+                                ex_v += @as(@Vector(16, i32), @max(npa - lim, zero16)) + @as(@Vector(16, i32), @max(nna - lim, zero16)) +
+                                    @as(@Vector(16, i32), @max(npb - lim, zero16)) + @as(@Vector(16, i32), @max(nnb - lim, zero16));
+                            }
+                            if (novf > old_ovf) continue;
+                            const nex: u32 = @intCast(@reduce(.Add, ex_v));
+                            if (novf < old_ovf or nex < old_ex) {
+                                if (!found or novf < best_ovf or (novf == best_ovf and nex < best_ex)) {
+                                    found = true;
+                                    best_gb = gb;
+                                    best_sb = sb;
+                                    best_ovf = novf;
+                                    best_ex = nex;
+                                }
+                            }
+                        }
+                    }
+                    if (found) {
+                        const jb: usize = groups[best_gb][best_sb];
+                        const pb = pos_cols.ptr + jb * m_pad;
+                        const nb_p = neg_cols.ptr + jb * m_pad;
+                        const gpb = g_pos.ptr + best_gb * m_pad;
+                        const gnb = g_neg.ptr + best_gb * m_pad;
+                        groups[ga][sa] = @intCast(jb);
+                        groups[best_gb][best_sb] = @intCast(ja);
+                        for (0..m_vecs) |v| {
+                            const o = v * 16;
+                            (gpa + o)[0..16].* = @as(@Vector(16, i16), base_pa[o..][0..16].*) + @as(@Vector(16, i16), (pb + o)[0..16].*);
+                            (gna + o)[0..16].* = @as(@Vector(16, i16), base_na[o..][0..16].*) + @as(@Vector(16, i16), (nb_p + o)[0..16].*);
+                            (gpb + o)[0..16].* = @as(@Vector(16, i16), (gpb + o)[0..16].*) - @as(@Vector(16, i16), (pb + o)[0..16].*) + @as(@Vector(16, i16), (pa + o)[0..16].*);
+                            (gnb + o)[0..16].* = @as(@Vector(16, i16), (gnb + o)[0..16].*) - @as(@Vector(16, i16), (nb_p + o)[0..16].*) + @as(@Vector(16, i16), (na_p + o)[0..16].*);
+                        }
+                        bad_a = evalGroupBadVec(gpa, gna, m_vecs, lim);
+                        improved = true;
+                        if (bad_a.ovf == 0) break;
+                    }
+                }
+            }
+            if (!improved) break;
+        }
+    }
+
+    var final_ovf: u32 = 0;
+    var final_ex: u32 = 0;
+    for (0..ng) |g| {
+        const b = evalGroupBadVec(g_pos.ptr + g * m_pad, g_neg.ptr + g * m_pad, m_vecs, lim);
+        final_ovf += b.ovf;
+        final_ex += b.ex;
+    }
+    if (final_ovf > orig_ovf or (final_ovf == orig_ovf and final_ex >= orig_ex)) return false;
+
+    for (0..ng) |g| {
+        const cols = fusedGroupColumns(g / 16, g % 16);
+        for (0..4) |s| perm_out[cols[s]] = groups[g][s];
+    }
+    return true;
+}
+
+const HALFKA_INLINE_OUTLIERS: usize = 15;
+const HALFKA_FAST_SLOTS: usize = 7;
+const HALFKA_HI_FLAG: u32 = 0x8000_0000;
+const HALFKA_TAIL_BYTES: usize = (HALFKA_INLINE_OUTLIERS + 1) * @sizeOf(u32); // 64 bytes (1 cache line)
+
+/// Bit-exact load-time HalfKA compaction for ZQBC nets: split each i16 HalfKA
+/// weight `w` into `q = clamp(w, -128, 127)` plus an inline 64-byte outlier tail
+/// directly at `row + h` (15 branchless `(col, rem)` slots padded with dummy
+/// scratch lanes `col = h + s, rem = 0` inside `[h..MAX_HIDDEN)`, plus a 4-byte
+/// descriptor in `tail[15]`: bit 31 = `has_hi` iff count > 7 so the fast path
+/// runs only 7 RMWs when `tail[15] == 0`, bits 0..30 = `(ovf_start << 10) | ovf_len`
+/// indexing `halfka_out_packed` for rows with >15 outliers). Releases the
+/// 75.5 MB i16 `feature_weights` block on success.
+fn initHalfkaI8(net: *Net, allocator: std.mem.Allocator) void {
+    if (!net.full_threats or !net.pawn_psqt_bucketed or net.threat_w8.len == 0) return;
+    const h = net.hidden;
+    const inputs = net.king_buckets * INPUTS;
+    if (net.feature_weights.len != inputs * h or h % 64 != 0 or h + HALFKA_INLINE_OUTLIERS > MAX_HIDDEN) return;
+
+    var total_ovf: usize = 0;
+    for (0..inputs) |f| {
+        const src_row = net.feature_weights[f * h ..][0..h];
+        var cnt: usize = 0;
+        for (src_row) |w| {
+            if (w < -128 or w > 127) cnt += 1;
+        }
+        if (cnt > HALFKA_INLINE_OUTLIERS) {
+            const ovf_len = cnt - HALFKA_INLINE_OUTLIERS;
+            if (ovf_len > 0x3FF) return;
+            total_ovf += ovf_len;
+        }
+    }
+    if (total_ovf > 0x1FFFFF) return;
+
+    const stride = h + HALFKA_TAIL_BYTES;
+    var method: hugealloc.Method = .heap;
+    const fw8 = allocWeights(i8, allocator, inputs * stride, &method) catch return;
+    const ovf_buf = allocator.alloc(u32, total_ovf) catch {
+        freeWeights(i8, allocator, fw8, method);
+        return;
+    };
+
+    var cursor: u32 = 0;
+    for (0..inputs) |f| {
+        const src_row = net.feature_weights[f * h ..][0..h];
+        const dst_base = fw8[f * stride ..][0..stride];
+        const dst_w = dst_base[0..h];
+        const tail: *[HALFKA_INLINE_OUTLIERS + 1]u32 = @ptrCast(@alignCast(dst_base[h .. h + HALFKA_TAIL_BYTES].ptr));
+        for (0..HALFKA_INLINE_OUTLIERS) |s| {
+            tail[s] = @intCast(h + s); // dummy scratch lane (rem = 0, distinct per slot -> zero STLF chain)
+        }
+        tail[HALFKA_INLINE_OUTLIERS] = 0;
+
+        var n_inline: usize = 0;
+        const ovf_start = cursor;
+        for (src_row, 0..) |w, c| {
+            const q: i8 = @intCast(std.math.clamp(w, -128, 127));
+            dst_w[c] = q;
+            const rem: i16 = w -% @as(i16, q);
+            if (rem != 0) {
+                const packed_entry: u32 = @as(u32, @intCast(c)) | (@as(u32, @as(u16, @bitCast(rem))) << 16);
+                if (n_inline < HALFKA_INLINE_OUTLIERS) {
+                    tail[n_inline] = packed_entry;
+                    n_inline += 1;
+                } else {
+                    ovf_buf[cursor] = packed_entry;
+                    cursor += 1;
+                }
+            }
+        }
+        const ovf_len: u32 = cursor - ovf_start;
+        const ovf_desc: u32 = if (ovf_len != 0) (ovf_start << 10) | ovf_len else 0;
+        tail[HALFKA_INLINE_OUTLIERS] = ovf_desc | (if (n_inline > HALFKA_FAST_SLOTS) HALFKA_HI_FLAG else 0);
+    }
+    std.debug.assert(cursor == total_ovf);
+
+    freeWeights(i16, allocator, net.feature_weights, net.weight_methods.feature_weights);
+    net.feature_weights = &.{};
+    net.weight_methods.feature_weights = .heap;
+    net.feature_weights_i8 = fw8;
+    net.weight_methods.feature_weights_i8 = method;
+    net.halfka_row_stride = stride;
+    net.halfka_out_packed = ovf_buf;
 }
 
 // Optional acceleration: allocation failure or an unrepairable bucket keeps
@@ -460,12 +1026,158 @@ fn initL1Blocked(net: *Net, allocator: std.mem.Allocator) void {
     const src: []const i8 = if (comptime has_avx512vnni) net.l1_weights else net.l1_byte_weights;
     if (src.len == 0 or src.len != net.buckets * net.l2_size * net.hidden) return;
     const copy = allocator.alignedAlloc(i8, .@"64", src.len) catch return;
+    if (comptime has_avx512vnni) {
+        if (net.dual_head and net.l2_size == DUAL16_L1) {
+            const use_perm64 = net.l3_size == DUAL_L2 or net.l3_size == DUAL_L2_64;
+            const h = net.hidden;
+            const stride = DUAL16_L1 * h;
+            const flat = allocator.alignedAlloc(i8, .@"64", stride) catch {
+                allocator.free(copy);
+                return;
+            };
+            defer allocator.free(flat);
+            @memset(copy, 0);
+            for (0..net.buckets) |b| {
+                const info = &net.l1_dual_residual[b];
+                const rows: usize = info.rows;
+                const live: usize = info.live;
+                const bsrc = src[b * stride ..][0..stride];
+                @memset(flat[0 .. rows * h], 0);
+                for (0..live) |s| {
+                    const orig: usize = info.order[s];
+                    @memcpy(flat[s * h ..][0..h], bsrc[orig * h ..][0..h]);
+                }
+                const dst = copy[b * stride ..][0 .. rows * h];
+                switch (rows) {
+                    inline 8, 12, 14, DUAL16_L1 => |r| if (use_perm64)
+                        blockL1WeightsPerm64(r, dst, flat[0 .. r * h], r, h)
+                    else
+                        blockL1Weights(r, dst, flat[0 .. r * h], r, h),
+                    else => unreachable,
+                }
+            }
+            net.l1_blocked = copy;
+            return;
+        }
+    }
     blockL1Weights(L1_BLOCK_ROWS, copy, src, net.buckets * net.l2_size, net.hidden);
     net.l1_blocked = copy;
 }
 
 /// Residual lane groups per bucket the AVX2 fused l1 accepts (a637 needs 0-10).
 const L1_RES_MAX: usize = 16;
+/// ZQBB hot dual-head shapes (L1=8/16/32, L2=32 or L2=64 for L1=16) and residual lane-group cap.
+const DUAL_L1: usize = 32;
+const DUAL16_L1: usize = 16;
+const DUAL8_L1: usize = 8;
+const DUAL_L2: usize = 32;
+const DUAL_L2_64: usize = 64;
+/// Maximum 4-byte residual lane groups per bucket for AVX2 dual-head L1 (`1536 / 4 = 384`,
+/// covering QB=128 nets like ZQBC v3 even on B0 without falling back to unfused).
+const DUAL_RES_MAX: usize = 384;
+
+pub const DualL1Residual = struct {
+    ok: bool = false,
+    count: u16 = 0,
+    /// For Dual16 minimal split-half residuals (`count == n_both + n_p0 + n_p1`):
+    /// `off[0..n_both]` apply to both halves (`d0` and `d1`, 32 i16/entry),
+    /// `off[n_both..n_both+n_p0]` apply only to `d0` (rows 0..7, 16 i16/entry),
+    /// `off[n_both+n_p0..count]` apply only to `d1` (rows 8..15, 16 i16/entry).
+    n_both: u16 = 0,
+    n_p0: u16 = 0,
+    n_p1: u16 = 0,
+    /// Offset (in `i16` elements) of this bucket's packed residual weights inside `net.l1_res_w`.
+    res_off: u32 = 0,
+    rows: u8 = 0,
+    /// Exact number of live (non-dead) L1 rows in compacted order (<= rows <= 16).
+    live: u8 = 0,
+    /// True iff non-trailing dead rows were compacted (live != live_end), so
+    /// fused/blocked L1 kernels use `order[0..live]` and L3 skip restores original
+    /// lanes via `slot`.
+    compacted: bool = false,
+    /// `order[slot_idx] = orig_row` (ascending on `0..live`, then dead rows `live..16`).
+    order: [DUAL16_L1]u8 = identityOrder16(),
+    /// `slot[orig_row] = compacted_slot` (`0..live-1` live, `live..15` dead).
+    slot: [DUAL16_L1]i32 = identitySlots(),
+    /// Bucket `l1_bias` in compacted slot order (`0.0` for dead slots `live..16`).
+    l1_bias_ord: [DUAL16_L1]f32 = [_]f32{0.0} ** DUAL16_L1,
+    off: [2 * DUAL_RES_MAX]u16 = undefined,
+};
+
+fn identityOrder16() [DUAL16_L1]u8 {
+    var a: [DUAL16_L1]u8 = undefined;
+    for (&a, 0..) |*v, j| v.* = @intCast(j);
+    return a;
+}
+
+/// Compact dead L1 rows of every Dual16 bucket to the end while keeping live
+/// rows in their exact original ascending order. For PosSkip (`clamp(z1, 0, 1)`),
+/// any row with all-zero weights and `l1_bias <= 0.0` produces exact `+0.0` for
+/// every input; for sym/bipolar (`clamp(z1, -1, 1)`), requires `l1_bias == 0.0`.
+fn initDual16RowCompaction(net: *Net, allocator: std.mem.Allocator) void {
+    const h = net.hidden;
+    for (0..net.buckets) |b| {
+        if (net.l2_size != DUAL16_L1) {
+            net.l1_dual_residual[b].rows = @intCast(net.l2_size);
+            net.l1_dual_residual[b].live = @intCast(net.l2_size);
+            continue;
+        }
+        var info: DualL1Residual = .{};
+        var live: usize = 0;
+        var live_end: usize = 0;
+        for (0..DUAL16_L1) |r| {
+            const row = net.l1_weights[(b * DUAL16_L1 + r) * h ..][0..h];
+            const bias = net.l1_bias[b * DUAL16_L1 + r];
+            const dead_bias = if (net.posskip_head) bias <= 0.0 else bias == 0.0;
+            if (std.mem.allEqual(i8, row, 0) and dead_bias) continue;
+            info.order[live] = @intCast(r);
+            info.slot[r] = @intCast(live);
+            info.l1_bias_ord[live] = bias;
+            live += 1;
+            live_end = r + 1;
+        }
+        var dead_pos = live;
+        for (0..DUAL16_L1) |r| {
+            const row = net.l1_weights[(b * DUAL16_L1 + r) * h ..][0..h];
+            const bias = net.l1_bias[b * DUAL16_L1 + r];
+            const dead_bias = if (net.posskip_head) bias <= 0.0 else bias == 0.0;
+            if (!(std.mem.allEqual(i8, row, 0) and dead_bias)) continue;
+            info.order[dead_pos] = @intCast(r);
+            info.slot[r] = @intCast(dead_pos);
+            info.l1_bias_ord[dead_pos] = 0.0;
+            dead_pos += 1;
+        }
+        std.debug.assert(dead_pos == DUAL16_L1);
+        info.live = @intCast(live);
+        info.rows = if (live <= 8) 8 else if (live <= 12) 12 else if (live <= 14) 14 else DUAL16_L1;
+        info.compacted = live != live_end;
+        net.l1_dual_residual[b] = info;
+    }
+    if (net.l2_size == DUAL16_L1 and (net.l3_size == DUAL_L2 or net.l3_size == DUAL_L2_64)) {
+        const l2_w = net.l3_size;
+        const l2_in = 2 * DUAL16_L1;
+        const total = net.buckets * l2_in * l2_w;
+        if (net.l2_weights_t.len == total) {
+            if (net.l2_weights_ord.len != 0) {
+                allocator.free(net.l2_weights_ord);
+                net.l2_weights_ord = &.{};
+            }
+            const ord_w = allocator.alignedAlloc(f32, .@"64", total) catch return;
+            @memset(ord_w, 0.0);
+            for (0..net.buckets) |b| {
+                const info = &net.l1_dual_residual[b];
+                const src = net.l2_weights_t[b * l2_in * l2_w ..];
+                const dst = ord_w[b * l2_in * l2_w ..];
+                for (0..info.live) |kk| {
+                    const orig: usize = info.order[kk];
+                    @memcpy(dst[(2 * kk) * l2_w ..][0..l2_w], src[orig * l2_w ..][0..l2_w]);
+                    @memcpy(dst[(2 * kk + 1) * l2_w ..][0..l2_w], src[(DUAL16_L1 + orig) * l2_w ..][0..l2_w]);
+                }
+            }
+            net.l2_weights_ord = ord_w;
+        }
+    }
+}
 
 /// One bucket's residual groups for the AVX2 fused l1: `ok` = the bucket's fused
 /// copy is valid (at most L1_RES_MAX residual groups); `off[k]` = the byte offsets
@@ -499,6 +1211,14 @@ fn fusedRowCount(live: usize) u8 {
 /// VNNI, the HOT_L2 x HOT_L3 shape, hidden % 128 == 0.
 const L1_FUSED_AVX2: bool = builtin.zig_backend == .stage2_llvm and has_avx2 and !has_avx512vnni;
 
+/// Byte index inside a 32-byte chunk after AVX2 in-lane `vpackuswb` (swaps
+/// 8-byte blocks 1 and 2: [0..7, 16..23, 8..15, 24..31]). Involution that
+/// preserves every 2-byte (`vpmaddubsw`) and 4-byte (`vpdpbusd`) lane.
+inline fn perm32Offset(c: usize) usize {
+    const r = c & 31;
+    return (c & ~@as(usize, 31)) | (if (r < 8 or r >= 24) r else r ^ 24);
+}
+
 /// The four l1 input columns that share one i16 lane in the grouped AVX2 kernel
 /// (pair_permutation's groupColumns): lane `lane` of the 64-byte block `blk`.
 fn fusedGroupColumns(blk: usize, lane: usize) [4]usize {
@@ -510,6 +1230,16 @@ fn fusedGroupColumns(blk: usize, lane: usize) [4]usize {
 // residual; any other bucket (or an allocation failure) keeps the existing path.
 fn initL1Fused(net: *Net, allocator: std.mem.Allocator) void {
     if (comptime !L1_FUSED_AVX2) return;
+    if (net.dual_head) {
+        if (net.l2_size == DUAL8_L1 and net.l3_size == DUAL_L2) {
+            initL1FusedDual(DUAL8_L1, net, allocator);
+        } else if (net.l2_size == DUAL16_L1 and (net.l3_size == DUAL_L2 or net.l3_size == DUAL_L2_64)) {
+            initL1FusedDual(DUAL16_L1, net, allocator);
+        } else if (net.l2_size == DUAL_L1 and net.l3_size == DUAL_L2) {
+            initL1FusedDual(DUAL_L1, net, allocator);
+        }
+        return;
+    }
     if (!net.full_threats or net.hidden % 128 != 0 or net.l2_size != HOT_L2 or net.l3_size != HOT_L3) return;
     const h = net.hidden;
     const stride = HOT_L2 * h;
@@ -578,7 +1308,10 @@ fn initL1Fused(net: *Net, allocator: std.mem.Allocator) void {
                     break;
                 }
                 const k = info.count;
-                info.off[k] = .{ @intCast(cols[0]), @intCast(cols[2]) };
+                // Stored activations use `act32Packed` (`vpackuswb` in-lane order),
+                // which swaps 8-byte blocks 1 and 2 per 32-byte chunk while keeping
+                // every even-aligned byte pair contiguous.
+                info.off[k] = .{ @intCast(perm32Offset(cols[0])), @intCast(perm32Offset(cols[2])) };
                 // Residual pairs: [pair (lo, hi)][row][2] i16 = the group's weights;
                 // the kernel copy gets zeros (a zero group is always safe).
                 const rw = res[(bucket * L1_RES_MAX + k) * 2 * HOT_L2 * 2 ..][0 .. 2 * HOT_L2 * 2];
@@ -602,12 +1335,12 @@ fn initL1Fused(net: *Net, allocator: std.mem.Allocator) void {
         const dst = copy[bucket * stride ..][0..stride];
         const first: usize = if (info.rows == 4) 4 else 8;
         switch (first) {
-            inline 4, 8 => |g| blockL1Weights(g, dst[0 .. g * h], w[0 .. g * h], g, h),
+            inline 4, 8 => |g| blockL1WeightsPerm32(g, dst[0 .. g * h], w[0 .. g * h], g, h),
             else => unreachable,
         }
         switch (info.rows - first) {
             0 => {},
-            inline 4, 8 => |g| blockL1Weights(g, dst[8 * h ..][0 .. g * h], w[8 * h ..][0 .. g * h], g, h),
+            inline 4, 8 => |g| blockL1WeightsPerm32(g, dst[8 * h ..][0 .. g * h], w[8 * h ..][0 .. g * h], g, h),
             else => unreachable,
         }
     }
@@ -615,6 +1348,7 @@ fn initL1Fused(net: *Net, allocator: std.mem.Allocator) void {
         allocator.free(copy);
         allocator.free(res);
         net.l1_residual = [_]L1Residual{.{}} ** MAX_BUCKETS;
+        net.l1_dual_residual = [_]DualL1Residual{.{}} ** MAX_BUCKETS;
         net.l1_avxvnni = false;
         return;
     }
@@ -623,10 +1357,349 @@ fn initL1Fused(net: *Net, allocator: std.mem.Allocator) void {
     net.l1_avxvnni = cpuHasAvxVnni();
 }
 
+/// Fused AVX2 weight copy + residual table for ZQBB/ZQBC (L1=8/16/32, L2=32 or L2=64 for L1=16).
+/// Blocks each bucket's active rows into 8-row (and optional trailing 4-row for adaptive L1=16)
+/// groups permuted in `vpackuswb` order (`blockL1WeightsPerm32`) so `act32Packed` avoids `vpermq`.
+/// On AVX-VNNI CPUs with QB>64 (ZQBC v3), skips residual extraction completely because `vpdpbusd`
+/// accumulates exact i32 without saturation; otherwise extracts any 4-byte lane group exceeding
+/// [-128, 128] into exact i16 residual pairs (cap `DUAL_RES_MAX = 384`).
+fn initL1FusedDual(comptime l1n: usize, net: *Net, allocator: std.mem.Allocator) void {
+    initL1FusedDualWithVnni(l1n, net, allocator, cpuHasAvxVnni());
+}
+
+fn initL1FusedDualWithVnni(comptime l1n: usize, net: *Net, allocator: std.mem.Allocator, use_vnni: bool) void {
+    if (comptime !L1_FUSED_AVX2) return;
+    if (!net.full_threats or !net.dual_head or net.hidden % 128 != 0 or net.l2_size != l1n) return;
+    if (net.l3_size != DUAL_L2 and !(l1n == DUAL16_L1 and net.l3_size == DUAL_L2_64)) return;
+    const h = net.hidden;
+    if (net.threat_hidden < h and (net.threat_hidden % 128 != 0 or (h - net.threat_hidden) % 128 != 0)) return;
+    if ((net.rounded_pairwise or net.threat_hidden < h) and !(net.posskip_head and net.rounded_pairwise and l1n == DUAL16_L1 and net.l3_size == DUAL_L2)) return;
+    const stride = l1n * h;
+    if (net.l1_weights.len != net.buckets * stride) return;
+    const copy = allocator.alignedAlloc(i8, .@"64", net.l1_weights.len) catch return;
+    @memset(copy, 0);
+
+    // AVX-VNNI (`vpdpbusd`) never saturates: for QB>64 nets (ZQBC v3, QB=128)
+    // skip residual extraction and residual-table allocation completely (`count = 0`).
+    const is_v3 = l1n == DUAL16_L1 and net.posskip_head and net.rounded_pairwise and net.l3_size == DUAL_L2;
+    const skip_res = use_vnni and net.qb > 64;
+    if (skip_res) {
+        const scratch: ?[]align(64) i8 = if (l1n == DUAL16_L1)
+            allocator.alignedAlloc(i8, .@"64", stride) catch {
+                allocator.free(copy);
+                return;
+            }
+        else
+            null;
+        defer if (scratch) |s| allocator.free(s);
+        for (0..net.buckets) |bucket| {
+            var info = net.l1_dual_residual[bucket];
+            const rows: usize = if (l1n == DUAL16_L1) info.rows else l1n;
+            info.ok = true;
+            info.count = 0;
+            info.n_both = 0;
+            info.n_p0 = 0;
+            info.n_p1 = 0;
+            info.res_off = 0;
+            info.rows = @intCast(rows);
+            net.l1_dual_residual[bucket] = info;
+            const dst = copy[bucket * stride ..][0..stride];
+            if (l1n == DUAL16_L1) {
+                const w = scratch.?;
+                const bsrc = net.l1_weights[bucket * stride ..][0..stride];
+                const live: usize = info.live;
+                @memset(w[0 .. rows * h], 0);
+                for (0..live) |s| {
+                    const orig: usize = info.order[s];
+                    @memcpy(w[s * h ..][0..h], bsrc[orig * h ..][0..h]);
+                }
+                blockL1WeightsPerm32(8, dst[0 .. 8 * h], w[0 .. 8 * h], 8, h);
+                switch (rows - 8) {
+                    0 => {},
+                    inline 4, 6, 8 => |g| blockL1WeightsPerm32(g, dst[8 * h ..][0 .. g * h], w[8 * h ..][0 .. g * h], g, h),
+                    else => unreachable,
+                }
+            } else {
+                const w = net.l1_weights[bucket * stride ..][0..stride];
+                blockL1WeightsPerm32(8, dst, w, l1n, h);
+            }
+            if (comptime l1n == DUAL16_L1) {
+                if (is_v3) {
+                    net.eval_v3_fn[bucket] = switch (rows) {
+                        8 => &FusedAvxVnniDual16V3Entry(8).finish,
+                        12 => &FusedAvxVnniDual16V3Entry(12).finish,
+                        14 => &FusedAvxVnniDual16V3Entry(14).finish,
+                        else => &FusedAvxVnniDual16V3Entry(DUAL16_L1).finish,
+                    };
+                }
+            }
+        }
+        net.l1_fused = copy;
+        net.l1_res_w = &.{};
+        net.l1_avxvnni = true;
+        return;
+    }
+
+    const flat = allocator.alignedAlloc(i8, .@"64", net.l1_weights.len) catch {
+        allocator.free(copy);
+        return;
+    };
+    defer allocator.free(flat);
+    const res = allocator.alignedAlloc(i16, .@"64", net.buckets * DUAL_RES_MAX * 2 * l1n * 2) catch {
+        allocator.free(copy);
+        return;
+    };
+    @memset(res, 0);
+    var res_used: usize = 0;
+    var any = false;
+    for (0..net.buckets) |bucket| {
+        const w = flat[bucket * stride ..][0..stride];
+        var info = net.l1_dual_residual[bucket];
+        const rows: usize = if (l1n == DUAL16_L1) info.rows else l1n;
+        const live: usize = if (l1n == DUAL16_L1) info.live else l1n;
+        info.ok = false;
+        info.count = 0;
+        info.n_both = 0;
+        info.n_p0 = 0;
+        info.n_p1 = 0;
+        info.res_off = 0;
+        info.rows = @intCast(rows);
+        if (l1n == DUAL16_L1) {
+            const bsrc = net.l1_weights[bucket * stride ..][0..stride];
+            @memset(w[0..stride], 0);
+            for (0..live) |s| {
+                const orig: usize = info.order[s];
+                @memcpy(w[s * h ..][0..h], bsrc[orig * h ..][0..h]);
+            }
+        } else {
+            @memcpy(w, net.l1_weights[bucket * stride ..][0..stride]);
+        }
+        var ok = true;
+        if (comptime l1n == DUAL16_L1) {
+            // Exact overflow-free bound for `vpmaddubsw` + `plo +% phi` in i16:
+            // `max(x) * safe_lim <= 32767` (for qa=255, max(x)=254 -> safe_lim=129).
+            const max_x: i32 = if (net.rounded_pairwise)
+                (@as(i32, net.qa) * net.qa + 128) >> 8
+            else
+                (@as(i32, net.qa) * net.qa) >> 8;
+            const safe_lim: i32 = if (max_x > 0) @min(@divTrunc(32767, max_x), 129) else 128;
+            var both_c: [2 * DUAL_RES_MAX]u16 = undefined;
+            var p0_c: [2 * DUAL_RES_MAX]u16 = undefined;
+            var p1_c: [2 * DUAL_RES_MAX]u16 = undefined;
+            var nb_cnt: usize = 0;
+            var p0_cnt: usize = 0;
+            var p1_cnt: usize = 0;
+            for (0..h / 64) |blk| {
+                for (0..16) |lane| {
+                    const cols = fusedGroupColumns(blk, lane);
+                    var need0 = [2]bool{ false, false };
+                    var need1 = [2]bool{ false, false };
+                    var either = [2]bool{ false, false };
+                    for (0..live) |r| {
+                        const w0: i32 = w[r * h + cols[0]];
+                        const w1: i32 = w[r * h + cols[1]];
+                        const w2: i32 = w[r * h + cols[2]];
+                        const w3: i32 = w[r * h + cols[3]];
+                        const pos0 = @max(w0, 0) + @max(w1, 0);
+                        const neg0 = @min(w0, 0) + @min(w1, 0);
+                        const pos1 = @max(w2, 0) + @max(w3, 0);
+                        const neg1 = @min(w2, 0) + @min(w3, 0);
+                        if (pos0 + pos1 > safe_lim or neg0 + neg1 < -safe_lim) {
+                            const hi_half: usize = @intFromBool(r >= 8);
+                            const bad0 = pos0 > safe_lim or neg0 < -safe_lim;
+                            const bad1 = pos1 > safe_lim or neg1 < -safe_lim;
+                            if (bad0) need0[hi_half] = true;
+                            if (bad1) need1[hi_half] = true;
+                            if (!bad0 and !bad1) either[hi_half] = true;
+                        }
+                    }
+                    // Resolve free single-pair choices to share across halves when possible.
+                    const pref1 = (need1[0] or need1[1]) or !(need0[0] or need0[1]);
+                    inline for (0..2) |hi_half| {
+                        if (either[hi_half] and !need0[hi_half] and !need1[hi_half]) {
+                            if (pref1) need1[hi_half] = true else need0[hi_half] = true;
+                        }
+                    }
+                    const pair_flags = [2][2]bool{ need0, need1 };
+                    inline for (0..2) |pr| {
+                        const use0 = pair_flags[pr][0];
+                        const use1 = pair_flags[pr][1];
+                        if (use0 or use1) {
+                            if (nb_cnt + p0_cnt + p1_cnt == 2 * DUAL_RES_MAX) {
+                                ok = false;
+                                break;
+                            }
+                            const c0: u16 = @intCast(cols[2 * pr]);
+                            if (use0 and use1) {
+                                both_c[nb_cnt] = c0;
+                                nb_cnt += 1;
+                            } else if (use0) {
+                                p0_c[p0_cnt] = c0;
+                                p0_cnt += 1;
+                            } else {
+                                p1_c[p1_cnt] = c0;
+                                p1_cnt += 1;
+                            }
+                        }
+                    }
+                    if (!ok) break;
+                }
+                if (!ok) break;
+            }
+            if (ok) {
+                const start_off = res_used;
+                var rw_cur = res[start_off..].ptr;
+                var off_i: usize = 0;
+                for (both_c[0..nb_cnt]) |c0| {
+                    info.off[off_i] = @intCast(perm32Offset(c0));
+                    off_i += 1;
+                    for (0..DUAL16_L1) |r| {
+                        rw_cur[r * 2] = w[r * h + c0];
+                        rw_cur[r * 2 + 1] = w[r * h + c0 + 1];
+                        w[r * h + c0] = 0;
+                        w[r * h + c0 + 1] = 0;
+                    }
+                    rw_cur += DUAL16_L1 * 2;
+                }
+                for (p0_c[0..p0_cnt]) |c0| {
+                    info.off[off_i] = @intCast(perm32Offset(c0));
+                    off_i += 1;
+                    for (0..8) |r| {
+                        rw_cur[r * 2] = w[r * h + c0];
+                        rw_cur[r * 2 + 1] = w[r * h + c0 + 1];
+                        w[r * h + c0] = 0;
+                        w[r * h + c0 + 1] = 0;
+                    }
+                    rw_cur += 16;
+                }
+                for (p1_c[0..p1_cnt]) |c0| {
+                    info.off[off_i] = @intCast(perm32Offset(c0));
+                    off_i += 1;
+                    for (0..8) |r| {
+                        const row_idx = 8 + r;
+                        rw_cur[r * 2] = w[row_idx * h + c0];
+                        rw_cur[r * 2 + 1] = w[row_idx * h + c0 + 1];
+                        w[row_idx * h + c0] = 0;
+                        w[row_idx * h + c0 + 1] = 0;
+                    }
+                    rw_cur += 16;
+                }
+                info.n_both = @intCast(nb_cnt);
+                info.n_p0 = @intCast(p0_cnt);
+                info.n_p1 = @intCast(p1_cnt);
+                info.count = @intCast(off_i);
+                info.res_off = @intCast(start_off);
+                const elems = nb_cnt * 32 + (p0_cnt + p1_cnt) * 16;
+                res_used = std.mem.alignForward(usize, start_off + elems, 32); // keep every bucket 64B-aligned
+            }
+        } else {
+            for (0..h / 64) |blk| {
+                for (0..16) |lane| {
+                    const cols = fusedGroupColumns(blk, lane);
+                    var safe = true;
+                    for (0..live) |r| {
+                        var pos: i32 = 0;
+                        var neg: i32 = 0;
+                        for (cols) |c| {
+                            const v: i32 = w[r * h + c];
+                            pos += @max(v, 0);
+                            neg += @min(v, 0);
+                        }
+                        if (pos > 128 or neg < -128) safe = false;
+                    }
+                    if (safe) continue;
+                    if (info.count == DUAL_RES_MAX) {
+                        ok = false;
+                        break;
+                    }
+                    const k: usize = info.count;
+                    info.off[2 * k] = @intCast(perm32Offset(cols[0]));
+                    info.off[2 * k + 1] = @intCast(perm32Offset(cols[2]));
+                    const rw = res[(bucket * DUAL_RES_MAX + k) * 2 * l1n * 2 ..][0 .. 2 * l1n * 2];
+                    for (0..2) |pr| {
+                        for (0..rows) |r| {
+                            rw[(pr * l1n + r) * 2] = w[r * h + cols[2 * pr]];
+                            rw[(pr * l1n + r) * 2 + 1] = w[r * h + cols[2 * pr + 1]];
+                            w[r * h + cols[2 * pr]] = 0;
+                            w[r * h + cols[2 * pr + 1]] = 0;
+                        }
+                    }
+                    info.count += 1;
+                }
+                if (!ok) break;
+            }
+        }
+        info.ok = ok;
+        net.l1_dual_residual[bucket] = info;
+        any = any or ok;
+        if (ok) {
+            const dst = copy[bucket * stride ..][0..stride];
+            if (l1n == DUAL16_L1) {
+                blockL1WeightsPerm32(8, dst[0 .. 8 * h], w[0 .. 8 * h], 8, h);
+                switch (rows - 8) {
+                    0 => {},
+                    inline 4, 6, 8 => |g| blockL1WeightsPerm32(g, dst[8 * h ..][0 .. g * h], w[8 * h ..][0 .. g * h], g, h),
+                    else => unreachable,
+                }
+                if (is_v3) {
+                    net.eval_v3_fn[bucket] = if (use_vnni)
+                        switch (rows) {
+                            8 => &FusedAvxVnniDual16V3Entry(8).finish,
+                            12 => &FusedAvxVnniDual16V3Entry(12).finish,
+                            14 => &FusedAvxVnniDual16V3Entry(14).finish,
+                            else => &FusedAvxVnniDual16V3Entry(DUAL16_L1).finish,
+                        }
+                    else switch (rows) {
+                        8 => if (info.count != 0) &FusedAvx2Dual16V3ResidualEntry().finish else &FusedAvx2Dual16V3Entry(8).finish,
+                        12 => &FusedAvx2Dual16V3Entry(12).finish,
+                        14 => &FusedAvx2Dual16V3Entry(14).finish,
+                        else => &FusedAvx2Dual16V3Entry(DUAL16_L1).finish,
+                    };
+                }
+            } else {
+                blockL1WeightsPerm32(8, dst, w, l1n, h);
+            }
+        }
+    }
+    if (!any) {
+        allocator.free(copy);
+        allocator.free(res);
+        for (0..net.buckets) |b| {
+            net.l1_dual_residual[b].ok = false;
+            net.l1_dual_residual[b].count = 0;
+            net.eval_v3_fn[b] = null;
+        }
+        net.l1_avxvnni = false;
+        return;
+    }
+    net.l1_fused = copy;
+    if (comptime l1n == DUAL16_L1) {
+        if (res_used == 0) {
+            allocator.free(res);
+            net.l1_res_w = &.{};
+        } else if (allocator.alignedAlloc(i16, .@"64", res_used)) |tight| {
+            @memcpy(tight, res[0..res_used]);
+            allocator.free(res);
+            net.l1_res_w = tight;
+        } else |_| {
+            net.l1_res_w = res;
+        }
+    } else {
+        net.l1_res_w = res;
+    }
+    net.l1_avxvnni = use_vnni;
+}
+
 /// CPUID.(EAX=7,ECX=1):EAX[4]: AVX-VNNI (VEX-encoded vpdpbusd on xmm/ymm). It
 /// uses the same YMM state as AVX2, which an x86-64-v3 build already requires.
 fn cpuHasAvxVnni() bool {
     if (comptime builtin.cpu.arch != .x86_64 or builtin.zig_backend != .stage2_llvm) return false;
+    // PGO training hook: with ZQ_PGO_NO_VNNI set to any non-empty value the
+    // net is prepared exactly as on a CPU without AVX-VNNI, so a profile run
+    // on an AVX-VNNI host also covers the AVX2 L1 kernels that Zen 3 and
+    // older CPUs execute (both paths give identical evals). Read only while a
+    // net loads; unset, nothing changes.
+    if (std.process.hasNonEmptyEnvVarConstant("ZQ_PGO_NO_VNNI")) return false;
     const max_leaf = cpuid(0, 0)[0];
     if (max_leaf < 7) return false;
     if (cpuid(7, 0)[0] < 1) return false;
@@ -670,11 +1743,273 @@ fn blockL1Weights(comptime rows: usize, dst: []i8, src: []const i8, total_rows: 
     }
 }
 
+/// Same row-blocked layout as `blockL1Weights`, with each 32-byte half of every
+/// `L1_BLOCK_SPAN` step permuted into AVX2 in-lane `vpackuswb` order
+/// (`[0..7, 16..23, 8..15, 24..31]`), matching `act32Packed` without `vpermq`.
+fn blockL1WeightsPerm32(comptime rows: usize, dst: []i8, src: []const i8, total_rows: usize, width: usize) void {
+    std.debug.assert(total_rows % rows == 0 and width % L1_BLOCK_SPAN == 0 and dst.len == src.len);
+    var o: usize = 0;
+    var g: usize = 0;
+    while (g < total_rows) : (g += rows) {
+        var s: usize = 0;
+        while (s < width) : (s += L1_BLOCK_SPAN) {
+            for (0..rows) |r| {
+                const sr = src[(g + r) * width + s ..][0..L1_BLOCK_SPAN];
+                const dr = dst[o..][0..L1_BLOCK_SPAN];
+                inline for (0..2) |half32| {
+                    const base = half32 * 32;
+                    @memcpy(dr[base..][0..8], sr[base..][0..8]);
+                    @memcpy(dr[base + 8 ..][0..8], sr[base + 16 ..][0..8]);
+                    @memcpy(dr[base + 16 ..][0..8], sr[base + 8 ..][0..8]);
+                    @memcpy(dr[base + 24 ..][0..8], sr[base + 24 ..][0..8]);
+                }
+                o += L1_BLOCK_SPAN;
+            }
+        }
+    }
+}
+
+/// Same row-blocked layout as `blockL1Weights`, with each 64-byte column step
+/// permuted into AVX-512BW in-lane `vpackuswb` order: for each 128-bit lane
+/// `q in 0..4`, `[8*q..+8, 32+8*q..+8]`, matching `vnniAct64Packed`.
+fn blockL1WeightsPerm64(comptime rows: usize, dst: []i8, src: []const i8, total_rows: usize, width: usize) void {
+    std.debug.assert(total_rows % rows == 0 and width % L1_BLOCK_SPAN == 0 and dst.len == src.len);
+    var o: usize = 0;
+    var g: usize = 0;
+    while (g < total_rows) : (g += rows) {
+        var s: usize = 0;
+        while (s < width) : (s += L1_BLOCK_SPAN) {
+            for (0..rows) |r| {
+                const sr = src[(g + r) * width + s ..][0..L1_BLOCK_SPAN];
+                const dr = dst[o..][0..L1_BLOCK_SPAN];
+                inline for (0..4) |q| {
+                    @memcpy(dr[16 * q ..][0..8], sr[8 * q ..][0..8]);
+                    @memcpy(dr[16 * q + 8 ..][0..8], sr[32 + 8 * q ..][0..8]);
+                }
+                o += L1_BLOCK_SPAN;
+            }
+        }
+    }
+}
+
+fn loadFromBytesV3(allocator: std.mem.Allocator, bytes: []const u8) !*Net {
+    if (bytes.len < headerC_bytes) return error.TruncatedFile;
+    var idx: usize = MAGIC_C.len;
+    const version = readU32(bytes, &idx);
+    const ft_a: usize = readU32(bytes, &idx);
+    const ft_b: usize = readU32(bytes, &idx);
+    const king_buckets: usize = readU32(bytes, &idx);
+    const threat_inputs: usize = readU32(bytes, &idx);
+    const pawn_inputs: usize = readU32(bytes, &idx);
+    const buckets: usize = readU32(bytes, &idx);
+    const l2_size: usize = readU32(bytes, &idx);
+    const l3_size: usize = readU32(bytes, &idx);
+    const pb: usize = readU32(bytes, &idx);
+    const flags: u32 = readU32(bytes, &idx);
+    const scale = readI32(bytes, &idx);
+    const qa = readI32(bytes, &idx);
+    const qb = readI32(bytes, &idx);
+    const reserved = readI32(bytes, &idx);
+
+    if (version != 1 or reserved != 0) return error.UnsupportedShape;
+    if (ft_a == 0 or ft_a % 2 != 0 or ft_b % 2 != 0) return error.UnsupportedShape;
+    const h = ft_a + ft_b;
+    if (h == 0 or h > MAX_HIDDEN) return error.UnsupportedShape;
+    if (king_buckets == 0 or king_buckets > MAX_KING_BUCKETS) return error.UnsupportedShape;
+    if (threat_inputs != MAX_FULL_THREAT_INPUTS) return error.UnsupportedShape;
+    if (pawn_inputs != MAX_PAWN_INPUTS) return error.UnsupportedShape;
+    if (buckets != 8 or pb != 8) return error.UnsupportedShape;
+    if (l2_size == 0 or l2_size > MAX_L2) return error.UnsupportedShape;
+    if (l3_size == 0 or l3_size > MAX_L3) return error.UnsupportedShape;
+    // ZQBC v1 flags: PosSkip (0x600) | HybridPSQT (0x100) | RoundedPairwise (0x800) | pb=8 (0x08).
+    if (flags != 0x0F08) return error.UnsupportedShape;
+    if (scale == 0 or qa <= 0 or qa > 255 or qb <= 0) return error.UnsupportedShape;
+
+    var raw32: [32]u8 = undefined;
+    @memcpy(&raw32, bytes[idx .. idx + 32]);
+    idx += 32;
+    std.debug.assert(idx == headerC_bytes);
+    const table = expandMirrorTable(raw32);
+    var mx: u8 = 0;
+    for (table) |t| mx = @max(mx, t);
+    if (@as(usize, mx) + 1 != king_buckets) return error.UnsupportedShape;
+
+    const inputs = INPUTS * king_buckets;
+    const l2_in: usize = 2 * l2_size;
+    const l3_in: usize = l3_size + l2_size;
+    const hp_rows = inputs + pawn_inputs;
+    const total_body =
+        (inputs * h + h) * @sizeOf(i16) +
+        pawn_inputs * h +
+        threat_inputs * ft_a +
+        buckets * l2_size * h +
+        buckets * (l2_size + l3_size * l2_in + l3_size + l3_in + 1) * @sizeOf(f32) +
+        (hp_rows * pb + pb + threat_inputs) * @sizeOf(f32);
+    if (bytes.len < headerC_bytes + total_body) return error.TruncatedFile;
+
+    const net = try allocator.create(Net);
+    errdefer allocator.destroy(net);
+    net.feature_weights_i8 = &.{};
+    net.halfka_row_stride = 0;
+    net.halfka_out_packed = &.{};
+    net.l1_byte_weights = &.{};
+    net.l1_permutations = [_]pair_permutation.Permutation{.{}} ** MAX_BUCKETS;
+    net.l1_blocked = &.{};
+    net.l1_fused = &.{};
+    net.l1_res_w = &.{};
+    net.l2_weights_ord = &.{};
+    net.l1_residual = [_]L1Residual{.{}} ** MAX_BUCKETS;
+    net.l1_dual_residual = [_]DualL1Residual{.{}} ** MAX_BUCKETS;
+    net.l1_avxvnni = false;
+    net.eval_v3_fn = [_]?EvalV3Fn{null} ** MAX_BUCKETS;
+    net.scale = scale;
+    net.qa = qa;
+    net.qb = qb;
+    net.l1_dequant = computeL1Dequant(qa, qb);
+    net.hidden = h;
+    net.threat_hidden = ft_a;
+    net.buckets = buckets;
+    net.initBucketTable();
+    net.king_buckets = king_buckets;
+    net.mirror = true;
+    net.table = table;
+    net.multilayer = true;
+    net.dual_head = true;
+    net.bipolar_head = false;
+    net.posskip_head = true;
+    net.rounded_pairwise = true;
+    net.tail_flushed = 0;
+    net.l2_size = l2_size;
+    net.l3_size = l3_size;
+    net.threats = true;
+    net.full_threats = true;
+    net.threat_inputs = threat_inputs;
+    net.psqtw = &.{};
+    net.psqtw16 = &.{};
+    net.psqtb = &.{};
+    net.psqt_buckets = pb;
+    net.psqt_q = PSQT_Q;
+    net.threat_psqt_shared = true;
+    net.pawn_psqt_bucketed = true;
+    net.threat_w8 = &.{};
+    net.pawn_inputs = pawn_inputs;
+    net.pawn_w8 = &.{};
+    net.l1_weights = &.{};
+    net.l2_weights_t = &.{};
+    net.l2_weights_ord = &.{};
+    net.l1_bias = &.{};
+    net.l2_weights = &.{};
+    net.l2_bias = &.{};
+    net.l3_weights = &.{};
+    net.l3_bias = &.{};
+    net.weight_methods = .{};
+    net.shared_blob = null;
+
+    net.feature_weights = try allocWeights(i16, allocator, inputs * h, &net.weight_methods.feature_weights);
+    errdefer freeWeights(i16, allocator, net.feature_weights, net.weight_methods.feature_weights);
+    net.feature_bias = try allocator.alloc(i16, h);
+    errdefer allocator.free(net.feature_bias);
+    net.output_weights = try allocWeights(i16, allocator, 0, &net.weight_methods.output_weights);
+    errdefer freeWeights(i16, allocator, net.output_weights, net.weight_methods.output_weights);
+    net.output_biases = try allocator.alloc(i16, 0);
+    errdefer allocator.free(net.output_biases);
+    net.pawn_w8 = try allocWeights(i8, allocator, pawn_inputs * h, &net.weight_methods.pawn_w8);
+    errdefer freeWeights(i8, allocator, net.pawn_w8, net.weight_methods.pawn_w8);
+    net.threat_w8 = try allocWeights(i8, allocator, threat_inputs * ft_a, &net.weight_methods.threat_w8);
+    errdefer freeWeights(i8, allocator, net.threat_w8, net.weight_methods.threat_w8);
+    net.l1_weights = try allocWeights(i8, allocator, buckets * l2_size * h, &net.weight_methods.l1_weights);
+    errdefer freeWeights(i8, allocator, net.l1_weights, net.weight_methods.l1_weights);
+    net.l1_bias = try allocator.alloc(f32, buckets * l2_size);
+    errdefer allocator.free(net.l1_bias);
+    net.l2_weights = try allocator.alloc(f32, buckets * l3_size * l2_in);
+    errdefer allocator.free(net.l2_weights);
+    net.l2_bias = try allocator.alloc(f32, buckets * l3_size);
+    errdefer allocator.free(net.l2_bias);
+    net.l3_weights = try allocator.alloc(f32, buckets * l3_in);
+    errdefer allocator.free(net.l3_weights);
+    net.l3_bias = try allocator.alloc(f32, buckets);
+    errdefer allocator.free(net.l3_bias);
+    net.psqtb = try allocator.alloc(i64, pb);
+    errdefer allocator.free(net.psqtb);
+    errdefer allocator.free(net.psqtw);
+    errdefer allocator.free(net.psqtw16);
+
+    // Interleave Block A [0..ft_a) and Block B [ft_a..h) into row-major feature_weights / pawn_w8.
+    for (0..inputs) |f| {
+        for (net.feature_weights[f * h ..][0..ft_a]) |*w| w.* = readI16(bytes, &idx);
+    }
+    for (net.feature_bias[0..ft_a]) |*w| w.* = readI16(bytes, &idx);
+    for (0..inputs) |f| {
+        for (net.feature_weights[f * h + ft_a ..][0..ft_b]) |*w| w.* = readI16(bytes, &idx);
+    }
+    for (net.feature_bias[ft_a..h]) |*w| w.* = readI16(bytes, &idx);
+    for (0..pawn_inputs) |p| {
+        for (net.pawn_w8[p * h ..][0..ft_a]) |*w| w.* = readI8(bytes, &idx);
+    }
+    for (0..pawn_inputs) |p| {
+        for (net.pawn_w8[p * h + ft_a ..][0..ft_b]) |*w| w.* = readI8(bytes, &idx);
+    }
+    for (net.threat_w8) |*w| w.* = readI8(bytes, &idx);
+
+    for (net.l1_weights) |*w| w.* = readI8(bytes, &idx);
+    for (net.l1_bias) |*w| w.* = try readTailF32(bytes, &idx, &net.tail_flushed);
+    for (net.l2_weights) |*w| w.* = try readTailF32(bytes, &idx, &net.tail_flushed);
+    for (net.l2_bias) |*w| w.* = try readTailF32(bytes, &idx, &net.tail_flushed);
+    for (net.l3_weights) |*w| w.* = try readTailF32(bytes, &idx, &net.tail_flushed);
+    for (net.l3_bias) |*w| w.* = try readTailF32(bytes, &idx, &net.tail_flushed);
+
+    // Hybrid PSQT: (HalfKA + PP1) * 8 packed Q12..Q9 in psqtw16, bias[8] Q20 in psqtb, Threat[60144] Q20 in psqtw.
+    const hp_count = hp_rows * pb;
+    var scan_idx = idx;
+    var max_abs: f32 = 0.0;
+    for (0..hp_count) |_| {
+        const v = try readFiniteF32(bytes, &scan_idx);
+        max_abs = @max(max_abs, @abs(v));
+    }
+    const q16: u6 = if (max_abs <= 7.5)
+        12
+    else if (max_abs <= 15.5)
+        11
+    else if (max_abs <= 31.5)
+        10
+    else if (max_abs <= 63.5)
+        9
+    else
+        return error.UnsupportedShape;
+    net.psqt_q = q16;
+    net.psqtw16 = try allocator.alignedAlloc(i16, .@"64", hp_count + MAX_BUCKETS);
+    @memset(net.psqtw16[hp_count..], 0);
+    for (net.psqtw16[0..hp_count]) |*w| w.* = quantPsqtI16(try readFiniteF32(bytes, &idx), q16);
+    for (net.psqtb) |*b| b.* = try readPsqtQ20(bytes, &idx);
+    net.psqtw = try allocator.alloc(i32, threat_inputs + MAX_BUCKETS);
+    @memset(net.psqtw[threat_inputs..], 0);
+    for (net.psqtw[0..threat_inputs]) |*w| w.* = try readPsqtQ20(bytes, &idx);
+    std.debug.assert(idx == headerC_bytes + total_body);
+
+    if (!pawnDeadRowsZero(net)) return error.UnsupportedShape;
+    if (!layerstackScoreFits(net) or !psqtScoreFitsActive(net, 0, 0)) return error.UnsupportedShape;
+
+    net.l2_weights_t = try allocWeights(f32, allocator, buckets * l3_size * l2_in, &net.weight_methods.l2_weights_t);
+    errdefer freeWeights(f32, allocator, net.l2_weights_t, net.weight_methods.l2_weights_t);
+    for (0..buckets) |b| {
+        const src = net.l2_weights[b * l3_size * l2_in ..];
+        const dst = net.l2_weights_t[b * l3_size * l2_in ..];
+        for (0..l2_in) |k| {
+            for (0..l3_size) |k3| dst[k * l3_size + k3] = src[k3 * l2_in + k];
+        }
+    }
+    initDual16RowCompaction(net, allocator);
+    return net;
+}
+
 fn loadFromBytesInner(allocator: std.mem.Allocator, bytes: []const u8) !*Net {
     if (bytes.len < MAGIC.len) return error.TruncatedFile;
     if (!isBulletFile(bytes)) return error.InvalidMagic;
+    if (std.mem.eql(u8, bytes[0..MAGIC_C.len], MAGIC_C)) return loadFromBytesV3(allocator, bytes);
+    // ZQBB is ZQBA upgraded with bucketed PSQT + zero-death symmetric dual-act + skip head.
     // ZQBA is a complete ZQB9 plus the pawn-pair block: every ZQB9 rule applies.
-    const is_va = std.mem.eql(u8, bytes[0..MAGIC_A.len], MAGIC_A);
+    const is_vb = std.mem.eql(u8, bytes[0..MAGIC_B.len], MAGIC_B);
+    const is_va = std.mem.eql(u8, bytes[0..MAGIC_A.len], MAGIC_A) or is_vb;
     const is_v9 = std.mem.eql(u8, bytes[0..MAGIC9.len], MAGIC9) or is_va;
     const is_v8 = std.mem.eql(u8, bytes[0..MAGIC8.len], MAGIC8);
     const is_v7 = std.mem.eql(u8, bytes[0..MAGIC7.len], MAGIC7);
@@ -684,7 +2019,7 @@ fn loadFromBytesInner(allocator: std.mem.Allocator, bytes: []const u8) !*Net {
     const is_v3 = std.mem.eql(u8, bytes[0..MAGIC3.len], MAGIC3);
     const is_v2 = std.mem.eql(u8, bytes[0..MAGIC2.len], MAGIC2);
     const kinged = is_v3 or is_v4 or is_v5 or is_v6 or is_v7 or is_v8 or is_v9; // king-bucketed HalfKA (king_buckets/mirror/table present)
-    const header = if (is_va) headerA_bytes else if (is_v9) header9_bytes else if (is_v8) header8_bytes else if (is_v7) header7_bytes else if (is_v6) header6_bytes else if (is_v5) header5_bytes else if (is_v4) header4_bytes else if (is_v3) header3_bytes else if (is_v2) header2_bytes else header1_bytes;
+    const header = if (is_vb) headerB_bytes else if (is_va) headerA_bytes else if (is_v9) header9_bytes else if (is_v8) header8_bytes else if (is_v7) header7_bytes else if (is_v6) header6_bytes else if (is_v5) header5_bytes else if (is_v4) header4_bytes else if (is_v3) header3_bytes else if (is_v2) header2_bytes else header1_bytes;
     if (bytes.len < header) return error.TruncatedFile;
 
     var idx: usize = MAGIC.len;
@@ -710,11 +2045,26 @@ fn loadFromBytesInner(allocator: std.mem.Allocator, bytes: []const u8) !*Net {
     // Mirrored only, like ZQB5-8 and ZQBA: the full-threat frame is always the king-file
     // mirror, and no recipe writes an unmirrored ZQB9 (audit B, E-ZQB9-MIRROR).
     if (is_v9 and (threat_inputs != MAX_FULL_THREAT_INPUTS or mirror_u != 1)) return error.UnsupportedShape;
-    // ZQBA: only the frozen PP1 block (1,488 rows, layout 2) loads, and its frame
+    // ZQBA/ZQBB: only the frozen PP1 block (1,488 rows, layout 2) loads, and its frame
     // is the king-file mirror, so the net must be mirrored.
     const pawn_inputs: usize = if (is_va) readU32(bytes, &idx) else 0;
     const pawn_layout: u32 = if (is_va) readU32(bytes, &idx) else 0;
     if (is_va and (pawn_inputs != MAX_PAWN_INPUTS or pawn_layout != pawnpairs_mod.LAYOUT_ID or mirror_u != 1)) return error.UnsupportedShape;
+    const psqt_buckets_raw: usize = if (is_vb) readU32(bytes, &idx) else 1;
+    const threat_psqt_shared = is_vb and (psqt_buckets_raw & 0x100) != 0;
+    const screlu_head_vb = is_vb and (psqt_buckets_raw & 0x200) != 0;
+    const bipolar_head_vb = is_vb and (psqt_buckets_raw & 0x400) != 0;
+    const posskip_head_vb = screlu_head_vb and bipolar_head_vb;
+    const is_dual = is_vb and (!screlu_head_vb or posskip_head_vb);
+    const psqt_buckets_hdr: usize = if (is_vb) (psqt_buckets_raw & 0xFF) else 1;
+    if (is_vb) {
+        if ((psqt_buckets_raw & ~@as(usize, 0x7FF)) != 0) return error.UnsupportedShape;
+        if (threat_psqt_shared) {
+            if (psqt_buckets_hdr != 8 or buckets != 8) return error.UnsupportedShape;
+        } else if (psqt_buckets_hdr != 1 and psqt_buckets_hdr != buckets) {
+            return error.UnsupportedShape;
+        }
+    }
     if (is_v4 or is_v8 or is_v9) {
         if (l2_size == 0 or l2_size > MAX_L2) return error.UnsupportedShape;
         if (l3_size == 0 or l3_size > MAX_L3) return error.UnsupportedShape;
@@ -743,24 +2093,36 @@ fn loadFromBytesInner(allocator: std.mem.Allocator, bytes: []const u8) !*Net {
     }
 
     const net = try allocator.create(Net);
+    net.feature_weights_i8 = &.{};
+    net.halfka_row_stride = 0;
+    net.halfka_out_packed = &.{};
     net.l1_byte_weights = &.{};
     net.l1_permutations = [_]pair_permutation.Permutation{.{}} ** MAX_BUCKETS;
     net.l1_blocked = &.{};
     net.l1_fused = &.{};
     net.l1_res_w = &.{};
+    net.l2_weights_ord = &.{};
     net.l1_residual = [_]L1Residual{.{}} ** MAX_BUCKETS;
+    net.l1_dual_residual = [_]DualL1Residual{.{}} ** MAX_BUCKETS;
     net.l1_avxvnni = false;
+    net.eval_v3_fn = [_]?EvalV3Fn{null} ** MAX_BUCKETS;
     errdefer allocator.destroy(net);
     net.scale = scale;
     net.qa = qa;
     net.qb = qb;
+    net.l1_dequant = computeL1Dequant(qa, qb);
     net.hidden = h;
+    net.threat_hidden = h;
     net.buckets = buckets;
     net.initBucketTable();
     net.king_buckets = king_buckets;
     net.mirror = mirror_u != 0;
     net.table = table;
     net.multilayer = is_v4 or is_v8 or is_v9;
+    net.dual_head = is_dual;
+    net.bipolar_head = bipolar_head_vb and !posskip_head_vb;
+    net.posskip_head = posskip_head_vb;
+    net.rounded_pairwise = false;
     net.tail_flushed = 0;
     net.l2_size = l2_size;
     net.l3_size = l3_size;
@@ -768,13 +2130,18 @@ fn loadFromBytesInner(allocator: std.mem.Allocator, bytes: []const u8) !*Net {
     net.full_threats = is_v9;
     net.threat_inputs = threat_inputs;
     net.psqtw = &.{};
+    net.psqtw16 = &.{};
     net.psqtb = &.{};
-    net.psqt_buckets = 1;
+    net.psqt_buckets = psqt_buckets_hdr;
+    net.psqt_q = PSQT_Q;
+    net.threat_psqt_shared = threat_psqt_shared;
+    net.pawn_psqt_bucketed = false;
     net.threat_w8 = &.{};
     net.pawn_inputs = pawn_inputs;
     net.pawn_w8 = &.{};
     net.l1_weights = &.{};
     net.l2_weights_t = &.{};
+    net.l2_weights_ord = &.{};
     net.l1_bias = &.{};
     net.l2_weights = &.{};
     net.l2_bias = &.{};
@@ -833,16 +2200,21 @@ fn loadFromBytesInner(allocator: std.mem.Allocator, bytes: []const u8) !*Net {
     }
 
     if (is_v8 or is_v9) {
-        // [l0w inputs*h i16][l0b h i16][l1w l2*h i8][l1b l2 f32][l2w l3*l2 f32][l2b l3 f32]
-        // [l3w l3 f32][l3b 1 f32][threat_w8 threat_inputs*h i8][psqtw feat_rows f32][psqtb 1 f32]
-        // — ZQB6's FT/threats/PSQT with the readout replaced by the ZQB4-style layerstack.
-        // ZQB9 is byte-identical, just with the 60,144-row full-threat block (checked above).
+        // ZQB8/ZQB9/ZQBA: [l0w][l0b][l1w][l1b][l2w][l2b][l3w][l3b][threat_w8][psqtw(hk+th)][psqtb(1)][pawn_w8][psqtw(pawn)]
+        // ZQBB:           [l0w][l0b][l1w][l1b][l2w(l3 x 2*l2)][l2b][l3w(2*l3+l2)][l3b][threat_w8][pawn_w8][psqtw((hk+th+pawn)*pb)][psqtb(pb)]
+        // ZQBB hybrid:    same header with hdr[11]=0x100|8 (or 0x308 for SCReLU head), tail is [psqt_hk(inputs*8)][psqt_tp(th+pawn)][psqtb(8)]
+        const pb: usize = if (is_vb) psqt_buckets_hdr else 1;
+        const l2_in: usize = if (is_dual) 2 * l2_size else l2_size;
+        const l3_in: usize = if (posskip_head_vb) l3_size + l2_size else if (is_dual) 2 * l3_size + l2_size else l3_size;
         const i16_count = inputs * h + h;
-        const layer_bytes = buckets * (l2_size * h) + buckets * (l2_size + l3_size * l2_size + l3_size + l3_size + 1) * @sizeOf(f32);
-        const f32_count = feat_rows + 1;
-        // ZQBA appends i8 pawn rows and their f32 PSQT column (pawn_inputs == 0 otherwise).
-        const pawn_bytes = pawn_inputs * h + pawn_inputs * @sizeOf(f32);
-        if (bytes.len < header + i16_count * @sizeOf(i16) + layer_bytes + threat_inputs * h + f32_count * @sizeOf(f32) + pawn_bytes) return error.TruncatedFile;
+        const layer_bytes = buckets * (l2_size * h) + buckets * (l2_size + l3_size * l2_in + l3_size + l3_in + 1) * @sizeOf(f32);
+        const psqt_rows = feat_rows + pawn_inputs;
+        const psqt_f32_count: usize = if (threat_psqt_shared)
+            inputs * pb + (threat_inputs + pawn_inputs) + pb
+        else
+            psqt_rows * pb + pb;
+        const total_body = i16_count * @sizeOf(i16) + layer_bytes + (threat_inputs + pawn_inputs) * h + psqt_f32_count * @sizeOf(f32);
+        if (bytes.len < header + total_body) return error.TruncatedFile;
         net.output_weights = try allocWeights(i16, allocator, 0, &net.weight_methods.output_weights);
         errdefer freeWeights(i16, allocator, net.output_weights, net.weight_methods.output_weights);
         net.output_biases = try allocator.alloc(i16, 0);
@@ -851,11 +2223,11 @@ fn loadFromBytesInner(allocator: std.mem.Allocator, bytes: []const u8) !*Net {
         errdefer freeWeights(i8, allocator, net.l1_weights, net.weight_methods.l1_weights);
         net.l1_bias = try allocator.alloc(f32, buckets * l2_size);
         errdefer allocator.free(net.l1_bias);
-        net.l2_weights = try allocator.alloc(f32, buckets * l3_size * l2_size);
+        net.l2_weights = try allocator.alloc(f32, buckets * l3_size * l2_in);
         errdefer allocator.free(net.l2_weights);
         net.l2_bias = try allocator.alloc(f32, buckets * l3_size);
         errdefer allocator.free(net.l2_bias);
-        net.l3_weights = try allocator.alloc(f32, buckets * l3_size);
+        net.l3_weights = try allocator.alloc(f32, buckets * l3_in);
         errdefer allocator.free(net.l3_weights);
         net.l3_bias = try allocator.alloc(f32, buckets);
         errdefer allocator.free(net.l3_bias);
@@ -867,12 +2239,10 @@ fn loadFromBytesInner(allocator: std.mem.Allocator, bytes: []const u8) !*Net {
         errdefer freeWeights(i8, allocator, net.threat_w8, net.weight_methods.threat_w8);
         net.pawn_w8 = try allocWeights(i8, allocator, pawn_inputs * h, &net.weight_methods.pawn_w8);
         errdefer freeWeights(i8, allocator, net.pawn_w8, net.weight_methods.pawn_w8);
-        const psqt_rows = feat_rows + pawn_inputs;
-        net.psqtw = try allocator.alloc(i32, psqt_rows + MAX_BUCKETS);
-        errdefer allocator.free(net.psqtw);
-        @memset(net.psqtw[psqt_rows..], 0); // fixed-width vector-load pad
-        net.psqtb = try allocator.alloc(i64, 1);
+        net.psqtb = try allocator.alloc(i64, pb);
         errdefer allocator.free(net.psqtb);
+        errdefer allocator.free(net.psqtw);
+        errdefer allocator.free(net.psqtw16);
         for (net.feature_weights) |*w| w.* = readI16(bytes, &idx);
         for (net.feature_bias) |*w| w.* = readI16(bytes, &idx);
         for (net.l1_weights) |*w| w.* = readI8(bytes, &idx);
@@ -882,23 +2252,76 @@ fn loadFromBytesInner(allocator: std.mem.Allocator, bytes: []const u8) !*Net {
         for (net.l3_weights) |*w| w.* = try readTailF32(bytes, &idx, &net.tail_flushed);
         for (net.l3_bias) |*w| w.* = try readTailF32(bytes, &idx, &net.tail_flushed);
         for (net.threat_w8) |*w| w.* = readI8(bytes, &idx);
-        for (net.psqtw[0..feat_rows]) |*w| w.* = try readPsqtQ20(bytes, &idx);
-        for (net.psqtb) |*b| b.* = try readPsqtQ20(bytes, &idx);
-        for (net.pawn_w8) |*w| w.* = readI8(bytes, &idx);
-        for (net.psqtw[feat_rows..psqt_rows]) |*w| w.* = try readPsqtQ20(bytes, &idx);
+        if (is_vb) {
+            for (net.pawn_w8) |*w| w.* = readI8(bytes, &idx);
+            if (threat_psqt_shared) {
+                const hk_count = inputs * pb;
+                const tp_count = threat_inputs + pawn_inputs;
+                var scan_idx = idx;
+                var max_abs: f32 = 0.0;
+                for (0..hk_count) |_| {
+                    const v = try readFiniteF32(bytes, &scan_idx);
+                    max_abs = @max(max_abs, @abs(v));
+                }
+                const q16: u6 = if (max_abs <= 7.5) 12 else if (max_abs <= 15.5) 11 else return error.UnsupportedShape;
+                net.psqt_q = q16;
+                net.psqtw16 = try allocator.alignedAlloc(i16, .@"64", hk_count + MAX_BUCKETS);
+                @memset(net.psqtw16[hk_count..], 0);
+                for (net.psqtw16[0..hk_count]) |*w| w.* = quantPsqtI16(try readFiniteF32(bytes, &idx), q16);
+                net.psqtw = try allocator.alloc(i32, tp_count + MAX_BUCKETS);
+                @memset(net.psqtw[tp_count..], 0);
+                for (net.psqtw[0..tp_count]) |*w| w.* = try readPsqtQ20(bytes, &idx);
+                for (net.psqtb) |*b| b.* = try readPsqtQ20(bytes, &idx);
+            } else {
+                var q16: u6 = 0;
+                if (pb == 8) {
+                    var scan_idx = idx;
+                    var max_abs: f32 = 0.0;
+                    for (0..psqt_rows * pb + pb) |_| {
+                        const v = try readFiniteF32(bytes, &scan_idx);
+                        max_abs = @max(max_abs, @abs(v));
+                    }
+                    if (max_abs <= 7.5) {
+                        q16 = 12;
+                    } else if (max_abs <= 15.5) {
+                        q16 = 11;
+                    }
+                }
+                if (q16 != 0) {
+                    net.psqt_q = q16;
+                    net.psqtw16 = try allocator.alignedAlloc(i16, .@"64", psqt_rows * pb + MAX_BUCKETS);
+                    @memset(net.psqtw16[psqt_rows * pb ..], 0);
+                    for (net.psqtw16[0 .. psqt_rows * pb]) |*w| w.* = quantPsqtI16(try readFiniteF32(bytes, &idx), q16);
+                    for (net.psqtb) |*b| b.* = quantPsqtI64(try readFiniteF32(bytes, &idx), q16);
+                } else {
+                    net.psqtw = try allocator.alloc(i32, psqt_rows * pb + MAX_BUCKETS);
+                    @memset(net.psqtw[psqt_rows * pb ..], 0); // fixed-width vector-load pad
+                    for (net.psqtw[0 .. psqt_rows * pb]) |*w| w.* = try readPsqtQ20(bytes, &idx);
+                    for (net.psqtb) |*b| b.* = try readPsqtQ20(bytes, &idx);
+                }
+            }
+        } else {
+            net.psqtw = try allocator.alloc(i32, psqt_rows * pb + MAX_BUCKETS);
+            @memset(net.psqtw[psqt_rows * pb ..], 0); // fixed-width vector-load pad
+            for (net.psqtw[0..feat_rows]) |*w| w.* = try readPsqtQ20(bytes, &idx);
+            for (net.psqtb) |*b| b.* = try readPsqtQ20(bytes, &idx);
+            for (net.pawn_w8) |*w| w.* = readI8(bytes, &idx);
+            for (net.psqtw[feat_rows..psqt_rows]) |*w| w.* = try readPsqtQ20(bytes, &idx);
+        }
         if (!pawnDeadRowsZero(net)) return error.UnsupportedShape;
         const active_rows = MAX_ACTIVE_PSQT_ROWS + @as(f64, @floatFromInt(if (pawn_inputs != 0) pawnpairs_mod.MAX_ACTIVE else 0));
-        if (!layerstackScoreFits(net) or !psqtScoreFitsActive(net, psqt_rows, active_rows)) return error.UnsupportedShape;
-        // Transposed l2 per bucket: l2_weights_t[b][k*l3n + k3] = l2_weights[b][k3*l2n + k].
-        net.l2_weights_t = try allocWeights(f32, allocator, buckets * l3_size * l2_size, &net.weight_methods.l2_weights_t);
+        if (!layerstackScoreFits(net) or !psqtScoreFitsActive(net, psqt_rows * pb, active_rows)) return error.UnsupportedShape;
+        // Transposed l2 per bucket: l2_weights_t[b][k*l3n + k3] = l2_weights[b][k3*l2_in + k].
+        net.l2_weights_t = try allocWeights(f32, allocator, buckets * l3_size * l2_in, &net.weight_methods.l2_weights_t);
         errdefer freeWeights(f32, allocator, net.l2_weights_t, net.weight_methods.l2_weights_t);
         for (0..buckets) |b| {
-            const src = net.l2_weights[b * l3_size * l2_size ..];
-            const dst = net.l2_weights_t[b * l3_size * l2_size ..];
-            for (0..l2_size) |k| {
-                for (0..l3_size) |k3| dst[k * l3_size + k3] = src[k3 * l2_size + k];
+            const src = net.l2_weights[b * l3_size * l2_in ..];
+            const dst = net.l2_weights_t[b * l3_size * l2_in ..];
+            for (0..l2_in) |k| {
+                for (0..l3_size) |k3| dst[k * l3_size + k3] = src[k3 * l2_in + k];
             }
         }
+        if (is_dual) initDual16RowCompaction(net, allocator);
         return net;
     }
 
@@ -1016,9 +2439,10 @@ inline fn screlu(x: i32, qa: i32) i64 {
 }
 
 /// Per-perspective king bucket + horizontal-mirror flip, derived from that
-/// perspective's own king square. For Chess768 (king_buckets=1, no mirror) this
-/// is always {bucket:0, flip:0}, so the feature index reduces to plain Chess768.
-const PerspCtx = struct { bucket: usize, flip: u6 };
+/// perspective's own king square. Kept compact (`u8` + `u6` = 2 bytes) so it
+/// passes and compares in scalar registers instead of spilling to 16-byte XMM
+/// stack slots with failed store-to-load forwarding in `advanceMoveImpl`.
+const PerspCtx = struct { bucket: u8, flip: u6 };
 
 /// Add/remove one piece's feature row in a raw i16 accumulator for `persp`'s
 /// bucket/flip. The shared core of `editP` (per-ply acc) and `finnyRefresh` (cache
@@ -1029,12 +2453,201 @@ inline fn halfkaIndex(comptime persp: types.Color, ctx: PerspCtx, color: types.C
     const ptn: usize = @intFromEnum(pt);
     const base: usize = if (color == persp) 0 else 384;
     const relsq: u6 = if (persp == .white) sidx else sidx ^ 56;
-    return INPUTS * ctx.bucket + base + 64 * ptn + @as(usize, relsq ^ ctx.flip);
+    return INPUTS * @as(usize, ctx.bucket) + base + 64 * ptn + @as(usize, relsq ^ ctx.flip);
+}
+
+noinline fn applyHalfkaOutliersOverflowCold(
+    dst: [*]i16,
+    ovf_base: [*]const u32,
+    ovf_desc: u32,
+    comptime add: bool,
+) void {
+    @branchHint(.cold);
+    const clean: u32 = ovf_desc & ~HALFKA_HI_FLAG;
+    const start: usize = clean >> 10;
+    const len: usize = clean & 0x3FF;
+    for (0..len) |i| {
+        const p = ovf_base[start + i];
+        const col: usize = p & 0xFFFF;
+        const rem: i16 = @bitCast(@as(u16, @truncate(p >> 16)));
+        if (add) dst[col] +%= rem else dst[col] -%= rem;
+    }
+}
+
+/// Cold continuation for rows with >7 HalfKA outliers (`tail[15] != 0`):
+/// applies inline slots `7..14` plus any `ovf_base` overflow entries.
+noinline fn applyHalfkaOutliersHiAndOvfCold(
+    dst: [*]i16,
+    tail: [*]const u32,
+    desc: u32,
+    ovf_base: [*]const u32,
+    comptime add: bool,
+) void {
+    @branchHint(.cold);
+    inline for (HALFKA_FAST_SLOTS..HALFKA_INLINE_OUTLIERS) |s| {
+        const p = tail[s];
+        const col: usize = p & 0xFFFF;
+        const rem: i16 = @bitCast(@as(u16, @truncate(p >> 16)));
+        if (add) dst[col] +%= rem else dst[col] -%= rem;
+    }
+    const ovf: u32 = desc & ~HALFKA_HI_FLAG;
+    if (ovf != 0) {
+        const start: usize = ovf >> 10;
+        const len: usize = ovf & 0x3FF;
+        for (0..len) |i| {
+            const p = ovf_base[start + i];
+            const col: usize = p & 0xFFFF;
+            const rem: i16 = @bitCast(@as(u16, @truncate(p >> 16)));
+            if (add) dst[col] +%= rem else dst[col] -%= rem;
+        }
+    }
+}
+
+/// 2-tier HalfKA outlier epilogue for non-pawn rows (90.6%+ have <=7 outliers):
+/// 7 straight-line branchless RMWs + one `tail[15] != 0` guard to the cold
+/// slots `7..14` + overflow helper. 100% bit-exact with i16 `feature_weights`.
+inline fn applyHalfkaOutliersFast7(
+    dst: [*]i16,
+    row: [*]const i8,
+    h: usize,
+    ovf_base: [*]const u32,
+    comptime add: bool,
+) void {
+    const tail: [*]const u32 = @ptrCast(@alignCast(row + h));
+    inline for (0..HALFKA_FAST_SLOTS) |s| {
+        const p = tail[s];
+        const col: usize = p & 0xFFFF;
+        const rem: i16 = @bitCast(@as(u16, @truncate(p >> 16)));
+        if (add) dst[col] +%= rem else dst[col] -%= rem;
+    }
+    const desc = tail[HALFKA_INLINE_OUTLIERS];
+    if (desc != 0) {
+        @branchHint(.cold);
+        applyHalfkaOutliersHiAndOvfCold(dst, tail, desc, ovf_base, add);
+    }
+}
+
+/// Unconditional 15-slot HalfKA outlier epilogue for pawn rows (high outlier
+/// density, zero branch mispredicts on 8..15) + masked overflow check.
+inline fn applyHalfkaOutliersAll15(
+    dst: [*]i16,
+    row: [*]const i8,
+    h: usize,
+    ovf_base: [*]const u32,
+    comptime add: bool,
+) void {
+    const tail: [*]const u32 = @ptrCast(@alignCast(row + h));
+    inline for (0..HALFKA_INLINE_OUTLIERS) |s| {
+        const p = tail[s];
+        const col: usize = p & 0xFFFF;
+        const rem: i16 = @bitCast(@as(u16, @truncate(p >> 16)));
+        if (add) dst[col] +%= rem else dst[col] -%= rem;
+    }
+    const ovf = tail[HALFKA_INLINE_OUTLIERS] & ~HALFKA_HI_FLAG;
+    if (ovf != 0) {
+        @branchHint(.cold);
+        applyHalfkaOutliersOverflowCold(dst, ovf_base, ovf, add);
+    }
+}
+
+/// Out-of-line HalfKA outlier tail helper for `editAcc` and non-split paths.
+inline fn applyHalfkaOutliersTail(
+    dst: [*]i16,
+    row: [*]const i8,
+    h: usize,
+    ovf_base: [*]const u32,
+    comptime add: bool,
+) void {
+    const Impl = struct {
+        noinline fn run(d: [*]i16, r: [*]const i8, hh: usize, ovf: [*]const u32) align(64) callconv(kernel_cc) void {
+            applyHalfkaOutliersFast7(d, r, hh, ovf, add);
+        }
+    };
+    Impl.run(dst, row, h, ovf_base);
+}
+
+noinline fn applyHalfkaOutliersPairHiAndOvfCold(
+    a: [*]i16,
+    comptime add_a: bool,
+    b: [*]i16,
+    comptime add_b: bool,
+    tail: [*]const u32,
+    desc: u32,
+    ovf_base: [*]const u32,
+) void {
+    @branchHint(.cold);
+    inline for (HALFKA_FAST_SLOTS..HALFKA_INLINE_OUTLIERS) |s| {
+        const p = tail[s];
+        const col: usize = p & 0xFFFF;
+        const rem: i16 = @bitCast(@as(u16, @truncate(p >> 16)));
+        if (add_a) a[col] +%= rem else a[col] -%= rem;
+        if (add_b) b[col] +%= rem else b[col] -%= rem;
+    }
+    const ovf: u32 = desc & ~HALFKA_HI_FLAG;
+    if (ovf != 0) {
+        const start: usize = ovf >> 10;
+        const len: usize = ovf & 0x3FF;
+        for (0..len) |i| {
+            const p = ovf_base[start + i];
+            const col: usize = p & 0xFFFF;
+            const rem: i16 = @bitCast(@as(u16, @truncate(p >> 16)));
+            if (add_a) a[col] +%= rem else a[col] -%= rem;
+            if (add_b) b[col] +%= rem else b[col] -%= rem;
+        }
+    }
+}
+
+/// Apply inline HalfKA outlier remainders simultaneously to two accumulators
+/// (finny cache entry + child half in crossFlush / tflip). Uses the 2-tier
+/// bit-31 `tail[15]` fast path (14 RMWs instead of 30 on ~88% of diff rows).
+inline fn applyHalfkaOutliersPairTail(
+    a: [*]i16,
+    comptime add_a: bool,
+    b: [*]i16,
+    comptime add_b: bool,
+    row: [*]const i8,
+    h: usize,
+    ovf_base: [*]const u32,
+) void {
+    const Impl = struct {
+        noinline fn run(aa: [*]i16, bb: [*]i16, r: [*]const i8, hh: usize, ovf: [*]const u32) callconv(kernel_cc) void {
+            const tail: [*]const u32 = @ptrCast(@alignCast(r + hh));
+            inline for (0..HALFKA_FAST_SLOTS) |s| {
+                const p = tail[s];
+                const col: usize = p & 0xFFFF;
+                const rem: i16 = @bitCast(@as(u16, @truncate(p >> 16)));
+                if (add_a) aa[col] +%= rem else aa[col] -%= rem;
+                if (add_b) bb[col] +%= rem else bb[col] -%= rem;
+            }
+            const desc = tail[HALFKA_INLINE_OUTLIERS];
+            if (desc != 0) {
+                @branchHint(.cold);
+                applyHalfkaOutliersPairHiAndOvfCold(aa, add_a, bb, add_b, tail, desc, ovf);
+            }
+        }
+    };
+    Impl.run(a, b, row, h, ovf_base);
 }
 
 inline fn editAcc(acc: *[MAX_HIDDEN]i16, net: *const Net, comptime persp: types.Color, ctx: PerspCtx, color: types.Color, pt: piece.PieceType, sidx: u6, comptime add: bool) void {
     const h = net.hidden;
     const feat = halfkaIndex(persp, ctx, color, pt, sidx);
+    if (net.feature_weights_i8.len != 0) {
+        const row = net.feature_weights_i8.ptr + feat * net.halfka_row_stride;
+        const w8 = row[0..h];
+        var i: usize = 0;
+        while (i + VEC16 <= h) : (i += VEC16) {
+            const wv: @Vector(VEC16, i16) = @as(@Vector(VEC16, i8), w8[i..][0..VEC16].*);
+            var av: @Vector(VEC16, i16) = acc[i..][0..VEC16].*;
+            av = if (add) av + wv else av - wv;
+            acc[i..][0..VEC16].* = av;
+        }
+        while (i < h) : (i += 1) {
+            if (add) acc[i] += @as(i16, w8[i]) else acc[i] -= @as(i16, w8[i]);
+        }
+        applyHalfkaOutliersTail(acc, row, h, net.halfka_out_packed.ptr, add);
+        return;
+    }
     const w = net.feature_weights[feat * h ..][0..h];
     var i: usize = 0;
     while (i + VEC16 <= h) : (i += VEC16) {
@@ -1313,22 +2926,37 @@ inline fn fusedRowsDual(
 /// current -> bias + current pieces = full refresh). One per thread (engine is 1-thread).
 const FINNY_SLOTS = MAX_KING_BUCKETS * 2; // bucket*2 + (flip != 0)
 
-const FinnyEntry = struct {
-    acc: [MAX_HIDDEN]i16 align(64) = undefined,
-    bbs: [2][6]bitboard.Bitboard = .{ .{0} ** 6, .{0} ** 6 },
-    // Threats nets: the threat rows are cached IN `acc` and diffed like the piece bbs
-    // (`tbits` = which threat features the cached acc contains, `psqt_t` their PSQT sum),
-    // so a king bucket/flip crossing costs only the changed rows, not a full ~40-row
-    // re-add. Untouched for non-threat nets.
+/// Legacy ZQB5-8 per-ply active lean-threat bitsets, evicted from `Accumulator`
+/// so ZQB9+/ZQBC accumulators stay compact (6,912 B).
+pub const LeanAccBits = struct {
+    tw: threats_mod.PerspBits = [_]u64{0} ** threats_mod.WORDS,
+    tb: threats_mod.PerspBits = [_]u64{0} ** threats_mod.WORDS,
+};
+
+/// Legacy ZQB5-8 per-finny-slot lean-threat cache, evicted from `FinnyEntry`
+/// so `FinnyTable` stays inside Zen 3's 512 KB per-core L2 cache.
+pub const LeanFinnyEntry = struct {
     tbits: threats_mod.PerspBits = [_]u64{0} ** threats_mod.WORDS,
     psqt_t: [MAX_BUCKETS]i64 = [_]i64{0} ** MAX_BUCKETS,
+};
+
+/// Lazily allocated sidecar for legacy ZQB5-8 lean-threat networks. Allocated
+/// once at engine init / net load ONLY when a ZQB5-8 net is active (`null` for
+/// ZQB1-4 and ZQB9-ZQBC). Never allocated during search.
+pub const LeanThreatAux = struct {
+    accs: [FT_MAX_PLY]LeanAccBits = [_]LeanAccBits{.{}} ** FT_MAX_PLY,
+    finny: [2][FINNY_SLOTS]LeanFinnyEntry = .{[_]LeanFinnyEntry{.{}} ** FINNY_SLOTS} ** 2,
+};
+
+const FinnyEntry = struct {
+    acc: [MAX_HIDDEN]i16 align(64) = undefined,
     // HalfKA-PSQT sum over the SNAPSHOT pieces in this (bucket, flip) frame,
     // maintained by the same piece diff that rebuilds `acc`. A bucket/flip cross
     // used to re-derive the mover perspective's HalfKA PSQT with sumHalfkaPsqt —
     // a full 32-piece scan of random psqtw lookups — even though the diff loop
     // right above already knew exactly which pieces changed.
     psqt_h: [MAX_BUCKETS]i64 = [_]i64{0} ** MAX_BUCKETS,
-    // Full-threat nets (finnySync): the snapshot as a mailbox, so the diff is
+    // Board snapshot as a mailbox (used by both finnySync and finnyRefresh):
     // one 64-byte compare and one loop over the changed squares.
     mail: [64]piece.Piece = [_]piece.Piece{.none} ** 64,
     valid: bool = false,
@@ -1336,6 +2964,9 @@ const FinnyEntry = struct {
 
 pub const FinnyTable = struct {
     sides: [2][FINNY_SLOTS]FinnyEntry = .{[_]FinnyEntry{.{}} ** FINNY_SLOTS} ** 2,
+    /// Non-owning pointer to lazily allocated legacy ZQB5-8 lean-threat aux
+    /// state (`null` for ZQB1-4 and ZQB9-ZQBC). Owned by `Engine` / caller.
+    lean_aux: ?*LeanThreatAux = null,
 
     /// Invalidate all slots (call at search start / on net change). Cheap: only
     /// flips the `valid` flags; entries re-seed (bias + empty board) on first use.
@@ -1360,25 +2991,24 @@ pub const Accumulator = struct {
     // natural (8-byte) alignment, so every zmm load/store could straddle two
     // cache lines. Alignment is semantics-free -> bit-exact.
     white: [MAX_HIDDEN]i16 align(64) = undefined,
-    black: [MAX_HIDDEN]i16 align(64) = undefined,
-    // ZQB5 threats: threat feature rows are added INTO white/black (shared accumulator);
-    // tw/tb track which threat features are active per COLOUR (white-/black-perspective) so
-    // applyMove can apply only the bitset delta vs the parent. Zero/unused for non-threat nets.
-    tw: threats_mod.PerspBits = [_]u64{0} ** threats_mod.WORDS,
-    tb: threats_mod.PerspBits = [_]u64{0} ** threats_mod.WORDS,
+    // Place the 512 B PSQT scalars between `white` (3,200 B) and `black` so
+    // `black` starts at offset +3,712 (+58 cache lines, avoiding 4 KB aliasing
+    // and L1D set conflict with `white` during paired stm/ntm eval & flush reads).
     // Per-colour threat-PSQT material sums (Σ psqtw over active threat features), maintained
-    // alongside tw/tb so eval needn't re-sum them. (HalfKA PSQT is still summed per eval.)
+    // alongside the threat state so eval needn't re-sum them.
     psqt_tw: [MAX_BUCKETS]i64 = [_]i64{0} ** MAX_BUCKETS,
     psqt_tb: [MAX_BUCKETS]i64 = [_]i64{0} ** MAX_BUCKETS,
     // Per-colour HalfKA-PSQT material sums (Σ psqtw over active HalfKA features), maintained
     // via the move change-list so eval needn't iterate the pieces.
     psqt_hw: [MAX_BUCKETS]i64 = [_]i64{0} ** MAX_BUCKETS,
     psqt_hb: [MAX_BUCKETS]i64 = [_]i64{0} ** MAX_BUCKETS,
+    black: [MAX_HIDDEN]i16 align(64) = undefined,
     // ZQB9 full threats (docs/V6_INCREMENTAL_DESIGN.md): white/black hold the
     // COMBINED half — HalfKA rows + bias + the active full-threat (and ZQBA
     // pawn-pair) rows — so a move reads and writes one half per perspective
     // (FullThreatState.advanceMove) and eval reads it directly. The per-colour
-    // threat-PSQT scalars are psqt_tw/psqt_tb above.
+    // threat-PSQT scalars are psqt_tw/psqt_tb above. Legacy ZQB5-8 lean threat
+    // bitsets live out-of-line in `LeanThreatAux` (allocated lazily on demand).
 
     /// King bucket + mirror flip for `persp`, keyed on that side's king square in
     /// the perspective's OWN frame (own king at the bottom): white as-is, black
@@ -1514,16 +3144,19 @@ pub const Accumulator = struct {
     /// Rebuild ONE perspective via the finny cache: apply only the piece diff vs the
     /// cached snapshot for this (persp, bucket, flip) slot, then copy into `self`.
     /// Bit-exact-equal to `refreshPersp`; used on king moves that change bucket/flip.
-    fn finnyRefresh(self: *Accumulator, net: *const Net, pos: *const position.Position, comptime persp: types.Color, ctx: PerspCtx, finny: *FinnyTable) void {
+    fn finnyRefresh(self: *Accumulator, net: *const Net, pos: *const position.Position, comptime persp: types.Color, ctx: PerspCtx, finny: *FinnyTable, lean_bits: ?*const LeanAccBits) void {
         const h = net.hidden;
-        const slot = ctx.bucket * 2 + @as(usize, @intFromBool(ctx.flip != 0));
+        const slot = @as(usize, ctx.bucket) * 2 + @as(usize, @intFromBool(ctx.flip != 0));
         const entry = &finny.sides[@intFromEnum(persp)][slot];
         if (!entry.valid) {
             for (0..h) |i| entry.acc[i] = net.feature_bias[i];
-            entry.bbs = .{ .{0} ** 6, .{0} ** 6 };
-            entry.tbits = [_]u64{0} ** threats_mod.WORDS;
-            entry.psqt_t = [_]i64{0} ** MAX_BUCKETS;
+            entry.mail = [_]piece.Piece{.none} ** 64;
             entry.psqt_h = [_]i64{0} ** MAX_BUCKETS;
+            if (net.threats and !net.full_threats) {
+                const lean_entry = &finny.lean_aux.?.finny[@intFromEnum(persp)][slot];
+                lean_entry.tbits = [_]u64{0} ** threats_mod.WORDS;
+                lean_entry.psqt_t = [_]i64{0} ** MAX_BUCKETS;
+            }
             entry.valid = true;
         }
         // Collect the piece-diff rows into a pending batch instead of one full
@@ -1537,42 +3170,41 @@ pub const Accumulator = struct {
         // (cold, never-expected) overflow flush stays in place on entry.acc.
         var pending: PendingThreatRowsT(i16) = undefined;
         pending.initEmpty();
-        inline for (.{ types.Color.white, types.Color.black }) |c| {
-            inline for (0..6) |ptn| {
-                const pt: piece.PieceType = @enumFromInt(ptn);
-                const cur = pos.pieceBitboard(c, pt);
-                const old = entry.bbs[@intFromEnum(c)][ptn];
-                var removed = old & ~cur;
-                while (removed != 0) {
-                    const sq = bitboard.popLsbUnchecked(&removed);
-                    pending.pushSub(&entry.acc, h, featureRow(net, persp, ctx, c, pt, @intFromEnum(sq)));
-                    // Only threats nets (ZQB5+) carry a PSQT head at all — older
-                    // formats have an EMPTY psqtw, so the lookup must not run.
-                    if (net.threats) addPsqtVecRaw(&entry.psqt_h, net, halfkaIndex(persp, ctx, c, pt, @intFromEnum(sq)), false);
-                }
-                var added = cur & ~old;
-                while (added != 0) {
-                    const sq = bitboard.popLsbUnchecked(&added);
-                    pending.pushAdd(&entry.acc, h, featureRow(net, persp, ctx, c, pt, @intFromEnum(sq)));
-                    if (net.threats) addPsqtVecRaw(&entry.psqt_h, net, halfkaIndex(persp, ctx, c, pt, @intFromEnum(sq)), true);
-                }
-                entry.bbs[@intFromEnum(c)][ptn] = cur;
+        for (0..64) |sq_idx| {
+            const old_p = entry.mail[sq_idx];
+            const cur_p = pos.mailbox[sq_idx];
+            if (old_p == cur_p) continue;
+            const sq: u6 = @intCast(sq_idx);
+            if (old_p.color()) |oc| {
+                const opt = old_p.pieceType();
+                pending.pushSub(&entry.acc, h, featureRow(net, persp, ctx, oc, opt, sq));
+                // Only threats nets (ZQB5+) carry a PSQT head at all — older
+                // formats have an EMPTY psqtw, so the lookup must not run.
+                if (net.threats) addPsqtVecRaw(&entry.psqt_h, net, halfkaIndex(persp, ctx, oc, opt, sq), false);
             }
+            if (cur_p.color()) |cc| {
+                const cpt = cur_p.pieceType();
+                pending.pushAdd(&entry.acc, h, featureRow(net, persp, ctx, cc, cpt, sq));
+                if (net.threats) addPsqtVecRaw(&entry.psqt_h, net, halfkaIndex(persp, ctx, cc, cpt, sq), true);
+            }
+            entry.mail[sq_idx] = cur_p;
         }
         // LEAN threats: diff the cached threat rows against this perspective's CURRENT bitset
-        // (the caller enumerates into self.tw/tb before finnyRefresh) — same idea as the
+        // (the caller enumerates into lean_bits before finnyRefresh) — same idea as the
         // piece diff above. Runs BEFORE the pending piece rows flush; both are commuting
         // adds into entry.acc, so the reordering vs the old edit-then-delta sequence is
         // value-identical. ZQB9 full-threat nets never come here: their accumulator is
         // maintained by FullThreatState.advanceMove, their finny entries stay HalfKA-only
-        // (finnySync), and FinnyEntry.tbits (lean-sized) is never consulted.
+        // (finnySync), and lean_aux is null.
         if (net.threats and !net.full_threats) {
-            const cur_bits = if (persp == .white) &self.tw else &self.tb;
+            const lean_entry = &finny.lean_aux.?.finny[@intFromEnum(persp)][slot];
+            const lb = lean_bits.?;
+            const cur_bits = if (persp == .white) &lb.tw else &lb.tb;
             if (net.threat_w8.len != 0)
-                applyThreatBitsetDelta(i8, &entry.acc, net, &entry.tbits, cur_bits, &entry.psqt_t)
+                applyThreatBitsetDelta(i8, &entry.acc, net, &lean_entry.tbits, cur_bits, &lean_entry.psqt_t)
             else
-                applyThreatBitsetDelta(i16, &entry.acc, net, &entry.tbits, cur_bits, &entry.psqt_t);
-            copyPerspBits(&entry.tbits, cur_bits);
+                applyThreatBitsetDelta(i16, &entry.acc, net, &lean_entry.tbits, cur_bits, &lean_entry.psqt_t);
+            copyPerspBits(&lean_entry.tbits, cur_bits);
         }
         // One fused pass: entry.acc += pending rows, child half = the same result.
         const dst = if (persp == .white) &self.white else &self.black;
@@ -1582,12 +3214,18 @@ pub const Accumulator = struct {
     /// Full recompute of both perspectives from the board (used at the root and
     /// as the correctness reference).
     pub fn refresh(self: *Accumulator, net: *const Net, pos: *const position.Position) void {
+        self.refreshWithLean(net, pos, null);
+    }
+
+    /// Full recompute of both perspectives, storing ZQB5-8 lean threat bitsets
+    /// into `lean_bits` when provided (used by `prepareRoot` for incremental play).
+    pub fn refreshWithLean(self: *Accumulator, net: *const Net, pos: *const position.Position, lean_bits: ?*LeanAccBits) void {
         self.refreshPersp(net, pos, .white);
         self.refreshPersp(net, pos, .black);
         if (net.full_threats) {
             self.refreshFullThreats(net, pos);
         } else if (net.threats) {
-            self.refreshThreats(net, pos);
+            self.refreshThreats(net, pos, lean_bits);
         }
     }
 
@@ -1615,17 +3253,19 @@ pub const Accumulator = struct {
     }
 
     /// Full threat-feature recompute: enumerate per colour, add every threat row into the
-    /// (HalfKA-filled) accumulators, and store the active-feature bitsets. ZQB5 only.
-    fn refreshThreats(self: *Accumulator, net: *const Net, pos: *const position.Position) void {
-        threats_mod.enumerateColors(pos, &self.tw, &self.tb);
+    /// (HalfKA-filled) accumulators, and store the active-feature bitsets. ZQB5-8 only.
+    fn refreshThreats(self: *Accumulator, net: *const Net, pos: *const position.Position, lean_bits: ?*LeanAccBits) void {
+        var tmp: LeanAccBits = undefined;
+        const bits = lean_bits orelse &tmp;
+        threats_mod.enumerateColors(pos, &bits.tw, &bits.tb);
         self.psqt_tw = [_]i64{0} ** MAX_BUCKETS;
         self.psqt_tb = [_]i64{0} ** MAX_BUCKETS;
         if (net.threat_w8.len != 0) {
-            addThreatBitsetRows(i8, &self.white, net, &self.tw, &self.psqt_tw);
-            addThreatBitsetRows(i8, &self.black, net, &self.tb, &self.psqt_tb);
+            addThreatBitsetRows(i8, &self.white, net, &bits.tw, &self.psqt_tw);
+            addThreatBitsetRows(i8, &self.black, net, &bits.tb, &self.psqt_tb);
         } else {
-            addThreatBitsetRows(i16, &self.white, net, &self.tw, &self.psqt_tw);
-            addThreatBitsetRows(i16, &self.black, net, &self.tb, &self.psqt_tb);
+            addThreatBitsetRows(i16, &self.white, net, &bits.tw, &self.psqt_tw);
+            addThreatBitsetRows(i16, &self.black, net, &bits.tb, &self.psqt_tb);
         }
         sumHalfkaPsqt(net, .white, pos, &self.psqt_hw);
         sumHalfkaPsqt(net, .black, pos, &self.psqt_hb);
@@ -1670,24 +3310,10 @@ pub const Accumulator = struct {
     }
 
     pub fn copyFrom(self: *Accumulator, parent: *const Accumulator, net: *const Net) void {
+        std.debug.assert(!(net.threats and !net.full_threats));
         const hidden = net.hidden;
         copyHalf(&self.white, &parent.white, hidden);
         copyHalf(&self.black, &parent.black, hidden);
-        if (net.full_threats) {
-            // ZQB9: the combined halves (copied above) + all PSQT scalars carry
-            // over (a null move — the only copyFrom user — changes no pieces). The
-            // lean bitsets tw/tb are unmaintained for full-threat nets.
-            self.psqt_tw = parent.psqt_tw;
-            self.psqt_tb = parent.psqt_tb;
-            self.psqt_hw = parent.psqt_hw;
-            self.psqt_hb = parent.psqt_hb;
-            return;
-        }
-        // threat rows live in white/black (copied above); carry the active-feature bitsets too.
-        // A null move (the only copyFrom user) doesn't change the board, so threats are unchanged.
-        copyPerspBits(&self.tw, &parent.tw);
-        copyPerspBits(&self.tb, &parent.tb);
-        // null-move copy: copy the full psqt arrays; null moves are ~1% of makes.
         self.psqt_tw = parent.psqt_tw;
         self.psqt_tb = parent.psqt_tb;
         self.psqt_hw = parent.psqt_hw;
@@ -1703,12 +3329,18 @@ pub const Accumulator = struct {
     /// the materialization walk decodes it ONCE and hands the same buffer to this and
     /// to FullThreatState.advanceMove, which used to decode the identical list again.
     pub inline fn applyMove(self: *Accumulator, parent: *const Accumulator, net: *const Net, mv: move_mod.Move, state: *const make_unmake.StateInfo, pos: *const position.Position, finny: *FinnyTable, changes: []const Change) void {
-        applyMoveImpl(self, parent, net, mv, state, pos, finny, changes.ptr, changes.len);
+        applyMoveImpl(self, parent, net, mv, state, pos, finny, null, null, changes.ptr, changes.len);
+    }
+
+    /// Legacy ZQB5-8 variant passing the per-ply lean-threat bitset slots from
+    /// `LeanThreatAux` (allocated lazily only when a ZQB5-8 net is loaded).
+    pub inline fn applyMoveWithLean(self: *Accumulator, parent: *const Accumulator, net: *const Net, mv: move_mod.Move, state: *const make_unmake.StateInfo, pos: *const position.Position, finny: *FinnyTable, dst_bits: *LeanAccBits, src_bits: *const LeanAccBits, changes: []const Change) void {
+        applyMoveImpl(self, parent, net, mv, state, pos, finny, dst_bits, src_bits, changes.ptr, changes.len);
     }
 
     /// applyMove's body behind a kernel_cc entry (the slice as pointer + length,
     /// so every parameter is a C-ABI type).
-    fn applyMoveImpl(self: *Accumulator, parent: *const Accumulator, net: *const Net, mv: move_mod.Move, state: *const make_unmake.StateInfo, pos: *const position.Position, finny: *FinnyTable, changes_ptr: [*]const Change, changes_len: usize) align(64) callconv(kernel_cc) void { // align(64): pins hot entry placement (layout stability, not call speed)
+    fn applyMoveImpl(self: *Accumulator, parent: *const Accumulator, net: *const Net, mv: move_mod.Move, state: *const make_unmake.StateInfo, pos: *const position.Position, finny: *FinnyTable, dst_bits: ?*LeanAccBits, src_bits: ?*const LeanAccBits, changes_ptr: [*]const Change, changes_len: usize) align(64) callconv(kernel_cc) void { // align(64): pins hot entry placement (layout stability, not call speed)
         const changes = changes_ptr[0..changes_len];
         const wctx = perspCtx(net, .white, pos);
         const bctx = perspCtx(net, .black, pos);
@@ -1720,9 +3352,9 @@ pub const Accumulator = struct {
         // well-predicted king test, and the black copy is only run by black king
         // moves.
         if (state.moved_piece == .black_king) {
-            self.applyMoveColor(.black, net, mv, state, pos, wctx, bctx, parent, finny, changes);
+            self.applyMoveColor(.black, net, mv, state, pos, wctx, bctx, parent, finny, dst_bits, src_bits, changes);
         } else {
-            self.applyMoveColor(.white, net, mv, state, pos, wctx, bctx, parent, finny, changes);
+            self.applyMoveColor(.white, net, mv, state, pos, wctx, bctx, parent, finny, dst_bits, src_bits, changes);
         }
     }
 
@@ -1742,6 +3374,8 @@ pub const Accumulator = struct {
         bctx: PerspCtx,
         parent: *const Accumulator,
         finny: *FinnyTable,
+        dst_bits: ?*LeanAccBits,
+        src_bits: ?*const LeanAccBits,
         changes: []const Change,
     ) void {
         const mctx = if (mc == .white) wctx else bctx; // mover's POST-move ctx
@@ -1766,6 +3400,8 @@ pub const Accumulator = struct {
             const octx = if (op == .white) wctx else bctx;
             self.applyPersp(net, op, octx, parent, changes[0..n]);
             if (net.threats and !net.full_threats) {
+                const db = dst_bits.?;
+                const sb = src_bits.?;
                 const pb0 = net.psqt_buckets;
                 if (pb0 == 1) {
                     self.psqt_tw[0] = parent.psqt_tw[0];
@@ -1782,20 +3418,20 @@ pub const Accumulator = struct {
                     // applyThreatBitsetDelta scan; the mover-half row pushes + psqt
                     // commit are superseded by finnyRefresh / the finny psqt_t below
                     // (wasted-but-correct). Bit-exact: same changed features, int adds.
-                    copyPerspBits(&self.tw, &parent.tw);
-                    copyPerspBits(&self.tb, &parent.tb);
+                    copyPerspBits(&db.tw, &sb.tw);
+                    copyPerspBits(&db.tb, &sb.tb);
                     if (net.threat_w8.len != 0)
-                        directThreatDelta(i8, self, net, pos, changes[0..n], wctx.flip, bctx.flip)
+                        directThreatDelta(i8, self, db, net, pos, changes[0..n], wctx.flip, bctx.flip)
                     else
-                        directThreatDelta(i16, self, net, pos, changes[0..n], wctx.flip, bctx.flip);
+                        directThreatDelta(i16, self, db, net, pos, changes[0..n], wctx.flip, bctx.flip);
                 } else {
                     // FLIP changed: the mover's parent bitset lives in the OLD mirror
                     // index space — a full re-enumeration is required (both colours;
                     // the opponent's diff below is still parent-based and flip-valid).
-                    threats_mod.enumerateColors(pos, &self.tw, &self.tb);
+                    threats_mod.enumerateColors(pos, &db.tw, &db.tb);
                     const opp_half = if (op == .white) &self.white else &self.black;
-                    const opp_old = if (op == .white) &parent.tw else &parent.tb;
-                    const opp_new = if (op == .white) &self.tw else &self.tb;
+                    const opp_old = if (op == .white) &sb.tw else &sb.tb;
+                    const opp_new = if (op == .white) &db.tw else &db.tb;
                     const opp_psqt = if (op == .white) &self.psqt_tw else &self.psqt_tb;
                     if (net.threat_w8.len != 0) {
                         applyThreatBitsetDelta(i8, opp_half, net, opp_old, opp_new, opp_psqt);
@@ -1804,7 +3440,7 @@ pub const Accumulator = struct {
                     }
                 }
             }
-            self.finnyRefresh(net, pos, mc, mctx, finny);
+            self.finnyRefresh(net, pos, mc, mctx, finny, dst_bits);
         } else {
             self.applyPerspDual(net, wctx, bctx, parent, changes[0..n]);
         }
@@ -1823,10 +3459,12 @@ pub const Accumulator = struct {
                 // finnyRefresh (see above). Only the mover's threat-PSQT remains: take
                 // the finny entry's cached sum (the dTD commit for the mover side was
                 // parent-based and is superseded by the re-indexed entry).
-                const slot = mctx.bucket * 2 + @as(usize, @intFromBool(mctx.flip != 0));
+                const slot = @as(usize, mctx.bucket) * 2 + @as(usize, @intFromBool(mctx.flip != 0));
                 const mover_psqt = if (mc == .white) &self.psqt_tw else &self.psqt_tb;
-                mover_psqt.* = finny.sides[@intFromEnum(mc)][slot].psqt_t; // fixed-size, inlined
+                mover_psqt.* = finny.lean_aux.?.finny[@intFromEnum(mc)][slot].psqt_t; // fixed-size, inlined
             } else {
+                const db = dst_bits.?;
+                const sb = src_bits.?;
                 // COMMON: direct delta from the parent bitsets (no re-enumeration).
                 // pb==1: two scalar moves. pb>1: FIXED-size whole-array copies (inline
                 // vector moves) — runtime-length @memcpy of [0..pb] compiles to a library
@@ -1838,12 +3476,12 @@ pub const Accumulator = struct {
                     self.psqt_tw = parent.psqt_tw;
                     self.psqt_tb = parent.psqt_tb;
                 }
-                copyPerspBits(&self.tw, &parent.tw);
-                copyPerspBits(&self.tb, &parent.tb);
+                copyPerspBits(&db.tw, &sb.tw);
+                copyPerspBits(&db.tb, &sb.tb);
                 if (net.threat_w8.len != 0)
-                    directThreatDelta(i8, self, net, pos, changes[0..n], wctx.flip, bctx.flip)
+                    directThreatDelta(i8, self, db, net, pos, changes[0..n], wctx.flip, bctx.flip)
                 else
-                    directThreatDelta(i16, self, net, pos, changes[0..n], wctx.flip, bctx.flip);
+                    directThreatDelta(i16, self, db, net, pos, changes[0..n], wctx.flip, bctx.flip);
             }
         }
 
@@ -1895,7 +3533,7 @@ pub const Accumulator = struct {
                 // different order, hence bit-identical — without the 32-piece scan.
                 // Supersedes the parent-based delta committed just above (the mover
                 // perspective re-indexed every feature).
-                const mslot = mctx.bucket * 2 + @as(usize, @intFromBool(mctx.flip != 0));
+                const mslot = @as(usize, mctx.bucket) * 2 + @as(usize, @intFromBool(mctx.flip != 0));
                 const mover_h = if (mc == .white) &self.psqt_hw else &self.psqt_hb;
                 mover_h.* = finny.sides[@intFromEnum(mc)][mslot].psqt_h;
             }
@@ -2019,7 +3657,7 @@ pub fn evaluate(net: *const Net, pos: *const position.Position, scale_percent: u
 /// word-slice so the same code serves the lean set (threats_mod.PerspBits, ZQB5-8)
 /// and the full set (fullthreats_mod.PerspBits, ZQB9).
 fn addThreatRows(comptime T: type, half: *[MAX_HIDDEN]i16, net: *const Net, bits: []const u64, psqt: *[MAX_BUCKETS]i64, comptime collect_psqt: bool) void {
-    const h = net.hidden;
+    const h = if (T == i8) net.threat_hidden else net.hidden;
     const base = net.king_buckets * INPUTS; // HalfKA feature count == where the threat block starts
     for (bits, 0..) |word0, w| {
         var word = word0;
@@ -2082,7 +3720,7 @@ fn evaluateThreats(net: *const Net, pos: *const position.Position, scale_percent
         addThreatRows(i16, ntm_half, net, &tf.ntm, &unused, false);
     }
     const pc: usize = @popCount(pos.occupancy());
-    const pbkt = if (net.psqt_buckets > 1) net.bucketIndex(pc) else 0;
+    const pbkt = if (net.psqt_buckets > 1) net.bucketOf(pc) else 0;
     const psqt = net.psqtb[pbkt] + psqt_vec[pbkt];
     // ZQB8 dispatches to the layerstack finisher (same maintained inputs, deeper readout).
     if (net.multilayer) return finishThreatsEvalMulti(net, &acc, stm, pc, psqt, scale_percent);
@@ -2118,7 +3756,8 @@ pub fn evaluateFull9WithPawnRows(net: *const Net, pos: *const position.Position,
     const h = net.hidden;
     const stm = pos.side_to_move;
     var acc: Accumulator = undefined;
-    var psqt_vec: [MAX_BUCKETS]i64 = [_]i64{0} ** MAX_BUCKETS;
+    var psqt_h_vec: [MAX_BUCKETS]i64 = [_]i64{0} ** MAX_BUCKETS;
+    var psqt_t_vec: [MAX_BUCKETS]i64 = [_]i64{0} ** MAX_BUCKETS;
     // HalfKA rows (both perspectives) + stm PSQT over HalfKA features.
     inline for (.{ types.Color.white, types.Color.black }) |persp| {
         const a = if (persp == .white) &acc.white else &acc.black;
@@ -2131,7 +3770,7 @@ pub fn evaluateFull9WithPawnRows(net: *const Net, pos: *const position.Position,
             const color = p.color() orelse continue;
             const sidx = @intFromEnum(sq);
             editAcc(a, net, persp, ctx, color, p.pieceType(), sidx, true);
-            if (persp == stm) addPsqtVecRaw(&psqt_vec, net, halfkaIndex(persp, ctx, color, p.pieceType(), sidx), true);
+            if (persp == stm) addPsqtVecRaw(&psqt_h_vec, net, halfkaIndex(persp, ctx, color, p.pieceType(), sidx), true);
         }
     }
     // Full-threat rows (both COLOUR perspectives — the accumulator halves are
@@ -2141,20 +3780,25 @@ pub fn evaluateFull9WithPawnRows(net: *const Net, pos: *const position.Position,
     fullthreats_mod.enumerateColors(pos, &wbits, &bbits);
     var unused: [MAX_BUCKETS]i64 = [_]i64{0} ** MAX_BUCKETS;
     if (stm == .white) {
-        addThreatRows(i8, &acc.white, net, &wbits, &psqt_vec, true);
+        addThreatRows(i8, &acc.white, net, &wbits, &psqt_t_vec, true);
         addThreatRows(i8, &acc.black, net, &bbits, &unused, false);
     } else {
-        addThreatRows(i8, &acc.black, net, &bbits, &psqt_vec, true);
+        addThreatRows(i8, &acc.black, net, &bbits, &psqt_t_vec, true);
         addThreatRows(i8, &acc.white, net, &wbits, &unused, false);
     }
     // ZQBA: pawn-pair rows (both perspectives) + stm PSQT over the stm pairs.
     if (net.pawn_inputs != 0) {
-        addPawnRowList(false, &acc.white, net, wrows, if (stm == .white) &psqt_vec else null);
-        addPawnRowList(false, &acc.black, net, brows, if (stm == .black) &psqt_vec else null);
+        addPawnRowList(false, &acc.white, net, wrows, if (stm == .white) &psqt_t_vec else null);
+        addPawnRowList(false, &acc.black, net, brows, if (stm == .black) &psqt_t_vec else null);
     }
     const pc: usize = @popCount(pos.occupancy());
-    const pbkt = if (net.psqt_buckets > 1) net.bucketIndex(pc) else 0;
-    const psqt = net.psqtb[pbkt] + psqt_vec[pbkt];
+    const pbkt = if (net.psqt_buckets > 1) net.bucketOf(pc) else 0;
+    const psqt: i64 = if (net.pawn_psqt_bucketed)
+        net.psqtb[pbkt] + ((psqt_h_vec[pbkt] + psqt_t_vec[pbkt]) << (PSQT_Q - net.psqt_q)) + psqt_t_vec[8]
+    else if (net.threat_psqt_shared)
+        net.psqtb[pbkt] + (psqt_h_vec[pbkt] << (PSQT_Q - net.psqt_q)) + psqt_t_vec[0]
+    else
+        net.psqtb[pbkt] + psqt_h_vec[pbkt] + psqt_t_vec[pbkt];
     // ZQB9 is always a layerstack net (same body as ZQB8).
     return finishThreatsEvalMulti(net, &acc, stm, pc, psqt, scale_percent);
 }
@@ -2246,11 +3890,12 @@ fn finishThreatsEval(net: *const Net, acc: *const Accumulator, stm: types.Color,
     out += net.output_biases[bucket];
     out *= net.scale;
     out = @divTrunc(out, @as(i64, net.qa) * @as(i64, net.qb));
-    // round(psqt * scale / 2^Q), half away from zero — the Q20 integer image of the
-    // old f64 @round(psqt * scale).
+    // round(psqt * scale / 2^Q), half away from zero — the Q(psqt_q) integer image of
+    // @round(psqt * scale).
+    const q = net.psqt_q;
     const num: i64 = psqt * net.scale;
-    const half_q: i64 = @as(i64, 1) << (PSQT_Q - 1);
-    out += if (num >= 0) (num + half_q) >> PSQT_Q else -((-num + half_q) >> PSQT_Q);
+    const half_q: i64 = @as(i64, 1) << (q - 1);
+    out += if (num >= 0) (num + half_q) >> q else -((-num + half_q) >> q);
     if (scale_percent != 100) out = @divTrunc(out * @as(i64, scale_percent), 100);
     return @intCast(out);
 }
@@ -2260,27 +3905,58 @@ fn finishThreatsEval(net: *const Net, acc: *const Accumulator, stm: types.Color,
 inline fn addPsqtVecRaw(dst: *[MAX_BUCKETS]i64, net: *const Net, feat: usize, comptime add: bool) void {
     const pb = net.psqt_buckets;
     if (pb == 1) {
-        // Fast path for single-head nets (ZQB5/6): the old scalar add, one branch.
+        // Fast path for single-head nets (ZQB5/6/8/9/A): the old scalar add, one branch.
         const w: i64 = net.psqtw[feat];
         if (add) dst[0] += w else dst[0] -= w;
         return;
     }
-    // Fixed-width vector path for bucketed heads: ONE MAX_BUCKETS-wide load + widen +
-    // add regardless of pb (the psqtw allocation is padded by MAX_BUCKETS so the load
-    // never overreads; lanes >= pb accumulate garbage that no commit ever reads —
-    // every consumer copies/commits [0..pb] only). Replaces the scalar loop that
-    // dominated the measured ~7% pb=4 tax.
+    if (net.threat_psqt_shared) {
+        const hk_n = net.king_buckets * INPUTS;
+        if (feat >= hk_n) {
+            if (net.pawn_psqt_bucketed) {
+                const th_n = net.threat_inputs;
+                if (feat < hk_n + th_n) {
+                    const w: i64 = net.psqtw[feat - hk_n];
+                    if (add) dst[8] += w else dst[8] -= w;
+                } else {
+                    const p = feat - (hk_n + th_n);
+                    const wv: @Vector(8, i16) = net.psqtw16[(hk_n + p) * 8 ..][0..8].*;
+                    const wide: @Vector(8, i64) = wv;
+                    var acc_v: @Vector(8, i64) = dst[0..8].*;
+                    acc_v = if (add) acc_v + wide else acc_v - wide;
+                    dst[0..8].* = acc_v;
+                }
+                return;
+            }
+            const w: i64 = net.psqtw[feat - hk_n];
+            if (add) dst[0] += w else dst[0] -= w;
+            return;
+        }
+    }
+    if (net.psqtw16.len != 0) {
+        // Fast 16-byte packed 8-bucket path (ZQBB): single aligned 16-byte load + widen.
+        const wv: @Vector(8, i16) = net.psqtw16[feat * 8 ..][0..8].*;
+        const wide: @Vector(8, i64) = wv;
+        var acc: @Vector(8, i64) = dst[0..8].*;
+        acc = if (add) acc + wide else acc - wide;
+        dst[0..8].* = acc;
+        return;
+    }
+    if (pb == 8) {
+        // Fallback 32-byte 8-bucket path (ZQBB with |w| > 15.5): single 32-byte load.
+        const wv: @Vector(8, i32) = net.psqtw[feat * 8 ..][0..8].*;
+        const wide: @Vector(8, i64) = wv;
+        var acc: @Vector(8, i64) = dst[0..8].*;
+        acc = if (add) acc + wide else acc - wide;
+        dst[0..8].* = acc;
+        return;
+    }
+    // General bucketed path (pb != 1, 8): ONE MAX_BUCKETS-wide load + widen + add.
     const wv: @Vector(MAX_BUCKETS, i32) = net.psqtw[feat * pb ..][0..MAX_BUCKETS].*;
     const wide: @Vector(MAX_BUCKETS, i64) = wv;
     var acc: @Vector(MAX_BUCKETS, i64) = dst.*;
     acc = if (add) acc + wide else acc - wide;
     dst.* = acc;
-}
-
-/// A threat feature's single-bucket PSQT weight (psqt_buckets == 1).
-inline fn threatPsqtWeight(net: *const Net, base: usize, feat: usize) i64 {
-    std.debug.assert(net.psqt_buckets == 1);
-    return net.psqtw[base + feat];
 }
 
 /// A threat feature's PSQT weight(s) into `dst`.
@@ -2310,11 +3986,12 @@ fn sumHalfkaPsqt(net: *const Net, comptime persp: types.Color, pos: *const posit
 /// index (leanIndex). The PSQT weight for it is `psqtw[king_buckets*INPUTS + feat]` —
 /// psqtw spans HalfKA+threat features in both formats.
 inline fn threatRowT(comptime T: type, net: *const Net, feat: usize) []const T {
+    if (T == i8) {
+        const th = net.threat_hidden;
+        return net.threat_w8[feat * th ..][0..th];
+    }
     const h = net.hidden;
-    return if (T == i8)
-        net.threat_w8[feat * h ..][0..h]
-    else
-        net.feature_weights[(net.king_buckets * INPUTS + feat) * h ..][0..h];
+    return net.feature_weights[(net.king_buckets * INPUTS + feat) * h ..][0..h];
 }
 
 /// Deferred threat row-adds for ONE perspective half: toggles collect row slices here
@@ -2326,15 +4003,21 @@ inline fn threatRowT(comptime T: type, net: *const Net, feat: usize) []const T {
 fn PendingThreatRowsT(comptime T: type) type {
     return struct {
         const Self = @This();
-        const MAX = 32;
+        // i8 batches hold up to 48 rows per direction so 2-square moves
+        // (`emitMoveDeltaRay2Ordered`, bounded at <= 30 adds / <= 46 subs < 48)
+        // never overflow and need no mid-walk `flushInto` calls (which would
+        // clobber caller-saved YMM registers and spill ClassBoard/RayFocus).
+        // i16 finny batches never exceed 32 (at most 32 pieces on a board).
+        const MAX = if (T == i8) 48 else 32;
         // Every logged row has the same `h`, carried once by the flush call.
         // Keep only its address: push order and every indexed row value are
         // unchanged, so wrapping add/sub order and the resulting i16 lanes are
         // bit-identical while the hot logs use an 8-byte rather than 16-byte stride.
-        // One slot past MAX: finnySync appends branch-free (store, then a
+        // One slot past MAX for i16: finnySync appends branch-free (store, then a
         // conditional count increment) and may store once past the last row.
-        adds: [MAX + 1][*]const T = undefined,
-        subs: [MAX + 1][*]const T = undefined,
+        const CAP = if (T == i16) MAX + 1 else MAX;
+        adds: [CAP][*]const T = undefined,
+        subs: [CAP][*]const T = undefined,
         na: usize = 0,
         ns: usize = 0,
 
@@ -2354,26 +4037,36 @@ fn PendingThreatRowsT(comptime T: type) type {
         }
 
         /// i8 rows (threat and pawn-pair rows, streamed from multi-MB tables):
-        /// while the fused pass works on the 8*VEC16-byte chunk at `i`, prefetch
+        /// while the fused pass works on the U*VEC16-byte chunk at `i`, prefetch
         /// the chunk fullthreats.ROW_PREFETCH_BYTES further on. The row heads
         /// were prefetched when the threat toggle was logged (toggleLogged).
         /// Performance only: past the row end it touches the next row or the
         /// allocation's tail, which a prefetch may do without faulting.
-        inline fn prefetchRowAhead(row: [*]const T, i: usize) void {
-            inline for (0..8 * VEC16 / 64) |l|
+        inline fn prefetchRowAheadU(comptime U: usize, row: [*]const T, i: usize) void {
+            inline for (0..(U * VEC16) / 64) |l|
                 @prefetch(row + i + fullthreats_mod.ROW_PREFETCH_BYTES + 64 * l, .{ .rw = .read, .locality = 3, .cache = .data });
+        }
+
+        inline fn prefetchRowAhead(row: [*]const T, i: usize) void {
+            prefetchRowAheadU(8, row, i);
         }
 
         inline fn pushAdd(self: *Self, half: *[MAX_HIDDEN]i16, h: usize, row: []const T) void {
             // Overflow flush is COLD (32 pending rows mid-delta): keep it an out-of-line
             // call so the big fused-pass body never inlines into the push sites.
-            if (self.na == MAX) @call(.never_inline, flush, .{ self, half, h });
+            if (self.na == MAX) {
+                @branchHint(.cold);
+                @call(.never_inline, flush, .{ self, half, h });
+            }
             self.adds[self.na] = row.ptr;
             self.na += 1;
         }
 
         inline fn pushSub(self: *Self, half: *[MAX_HIDDEN]i16, h: usize, row: []const T) void {
-            if (self.ns == MAX) @call(.never_inline, flush, .{ self, half, h });
+            if (self.ns == MAX) {
+                @branchHint(.cold);
+                @call(.never_inline, flush, .{ self, half, h });
+            }
             self.subs[self.ns] = row.ptr;
             self.ns += 1;
         }
@@ -2383,6 +4076,26 @@ fn PendingThreatRowsT(comptime T: type) type {
             self.flushInto(half, half, h);
         }
 
+        inline fn flushTile(self: *Self, comptime do_prefetch: bool, dst: [*]i16, src: [*]const i16, i: usize) void {
+            const U = 8;
+            // Tile-relative pointers: per-vector offsets as displacements.
+            const sp: [*]const i16 = src + i;
+            const dp: [*]i16 = dst + i;
+            var acc: [U]@Vector(VEC16, i16) = undefined;
+            inline for (0..U) |u| acc[u] = sp[u * VEC16 ..][0..VEC16].*;
+            for (self.adds[0..self.na]) |row| {
+                if (comptime do_prefetch) prefetchRowAhead(row, i);
+                const r = row + i;
+                inline for (0..U) |u| acc[u] +%= widen(r[u * VEC16 ..][0..VEC16].*);
+            }
+            for (self.subs[0..self.ns]) |row| {
+                if (comptime do_prefetch) prefetchRowAhead(row, i);
+                const r = row + i;
+                inline for (0..U) |u| acc[u] -%= widen(r[u * VEC16 ..][0..VEC16].*);
+            }
+            inline for (0..U) |u| dp[u * VEC16 ..][0..VEC16].* = acc[u];
+        }
+
         /// dst = src + pending adds - pending subs in ONE fused pass (dst may alias
         /// src — that is exactly `flush`). With dst != src this fuses a parent->child
         /// half COPY into the flush: read src + row adds + write dst, replacing the
@@ -2390,36 +4103,28 @@ fn PendingThreatRowsT(comptime T: type) type {
         /// read the same values the copy would have staged and the add order is
         /// unchanged -> bit-exact. Unlike flush, no early return: with zero pending
         /// rows this must still perform the copy. Resets the pending counts.
-        fn flushInto(self: *Self, dst: *[MAX_HIDDEN]i16, src: *const [MAX_HIDDEN]i16, h: usize) align(64) callconv(kernel_cc) void { // align(64): pins hot entry placement (layout stability, not call speed)
+        fn flushInto(self: *Self, dst: [*]i16, src: [*]const i16, h: usize) align(64) callconv(kernel_cc) void { // align(64): pins hot entry placement (layout stability, not call speed)
             var i: usize = 0;
             // 8-wide chunk unroll: 8 accumulator vectors stay live across the row loop,
             // so each row iteration does 8 loads+adds per loop-overhead set (vs 1 in the
             // naive nesting — the overhead tripled the op count) and the row pointer is
             // loaded once per row per super-chunk. h=768 at VEC16=32 -> 3 super-chunks.
+            // Stop prefetching once `i + U*VEC16 + ROW_PREFETCH_BYTES > h` so the tail
+            // tiles do not prefetch past the end of each i8 row into unrelated rows.
             const U = 8;
+            if (comptime T == i8) {
+                while (i + U * VEC16 + fullthreats_mod.ROW_PREFETCH_BYTES <= h) : (i += U * VEC16) {
+                    self.flushTile(true, dst, src, i);
+                }
+            }
             while (i + U * VEC16 <= h) : (i += U * VEC16) {
-                // Tile-relative pointers: per-vector offsets as displacements.
-                const sp: [*]const i16 = src[i..].ptr;
-                const dp: [*]i16 = dst[i..].ptr;
-                var acc: [U]@Vector(VEC16, i16) = undefined;
-                inline for (0..U) |u| acc[u] = sp[u * VEC16 ..][0..VEC16].*;
-                for (self.adds[0..self.na]) |row| {
-                    if (T == i8) prefetchRowAhead(row, i);
-                    const r = row + i;
-                    inline for (0..U) |u| acc[u] +%= widen(r[u * VEC16 ..][0..VEC16].*);
-                }
-                for (self.subs[0..self.ns]) |row| {
-                    if (T == i8) prefetchRowAhead(row, i);
-                    const r = row + i;
-                    inline for (0..U) |u| acc[u] -%= widen(r[u * VEC16 ..][0..VEC16].*);
-                }
-                inline for (0..U) |u| dp[u * VEC16 ..][0..VEC16].* = acc[u];
+                self.flushTile(false, dst, src, i);
             }
             while (i + VEC16 <= h) : (i += VEC16) {
-                var av: @Vector(VEC16, i16) = src[i..][0..VEC16].*;
-                for (self.adds[0..self.na]) |row| av +%= widen(row[i..][0..VEC16].*);
-                for (self.subs[0..self.ns]) |row| av -%= widen(row[i..][0..VEC16].*);
-                dst[i..][0..VEC16].* = av;
+                var av: @Vector(VEC16, i16) = (src + i)[0..VEC16].*;
+                for (self.adds[0..self.na]) |row| av +%= widen((row + i)[0..VEC16].*);
+                for (self.subs[0..self.ns]) |row| av -%= widen((row + i)[0..VEC16].*);
+                (dst + i)[0..VEC16].* = av;
             }
             while (i < h) : (i += 1) {
                 var v = src[i];
@@ -2441,13 +4146,14 @@ fn PendingThreatRowsT(comptime T: type) type {
         /// functions that inline the push helpers (emitMoveDelta) would otherwise
         /// save xmm6-15 on every call for this rare kernel_cc call.
         const overflow_flush = if (kernel_sysv) flushIntoCold else flushInto;
-        fn flushIntoCold(self: *Self, dst: *[MAX_HIDDEN]i16, src: *const [MAX_HIDDEN]i16, h: usize) void {
+        fn flushIntoCold(self: *Self, dst: [*]i16, src: [*]const i16, h: usize) void {
             @branchHint(.cold);
             self.flushInto(dst, src, h);
         }
 
         inline fn pushAddFrom(self: *Self, dst: *[MAX_HIDDEN]i16, src: **const [MAX_HIDDEN]i16, h: usize, row: []const T) void {
             if (self.na == MAX) {
+                @branchHint(.cold);
                 @call(.never_inline, overflow_flush, .{ self, dst, src.*, h });
                 src.* = dst;
             }
@@ -2457,10 +4163,47 @@ fn PendingThreatRowsT(comptime T: type) type {
 
         inline fn pushSubFrom(self: *Self, dst: *[MAX_HIDDEN]i16, src: **const [MAX_HIDDEN]i16, h: usize, row: []const T) void {
             if (self.ns == MAX) {
+                @branchHint(.cold);
                 @call(.never_inline, overflow_flush, .{ self, dst, src.*, h });
                 src.* = dst;
             }
             self.subs[self.ns] = row.ptr;
+            self.ns += 1;
+        }
+
+        inline fn pushAddFromPtr(self: *Self, dst: [*]i16, src: *[*]const i16, h: usize, row: [*]const T) void {
+            if (self.na == MAX) {
+                @branchHint(.cold);
+                @call(.never_inline, overflow_flush, .{ self, dst, src.*, h });
+                src.* = dst;
+            }
+            self.adds[self.na] = row;
+            self.na += 1;
+        }
+
+        inline fn pushSubFromPtr(self: *Self, dst: [*]i16, src: *[*]const i16, h: usize, row: [*]const T) void {
+            if (self.ns == MAX) {
+                @branchHint(.cold);
+                @call(.never_inline, overflow_flush, .{ self, dst, src.*, h });
+                src.* = dst;
+            }
+            self.subs[self.ns] = row;
+            self.ns += 1;
+        }
+
+        /// Unchecked append for callers whose total per-direction count is
+        /// mathematically bounded strictly below `MAX` (e.g. 2-square moves in
+        /// `emitMoveDeltaRay2Ordered`, <= 30 adds / <= 46 subs < 48). Emits zero
+        /// branches and zero function calls so YMM registers stay live across the walk.
+        inline fn pushAddUnchecked(self: *Self, row: [*]const T) void {
+            std.debug.assert(self.na < MAX);
+            self.adds[self.na] = row;
+            self.na += 1;
+        }
+
+        inline fn pushSubUnchecked(self: *Self, row: [*]const T) void {
+            std.debug.assert(self.ns < MAX);
+            self.subs[self.ns] = row;
             self.ns += 1;
         }
 
@@ -2513,60 +4256,297 @@ fn PendingThreatRowsT(comptime T: type) type {
 /// where separate HalfKA and threat halves each took their own read+write pass.
 /// dst may alias src. Wrapping ops and an i16-safe final value: bit-exact with any
 /// order of the same adds. Resets pend's counts.
-fn CombinedFlush(comptime na: usize, comptime ns: usize) type {
+/// Cold remainder tail for `CombinedFlush` when `h` is not a multiple of
+/// `8 * VEC16` (never executes for ZQBC v3 `th = 1024`, `len_b = 512`).
+/// Kept out-of-line so LLVM does not emit ~1.7 KB of auto-vectorized scalar
+/// tail inside every `(na, ns)` specialization or split Loop 1 from Loop 2.
+inline fn widenHalfka(comptime HK: type, vec: @Vector(VEC16, HK)) @Vector(VEC16, i16) {
+    return if (HK == i8) PendingThreatRowsT(i8).widen(vec) else vec;
+}
+
+/// Finny-sync HalfKA rows (the piece diff between a king-bucket finny entry's
+/// snapshot and the board) are the coldest loads of a king move: a bucket the
+/// king just entered has its 1.2 MB row block out of cache. They used to be
+/// streamed with no software prefetch, and on a 30-position fixed-node profile
+/// crossFlushRange took ~30% of the engine's demand DRAM fills, ~58% of them on
+/// the new bucket's rows alone. Prefetch-only; no value changes.
+/// Head: the first two 128-byte chunks of every pending row, before the column
+/// walk starts; Ahead: the chunk two steps ahead, as `prefetchRowAhead` does for
+/// the threat rows. i16 (legacy) rows keep the old behaviour.
+inline fn prefetchFinnyRowsHead(comptime HK: type, q: *const PendingThreatRowsT(HK)) void {
+    if (comptime HK != i8) return;
+    for (q.adds[0..q.na]) |row| {
+        inline for (0..fullthreats_mod.ROW_PREFETCH_BYTES / 64) |l| @prefetch(row + 64 * l, .{ .rw = .read, .locality = 3, .cache = .data });
+    }
+    for (q.subs[0..q.ns]) |row| {
+        inline for (0..fullthreats_mod.ROW_PREFETCH_BYTES / 64) |l| @prefetch(row + 64 * l, .{ .rw = .read, .locality = 3, .cache = .data });
+    }
+}
+
+inline fn prefetchFinnyRowAhead(comptime HK: type, row: [*]const HK, i: usize) void {
+    if (comptime HK != i8) return;
+    PendingThreatRowsT(i8).prefetchRowAhead(row, i);
+}
+
+noinline fn combinedFlushTailT(
+    comptime HK: type,
+    pend: *PendingThreatRowsT(i8),
+    dst: [*]i16,
+    src: [*]const i16,
+    start_i: usize,
+    h: usize,
+    a0: [*]const HK,
+    a1: [*]const HK,
+    na: usize,
+    s0: [*]const HK,
+    s1: [*]const HK,
+    ns: usize,
+) void {
+    @branchHint(.cold);
+    const P = PendingThreatRowsT(i8);
+    const hadd = [2][*]const HK{ a0, a1 };
+    const hsub = [2][*]const HK{ s0, s1 };
+    var i = start_i;
+    while (i + VEC16 <= h) : (i += VEC16) {
+        var av: @Vector(VEC16, i16) = (src + i)[0..VEC16].*;
+        for (0..na) |k| av +%= widenHalfka(HK, (hadd[k] + i)[0..VEC16].*);
+        for (0..ns) |k| av -%= widenHalfka(HK, (hsub[k] + i)[0..VEC16].*);
+        for (pend.adds[0..pend.na]) |row| av +%= P.widen((row + i)[0..VEC16].*);
+        for (pend.subs[0..pend.ns]) |row| av -%= P.widen((row + i)[0..VEC16].*);
+        (dst + i)[0..VEC16].* = av;
+    }
+    while (i < h) : (i += 1) {
+        var v = src[i];
+        for (0..na) |k| v +%= @as(i16, hadd[k][i]);
+        for (0..ns) |k| v -%= @as(i16, hsub[k][i]);
+        for (pend.adds[0..pend.na]) |row| v +%= @as(i16, row[i]);
+        for (pend.subs[0..pend.ns]) |row| v -%= @as(i16, row[i]);
+        dst[i] = v;
+    }
+}
+
+fn CombinedFlushT(comptime HK: type, comptime na: usize, comptime ns: usize) type {
     return struct {
-        fn run(pend: *PendingThreatRowsT(i8), dst: *[MAX_HIDDEN]i16, src: *const [MAX_HIDDEN]i16, h: usize, hadd: *const [2][*]const i16, hsub: *const [2][*]const i16) callconv(kernel_cc) void {
+        inline fn flushTile(comptime U: usize, comptime do_prefetch: bool, pend: *PendingThreatRowsT(i8), dst: [*]i16, src: [*]const i16, i: usize, hadd: *const [2][*]const HK, hsub: *const [2][*]const HK) void {
             const P = PendingThreatRowsT(i8);
-            const U = 8;
-            var i: usize = 0;
-            while (i + U * VEC16 <= h) : (i += U * VEC16) {
-                // Tile-relative pointers: the per-vector offsets become address
-                // displacements instead of one index register per vector,
-                // recomputed every tile.
-                const sp: [*]const i16 = src[i..].ptr;
-                const dp: [*]i16 = dst[i..].ptr;
-                var acc: [U]@Vector(VEC16, i16) = undefined;
-                inline for (0..U) |u| acc[u] = sp[u * VEC16 ..][0..VEC16].*;
+            const sp: [*]const i16 = src + i;
+            const dp: [*]i16 = dst + i;
+            var acc: [U]@Vector(VEC16, i16) = undefined;
+            inline for (0..U) |u| acc[u] = sp[u * VEC16 ..][0..VEC16].*;
+            inline for (0..na) |k| {
+                const r = hadd[k] + i;
+                inline for (0..U) |u| acc[u] +%= widenHalfka(HK, r[u * VEC16 ..][0..VEC16].*);
+            }
+            inline for (0..ns) |k| {
+                const r = hsub[k] + i;
+                inline for (0..U) |u| acc[u] -%= widenHalfka(HK, r[u * VEC16 ..][0..VEC16].*);
+            }
+            // Prefetch HalfKA rows two tiles ahead (all 64B cache lines of the
+            // tile) for i8 nets: under multi-worker DRAM load the L2 adjacent-line
+            // prefetcher does not cover odd +64B lines, and tiles `th-256`/`th-128`
+            // directly warm Block B `[th..th+256)` for `FlushHalfkaOnlyT` right
+            // after. Legacy i16 keeps the 1-tile-ahead stride-pair prefetch.
+            if (comptime HK == i8) {
+                inline for (0..na) |k| P.prefetchRowAheadU(U, hadd[k], i);
+                inline for (0..ns) |k| P.prefetchRowAheadU(U, hsub[k], i);
+            } else if (comptime do_prefetch) {
+                const next_i = i + U * VEC16;
+                const hk_pairs = (U * VEC16 * @sizeOf(HK)) / 128;
+                const hk_step = 128 / @sizeOf(HK);
                 inline for (0..na) |k| {
-                    const r = hadd[k] + i;
-                    inline for (0..U) |u| acc[u] +%= @as(@Vector(VEC16, i16), r[u * VEC16 ..][0..VEC16].*);
+                    inline for (0..hk_pairs) |l| @prefetch(hadd[k] + next_i + hk_step * l, .{ .rw = .read, .locality = 3, .cache = .data });
                 }
                 inline for (0..ns) |k| {
-                    const r = hsub[k] + i;
-                    inline for (0..U) |u| acc[u] -%= @as(@Vector(VEC16, i16), r[u * VEC16 ..][0..VEC16].*);
+                    inline for (0..hk_pairs) |l| @prefetch(hsub[k] + next_i + hk_step * l, .{ .rw = .read, .locality = 3, .cache = .data });
                 }
-                for (pend.adds[0..pend.na]) |row| {
-                    P.prefetchRowAhead(row, i);
-                    const r = row + i;
-                    inline for (0..U) |u| acc[u] +%= P.widen(r[u * VEC16 ..][0..VEC16].*);
-                }
-                for (pend.subs[0..pend.ns]) |row| {
-                    P.prefetchRowAhead(row, i);
-                    const r = row + i;
-                    inline for (0..U) |u| acc[u] -%= P.widen(r[u * VEC16 ..][0..VEC16].*);
-                }
-                inline for (0..U) |u| dp[u * VEC16 ..][0..VEC16].* = acc[u];
             }
-            while (i + VEC16 <= h) : (i += VEC16) {
-                var av: @Vector(VEC16, i16) = src[i..][0..VEC16].*;
-                inline for (0..na) |k| av +%= @as(@Vector(VEC16, i16), hadd[k][i..][0..VEC16].*);
-                inline for (0..ns) |k| av -%= @as(@Vector(VEC16, i16), hsub[k][i..][0..VEC16].*);
-                for (pend.adds[0..pend.na]) |row| av +%= P.widen(row[i..][0..VEC16].*);
-                for (pend.subs[0..pend.ns]) |row| av -%= P.widen(row[i..][0..VEC16].*);
-                dst[i..][0..VEC16].* = av;
+            for (pend.adds[0..pend.na]) |row| {
+                if (comptime do_prefetch) P.prefetchRowAheadU(U, row, i);
+                const r = row + i;
+                inline for (0..U) |u| acc[u] +%= P.widen(r[u * VEC16 ..][0..VEC16].*);
             }
-            while (i < h) : (i += 1) {
-                var v = src[i];
-                inline for (0..na) |k| v +%= hadd[k][i];
-                inline for (0..ns) |k| v -%= hsub[k][i];
-                for (pend.adds[0..pend.na]) |row| v +%= @as(i16, row[i]);
-                for (pend.subs[0..pend.ns]) |row| v -%= @as(i16, row[i]);
-                dst[i] = v;
+            for (pend.subs[0..pend.ns]) |row| {
+                if (comptime do_prefetch) P.prefetchRowAheadU(U, row, i);
+                const r = row + i;
+                inline for (0..U) |u| acc[u] -%= P.widen(r[u * VEC16 ..][0..VEC16].*);
+            }
+            inline for (0..U) |u| dp[u * VEC16 ..][0..VEC16].* = acc[u];
+        }
+
+        fn run(pend: *PendingThreatRowsT(i8), dst: [*]i16, src: [*]const i16, h: usize, hadd: *const [2][*]const HK, hsub: *const [2][*]const HK) align(64) callconv(kernel_cc) void {
+            const U = 8;
+            // Warm the remaining lines of the first two i8 HalfKA tiles
+            // (`+64, +128, +192`; `+0` was already prefetched at move setup).
+            if (comptime HK == i8) {
+                inline for (0..na) |k| {
+                    inline for (1..fullthreats_mod.ROW_PREFETCH_BYTES / 64) |l| {
+                        @prefetch(hadd[k] + 64 * l, .{ .rw = .read, .locality = 3, .cache = .data });
+                    }
+                }
+                inline for (0..ns) |k| {
+                    inline for (1..fullthreats_mod.ROW_PREFETCH_BYTES / 64) |l| {
+                        @prefetch(hsub[k] + 64 * l, .{ .rw = .read, .locality = 3, .cache = .data });
+                    }
+                }
+            }
+            var i: usize = 0;
+            while (i + U * VEC16 + fullthreats_mod.ROW_PREFETCH_BYTES <= h) : (i += U * VEC16) {
+                flushTile(U, true, pend, dst, src, i, hadd, hsub);
+            }
+            while (i + U * VEC16 <= h) : (i += U * VEC16) {
+                flushTile(U, false, pend, dst, src, i, hadd, hsub);
+            }
+            if (i < h) {
+                @branchHint(.cold);
+                combinedFlushTailT(
+                    HK,
+                    pend,
+                    dst,
+                    src,
+                    i,
+                    h,
+                    hadd[0],
+                    if (na > 1) hadd[1] else undefined,
+                    na,
+                    hsub[0],
+                    if (ns > 1) hsub[1] else undefined,
+                    ns,
+                );
             }
             pend.na = 0;
             pend.ns = 0;
         }
     };
+}
+
+fn CombinedFlush(comptime na: usize, comptime ns: usize) type {
+    return CombinedFlushT(i16, na, ns);
+}
+
+noinline fn flushHalfkaOnlyTailT(
+    comptime HK: type,
+    dst: [*]i16,
+    src: [*]const i16,
+    start_i: usize,
+    len: usize,
+    a0: [*]const HK,
+    a1: [*]const HK,
+    na: usize,
+    s0: [*]const HK,
+    s1: [*]const HK,
+    ns: usize,
+) void {
+    @branchHint(.cold);
+    const V = @Vector(VEC16, i16);
+    const add_b = [2][*]const HK{ a0, a1 };
+    const sub_b = [2][*]const HK{ s0, s1 };
+    var i = start_i;
+    const U8 = 8;
+    while (i + U8 * VEC16 <= len) : (i += U8 * VEC16) {
+        const sp: [*]const i16 = src + i;
+        const dp: [*]i16 = dst + i;
+        var acc: [U8]V = undefined;
+        inline for (0..U8) |u| acc[u] = sp[u * VEC16 ..][0..VEC16].*;
+        for (0..na) |k| {
+            const r = add_b[k] + i;
+            inline for (0..U8) |u| acc[u] +%= widenHalfka(HK, r[u * VEC16 ..][0..VEC16].*);
+        }
+        for (0..ns) |k| {
+            const r = sub_b[k] + i;
+            inline for (0..U8) |u| acc[u] -%= widenHalfka(HK, r[u * VEC16 ..][0..VEC16].*);
+        }
+        inline for (0..U8) |u| dp[u * VEC16 ..][0..VEC16].* = acc[u];
+    }
+    while (i + VEC16 <= len) : (i += VEC16) {
+        var av: V = (src + i)[0..VEC16].*;
+        for (0..na) |k| av +%= widenHalfka(HK, (add_b[k] + i)[0..VEC16].*);
+        for (0..ns) |k| av -%= widenHalfka(HK, (sub_b[k] + i)[0..VEC16].*);
+        (dst + i)[0..VEC16].* = av;
+    }
+    while (i < len) : (i += 1) {
+        var v = src[i];
+        for (0..na) |k| v +%= @as(i16, add_b[k][i]);
+        for (0..ns) |k| v -%= @as(i16, sub_b[k][i]);
+        dst[i] = v;
+    }
+}
+
+fn FlushHalfkaOnlyT(comptime HK: type, comptime na: usize, comptime ns: usize) type {
+    return struct {
+        noinline fn run(
+            half: [*]i16,
+            parent_half: [*]const i16,
+            th: usize,
+            h: usize,
+            hadd: *const [2][*]const HK,
+            hsub: *const [2][*]const HK,
+            ovf: if (HK == i8) [*]const u32 else usize,
+        ) align(64) callconv(kernel_cc) void {
+            const dst: [*]i16 = half + th;
+            const src: [*]const i16 = parent_half + th;
+            const len: usize = h - th;
+            const V = @Vector(VEC16, i16);
+            var add_b: [na][*]const HK = undefined;
+            var sub_b: [ns][*]const HK = undefined;
+            const pf_lines: usize = 4;
+            const pf_step: usize = if (HK == i8) 64 else 128 / @sizeOf(HK);
+            inline for (0..na) |k| {
+                add_b[k] = hadd[k] + th;
+                if (len >= 512) {
+                    inline for (0..pf_lines) |l| @prefetch(add_b[k] + 256 + pf_step * l, .{ .rw = .read, .locality = 3, .cache = .data });
+                }
+                if (comptime HK == i8) @prefetch(hadd[k] + h, .{ .rw = .read, .locality = 3, .cache = .data });
+            }
+            inline for (0..ns) |k| {
+                sub_b[k] = hsub[k] + th;
+                if (len >= 512) {
+                    inline for (0..pf_lines) |l| @prefetch(sub_b[k] + 256 + pf_step * l, .{ .rw = .read, .locality = 3, .cache = .data });
+                }
+                if (comptime HK == i8) @prefetch(hsub[k] + h, .{ .rw = .read, .locality = 3, .cache = .data });
+            }
+            var i: usize = 0;
+            const U: usize = if (HK == i8) 8 else 16;
+            while (i + U * VEC16 <= len) : (i += U * VEC16) {
+                const sp: [*]const i16 = src + i;
+                const dp: [*]i16 = dst + i;
+                var acc: [U]V = undefined;
+                inline for (0..U) |u| acc[u] = sp[u * VEC16 ..][0..VEC16].*;
+                inline for (0..na) |k| {
+                    const r = add_b[k] + i;
+                    inline for (0..U) |u| acc[u] +%= widenHalfka(HK, r[u * VEC16 ..][0..VEC16].*);
+                }
+                inline for (0..ns) |k| {
+                    const r = sub_b[k] + i;
+                    inline for (0..U) |u| acc[u] -%= widenHalfka(HK, r[u * VEC16 ..][0..VEC16].*);
+                }
+                inline for (0..U) |u| dp[u * VEC16 ..][0..VEC16].* = acc[u];
+            }
+            if (i < len) {
+                @branchHint(.cold);
+                flushHalfkaOnlyTailT(
+                    HK,
+                    dst,
+                    src,
+                    i,
+                    len,
+                    add_b[0],
+                    if (na > 1) add_b[1] else undefined,
+                    na,
+                    sub_b[0],
+                    if (ns > 1) sub_b[1] else undefined,
+                    ns,
+                );
+            }
+            if (comptime HK == i8) {
+                inline for (0..na) |k| applyHalfkaOutliersFast7(half, hadd[k], h, ovf, true);
+                inline for (0..ns) |k| applyHalfkaOutliersFast7(half, hsub[k], h, ovf, false);
+            }
+        }
+    };
+}
+
+fn FlushHalfkaOnly(comptime na: usize, comptime ns: usize) type {
+    return FlushHalfkaOnlyT(i16, na, ns);
 }
 
 /// The king-bucket-crossing twin of CombinedFlush for the mover perspective
@@ -2578,94 +4558,446 @@ fn CombinedFlush(comptime na: usize, comptime ns: usize) type {
 /// and fa' is exactly that HalfKA term, so dst = the new bucket's HalfKA half +
 /// the child's threat part: wrapping ops, i16-safe final value -> bit-exact.
 /// dst may alias src. Resets all three pending counts.
-fn crossFlush(pend: *PendingThreatRowsT(i8), dst: *[MAX_HIDDEN]i16, src: *const [MAX_HIDDEN]i16, h: usize, fa: *[MAX_HIDDEN]i16, qa: *PendingThreatRowsT(i16), fb: *[MAX_HIDDEN]i16, qb: *PendingThreatRowsT(i16)) callconv(kernel_cc) void {
+inline fn crossFlushT(comptime HK: type, pend: *PendingThreatRowsT(i8), dst: [*]i16, src: [*]const i16, h: usize, fa: [*]i16, qa: *PendingThreatRowsT(HK), fb: [*]i16, qb: *PendingThreatRowsT(HK)) void {
+    crossFlushRangeT(HK, pend, dst, src, h, fa, qa, fb, qb, true);
+}
+
+fn crossFlush(pend: *PendingThreatRowsT(i8), dst: [*]i16, src: [*]const i16, h: usize, fa: [*]i16, qa: *PendingThreatRowsT(i16), fb: [*]i16, qb: *PendingThreatRowsT(i16)) callconv(kernel_cc) void {
+    crossFlushRangeT(i16, pend, dst, src, h, fa, qa, fb, qb, true);
+}
+
+noinline fn crossFlushRangeTailT(
+    comptime HK: type,
+    pend: *PendingThreatRowsT(i8),
+    dst: [*]i16,
+    src: [*]const i16,
+    start_i: usize,
+    limit: usize,
+    fa: [*]i16,
+    qa: *PendingThreatRowsT(HK),
+    fb: [*]i16,
+    qb: *PendingThreatRowsT(HK),
+) void {
+    @branchHint(.cold);
     const P = PendingThreatRowsT(i8);
     const V = @Vector(VEC16, i16);
     const U = 8;
-    var i: usize = 0;
-    // Tiles of UF vectors: the finny rows are memory-operand adds (no temporary
-    // register), so their phases run 16 live vectors and half as many row-loop
-    // instances (each a data-dependent exit) as 8-vector tiles; the child's
-    // sub-tiles of 8 then take the i8 rows, which need a widening temporary.
-    inline for (.{ 2 * U, U }) |UF| {
-        while (i + UF * VEC16 <= h) : (i += UF * VEC16) {
-            // Each finny entry's tile in its own row-blocked phase, then the
-            // child re-reads both from L1.
-            inline for (.{ .{ fa, qa }, .{ fb, qb } }) |fq| {
-                // Tile-relative pointers: the per-vector offsets become address
-                // displacements (no index register per vector).
-                const e: [*]i16 = fq[0][i..].ptr;
-                var t: [UF]V = undefined;
-                inline for (0..UF) |u| t[u] = e[u * VEC16 ..][0..VEC16].*;
+    var i = start_i;
+    while (i + U * VEC16 <= limit) : (i += U * VEC16) {
+        inline for (.{ .{ fa, qa }, .{ fb, qb } }) |fq| {
+            if (fq[1].na != 0 or fq[1].ns != 0) {
+                const e: [*]i16 = fq[0] + i;
+                var t: [U]V = undefined;
+                inline for (0..U) |u| t[u] = e[u * VEC16 ..][0..VEC16].*;
                 for (fq[1].adds[0..fq[1].na]) |row| {
                     const r = row + i;
-                    inline for (0..UF) |u| t[u] +%= @as(V, r[u * VEC16 ..][0..VEC16].*);
+                    inline for (0..U) |u| t[u] +%= widenHalfka(HK, r[u * VEC16 ..][0..VEC16].*);
                 }
                 for (fq[1].subs[0..fq[1].ns]) |row| {
                     const r = row + i;
-                    inline for (0..UF) |u| t[u] -%= @as(V, r[u * VEC16 ..][0..VEC16].*);
+                    inline for (0..U) |u| t[u] -%= widenHalfka(HK, r[u * VEC16 ..][0..VEC16].*);
                 }
-                inline for (0..UF) |u| e[u * VEC16 ..][0..VEC16].* = t[u];
-            }
-            inline for (0..UF / U) |sub| {
-                const j = i + sub * U * VEC16;
-                const sp: [*]const i16 = src[j..].ptr;
-                const ap: [*]const i16 = fa[j..].ptr;
-                const bp: [*]const i16 = fb[j..].ptr;
-                const dp: [*]i16 = dst[j..].ptr;
-                var acc: [U]V = undefined;
-                inline for (0..U) |u| {
-                    const o = u * VEC16;
-                    acc[u] = @as(V, sp[o..][0..VEC16].*) -% @as(V, ap[o..][0..VEC16].*) +% @as(V, bp[o..][0..VEC16].*);
-                }
-                for (pend.adds[0..pend.na]) |row| {
-                    P.prefetchRowAhead(row, j);
-                    const r = row + j;
-                    inline for (0..U) |u| acc[u] +%= P.widen(r[u * VEC16 ..][0..VEC16].*);
-                }
-                for (pend.subs[0..pend.ns]) |row| {
-                    P.prefetchRowAhead(row, j);
-                    const r = row + j;
-                    inline for (0..U) |u| acc[u] -%= P.widen(r[u * VEC16 ..][0..VEC16].*);
-                }
-                inline for (0..U) |u| dp[u * VEC16 ..][0..VEC16].* = acc[u];
+                inline for (0..U) |u| e[u * VEC16 ..][0..VEC16].* = t[u];
             }
         }
+        const sp: [*]const i16 = src + i;
+        const ap: [*]const i16 = fa + i;
+        const bp: [*]const i16 = fb + i;
+        const dp: [*]i16 = dst + i;
+        var acc: [U]V = undefined;
+        inline for (0..U) |u| {
+            const o = u * VEC16;
+            acc[u] = @as(V, sp[o..][0..VEC16].*) -% @as(V, ap[o..][0..VEC16].*) +% @as(V, bp[o..][0..VEC16].*);
+        }
+        for (pend.adds[0..pend.na]) |row| {
+            const r = row + i;
+            inline for (0..U) |u| acc[u] +%= P.widen(r[u * VEC16 ..][0..VEC16].*);
+        }
+        for (pend.subs[0..pend.ns]) |row| {
+            const r = row + i;
+            inline for (0..U) |u| acc[u] -%= P.widen(r[u * VEC16 ..][0..VEC16].*);
+        }
+        inline for (0..U) |u| dp[u * VEC16 ..][0..VEC16].* = acc[u];
     }
-    while (i + VEC16 <= h) : (i += VEC16) {
-        var a: V = fa[i..][0..VEC16].*;
-        for (qa.adds[0..qa.na]) |row| a +%= @as(V, row[i..][0..VEC16].*);
-        for (qa.subs[0..qa.ns]) |row| a -%= @as(V, row[i..][0..VEC16].*);
-        fa[i..][0..VEC16].* = a;
-        var b: V = fb[i..][0..VEC16].*;
-        for (qb.adds[0..qb.na]) |row| b +%= @as(V, row[i..][0..VEC16].*);
-        for (qb.subs[0..qb.ns]) |row| b -%= @as(V, row[i..][0..VEC16].*);
-        fb[i..][0..VEC16].* = b;
-        var av: V = @as(V, src[i..][0..VEC16].*) -% a +% b;
-        for (pend.adds[0..pend.na]) |row| av +%= P.widen(row[i..][0..VEC16].*);
-        for (pend.subs[0..pend.ns]) |row| av -%= P.widen(row[i..][0..VEC16].*);
-        dst[i..][0..VEC16].* = av;
+    while (i + VEC16 <= limit) : (i += VEC16) {
+        var a: V = (fa + i)[0..VEC16].*;
+        for (qa.adds[0..qa.na]) |row| a +%= widenHalfka(HK, (row + i)[0..VEC16].*);
+        for (qa.subs[0..qa.ns]) |row| a -%= widenHalfka(HK, (row + i)[0..VEC16].*);
+        (fa + i)[0..VEC16].* = a;
+        var b: V = (fb + i)[0..VEC16].*;
+        for (qb.adds[0..qb.na]) |row| b +%= widenHalfka(HK, (row + i)[0..VEC16].*);
+        for (qb.subs[0..qb.ns]) |row| b -%= widenHalfka(HK, (row + i)[0..VEC16].*);
+        (fb + i)[0..VEC16].* = b;
+        var av: V = @as(V, (src + i)[0..VEC16].*) -% a +% b;
+        for (pend.adds[0..pend.na]) |row| av +%= P.widen((row + i)[0..VEC16].*);
+        for (pend.subs[0..pend.ns]) |row| av -%= P.widen((row + i)[0..VEC16].*);
+        (dst + i)[0..VEC16].* = av;
     }
-    while (i < h) : (i += 1) {
+    while (i < limit) : (i += 1) {
         var a = fa[i];
-        for (qa.adds[0..qa.na]) |row| a +%= row[i];
-        for (qa.subs[0..qa.ns]) |row| a -%= row[i];
+        for (qa.adds[0..qa.na]) |row| a +%= @as(i16, row[i]);
+        for (qa.subs[0..qa.ns]) |row| a -%= @as(i16, row[i]);
         fa[i] = a;
         var b = fb[i];
-        for (qb.adds[0..qb.na]) |row| b +%= row[i];
-        for (qb.subs[0..qb.ns]) |row| b -%= row[i];
+        for (qb.adds[0..qb.na]) |row| b +%= @as(i16, row[i]);
+        for (qb.subs[0..qb.ns]) |row| b -%= @as(i16, row[i]);
         fb[i] = b;
         var v = src[i] -% a +% b;
         for (pend.adds[0..pend.na]) |row| v +%= @as(i16, row[i]);
         for (pend.subs[0..pend.ns]) |row| v -%= @as(i16, row[i]);
         dst[i] = v;
     }
-    pend.na = 0;
-    pend.ns = 0;
-    qa.na = 0;
-    qa.ns = 0;
-    qb.na = 0;
-    qb.ns = 0;
+}
+
+inline fn crossFlushRangeT(
+    comptime HK: type,
+    pend: *PendingThreatRowsT(i8),
+    dst: [*]i16,
+    src: [*]const i16,
+    limit: usize,
+    fa: [*]i16,
+    qa: *PendingThreatRowsT(HK),
+    fb: [*]i16,
+    qb: *PendingThreatRowsT(HK),
+    reset_q: bool,
+) void {
+    const Impl = struct {
+        fn run(
+            p: *PendingThreatRowsT(i8),
+            d: [*]i16,
+            s: [*]const i16,
+            lim: usize,
+            faa: [*]i16,
+            qaa: *PendingThreatRowsT(HK),
+            fbb: [*]i16,
+            qbb: *PendingThreatRowsT(HK),
+            rq: bool,
+        ) align(64) callconv(kernel_cc) void {
+            const P = PendingThreatRowsT(i8);
+            const V = @Vector(VEC16, i16);
+            const U = 8;
+            const UF = if (HK == i8) U else 2 * U;
+            prefetchFinnyRowsHead(HK, qaa);
+            prefetchFinnyRowsHead(HK, qbb);
+            var i: usize = 0;
+            while (i + UF * VEC16 <= lim) : (i += UF * VEC16) {
+                inline for (.{ .{ faa, qaa }, .{ fbb, qbb } }) |fq| {
+                    if (fq[1].na != 0 or fq[1].ns != 0) {
+                        const e: [*]i16 = fq[0] + i;
+                        var t: [UF]V = undefined;
+                        inline for (0..UF) |u| t[u] = e[u * VEC16 ..][0..VEC16].*;
+                        for (fq[1].adds[0..fq[1].na]) |row| {
+                            prefetchFinnyRowAhead(HK, row, i);
+                            const r = row + i;
+                            inline for (0..UF) |u| t[u] +%= widenHalfka(HK, r[u * VEC16 ..][0..VEC16].*);
+                        }
+                        for (fq[1].subs[0..fq[1].ns]) |row| {
+                            prefetchFinnyRowAhead(HK, row, i);
+                            const r = row + i;
+                            inline for (0..UF) |u| t[u] -%= widenHalfka(HK, r[u * VEC16 ..][0..VEC16].*);
+                        }
+                        inline for (0..UF) |u| e[u * VEC16 ..][0..VEC16].* = t[u];
+                    }
+                }
+                inline for (0..UF / U) |sub| {
+                    const j = i + sub * U * VEC16;
+                    const sp: [*]const i16 = s + j;
+                    const ap: [*]const i16 = faa + j;
+                    const bp: [*]const i16 = fbb + j;
+                    const dp: [*]i16 = d + j;
+                    var acc: [U]V = undefined;
+                    inline for (0..U) |u| {
+                        const o = u * VEC16;
+                        acc[u] = @as(V, sp[o..][0..VEC16].*) -% @as(V, ap[o..][0..VEC16].*) +% @as(V, bp[o..][0..VEC16].*);
+                    }
+                    if (j + U * VEC16 + fullthreats_mod.ROW_PREFETCH_BYTES <= lim) {
+                        for (p.adds[0..p.na]) |row| {
+                            P.prefetchRowAhead(row, j);
+                            const r = row + j;
+                            inline for (0..U) |u| acc[u] +%= P.widen(r[u * VEC16 ..][0..VEC16].*);
+                        }
+                        for (p.subs[0..p.ns]) |row| {
+                            P.prefetchRowAhead(row, j);
+                            const r = row + j;
+                            inline for (0..U) |u| acc[u] -%= P.widen(r[u * VEC16 ..][0..VEC16].*);
+                        }
+                    } else {
+                        for (p.adds[0..p.na]) |row| {
+                            const r = row + j;
+                            inline for (0..U) |u| acc[u] +%= P.widen(r[u * VEC16 ..][0..VEC16].*);
+                        }
+                        for (p.subs[0..p.ns]) |row| {
+                            const r = row + j;
+                            inline for (0..U) |u| acc[u] -%= P.widen(r[u * VEC16 ..][0..VEC16].*);
+                        }
+                    }
+                    inline for (0..U) |u| dp[u * VEC16 ..][0..VEC16].* = acc[u];
+                }
+            }
+            if (i < lim) {
+                @branchHint(.cold);
+                crossFlushRangeTailT(HK, p, d, s, i, lim, faa, qaa, fbb, qbb);
+            }
+            p.na = 0;
+            p.ns = 0;
+            if (rq) {
+                qaa.na = 0;
+                qaa.ns = 0;
+                qbb.na = 0;
+                qbb.ns = 0;
+            }
+        }
+    };
+    Impl.run(pend, dst, src, limit, fa, qa, fb, qb, reset_q);
+}
+
+fn crossFlushRange(pend: *PendingThreatRowsT(i8), dst: [*]i16, src: [*]const i16, limit: usize, fa: [*]i16, qa: *PendingThreatRowsT(i16), fb: [*]i16, qb: *PendingThreatRowsT(i16), reset_q: bool) callconv(kernel_cc) void {
+    crossFlushRangeT(i16, pend, dst, src, limit, fa, qa, fb, qb, reset_q);
+}
+
+noinline fn crossFlushBlockBOnlyTailT(
+    comptime HK: type,
+    dst: [*]i16,
+    src_parent: [*]const i16,
+    start_ib: usize,
+    h: usize,
+    fa: [*]i16,
+    qa: *PendingThreatRowsT(HK),
+    fb: [*]i16,
+    qb: *PendingThreatRowsT(HK),
+) void {
+    @branchHint(.cold);
+    const V = @Vector(VEC16, i16);
+    const U = 8;
+    var ib = start_ib;
+    while (ib + U * VEC16 <= h) : (ib += U * VEC16) {
+        inline for (.{ .{ fa, qa }, .{ fb, qb } }) |fq| {
+            if (fq[1].na != 0 or fq[1].ns != 0) {
+                const e: [*]i16 = fq[0] + ib;
+                var t: [U]V = undefined;
+                inline for (0..U) |u| t[u] = e[u * VEC16 ..][0..VEC16].*;
+                for (fq[1].adds[0..fq[1].na]) |row| {
+                    const r = row + ib;
+                    inline for (0..U) |u| t[u] +%= widenHalfka(HK, r[u * VEC16 ..][0..VEC16].*);
+                }
+                for (fq[1].subs[0..fq[1].ns]) |row| {
+                    const r = row + ib;
+                    inline for (0..U) |u| t[u] -%= widenHalfka(HK, r[u * VEC16 ..][0..VEC16].*);
+                }
+                inline for (0..U) |u| e[u * VEC16 ..][0..VEC16].* = t[u];
+            }
+        }
+        const sp: [*]const i16 = src_parent + ib;
+        const ap: [*]const i16 = fa + ib;
+        const bp: [*]const i16 = fb + ib;
+        const dp: [*]i16 = dst + ib;
+        inline for (0..U) |u| {
+            const o = u * VEC16;
+            dp[o..][0..VEC16].* = @as(V, sp[o..][0..VEC16].*) -% @as(V, ap[o..][0..VEC16].*) +% @as(V, bp[o..][0..VEC16].*);
+        }
+    }
+    while (ib + VEC16 <= h) : (ib += VEC16) {
+        var a: V = (fa + ib)[0..VEC16].*;
+        for (qa.adds[0..qa.na]) |row| a +%= widenHalfka(HK, (row + ib)[0..VEC16].*);
+        for (qa.subs[0..qa.ns]) |row| a -%= widenHalfka(HK, (row + ib)[0..VEC16].*);
+        (fa + ib)[0..VEC16].* = a;
+        var b: V = (fb + ib)[0..VEC16].*;
+        for (qb.adds[0..qb.na]) |row| b +%= widenHalfka(HK, (row + ib)[0..VEC16].*);
+        for (qb.subs[0..qb.ns]) |row| b -%= widenHalfka(HK, (row + ib)[0..VEC16].*);
+        (fb + ib)[0..VEC16].* = b;
+        (dst + ib)[0..VEC16].* = @as(V, (src_parent + ib)[0..VEC16].*) -% a +% b;
+    }
+    while (ib < h) : (ib += 1) {
+        var a = fa[ib];
+        for (qa.adds[0..qa.na]) |row| a +%= @as(i16, row[ib]);
+        for (qa.subs[0..qa.ns]) |row| a -%= @as(i16, row[ib]);
+        fa[ib] = a;
+        var b = fb[ib];
+        for (qb.adds[0..qb.na]) |row| b +%= @as(i16, row[ib]);
+        for (qb.subs[0..qb.ns]) |row| b -%= @as(i16, row[ib]);
+        fb[ib] = b;
+        dst[ib] = src_parent[ib] -% a +% b;
+    }
+}
+
+inline fn crossFlushBlockBOnlyT(
+    comptime HK: type,
+    dst: [*]i16,
+    src_parent: [*]const i16,
+    th: usize,
+    h: usize,
+    fa: [*]i16,
+    qa: *PendingThreatRowsT(HK),
+    fb: [*]i16,
+    qb: *PendingThreatRowsT(HK),
+) void {
+    const Impl = struct {
+        fn run(
+            d: [*]i16,
+            sp_in: [*]const i16,
+            th_in: usize,
+            h_in: usize,
+            faa: [*]i16,
+            qaa: *PendingThreatRowsT(HK),
+            fbb: [*]i16,
+            qbb: *PendingThreatRowsT(HK),
+        ) align(64) callconv(kernel_cc) void {
+            const V = @Vector(VEC16, i16);
+            const UF = if (HK == i8) 8 else 16;
+            var ib: usize = th_in;
+            while (ib + UF * VEC16 <= h_in) : (ib += UF * VEC16) {
+                inline for (.{ .{ faa, qaa }, .{ fbb, qbb } }) |fq| {
+                    if (fq[1].na != 0 or fq[1].ns != 0) {
+                        const e: [*]i16 = fq[0] + ib;
+                        var t: [UF]V = undefined;
+                        inline for (0..UF) |u| t[u] = e[u * VEC16 ..][0..VEC16].*;
+                        for (fq[1].adds[0..fq[1].na]) |row| {
+                            prefetchFinnyRowAhead(HK, row, ib);
+                            const r = row + ib;
+                            inline for (0..UF) |u| t[u] +%= widenHalfka(HK, r[u * VEC16 ..][0..VEC16].*);
+                        }
+                        for (fq[1].subs[0..fq[1].ns]) |row| {
+                            prefetchFinnyRowAhead(HK, row, ib);
+                            const r = row + ib;
+                            inline for (0..UF) |u| t[u] -%= widenHalfka(HK, r[u * VEC16 ..][0..VEC16].*);
+                        }
+                        inline for (0..UF) |u| e[u * VEC16 ..][0..VEC16].* = t[u];
+                    }
+                }
+                const sp: [*]const i16 = sp_in + ib;
+                const ap: [*]const i16 = faa + ib;
+                const bp: [*]const i16 = fbb + ib;
+                const dp: [*]i16 = d + ib;
+                inline for (0..UF) |u| {
+                    const o = u * VEC16;
+                    dp[o..][0..VEC16].* = @as(V, sp[o..][0..VEC16].*) -% @as(V, ap[o..][0..VEC16].*) +% @as(V, bp[o..][0..VEC16].*);
+                }
+            }
+            if (ib < h_in) {
+                @branchHint(.cold);
+                crossFlushBlockBOnlyTailT(HK, d, sp_in, ib, h_in, faa, qaa, fbb, qbb);
+            }
+            qaa.na = 0;
+            qaa.ns = 0;
+            qbb.na = 0;
+            qbb.ns = 0;
+        }
+    };
+    Impl.run(dst, src_parent, th, h, fa, qa, fb, qb);
+}
+
+fn crossFlushBlockBOnly(dst: [*]i16, src_parent: [*]const i16, th: usize, h: usize, fa: [*]i16, qa: *PendingThreatRowsT(i16), fb: [*]i16, qb: *PendingThreatRowsT(i16)) callconv(kernel_cc) void {
+    crossFlushBlockBOnlyT(i16, dst, src_parent, th, h, fa, qa, fb, qb);
+}
+
+inline fn tflipFlushT(comptime HK: type, pend: *PendingThreatRowsT(i8), slot_acc: [*]i16, hk: [*]i16, pq: *PendingThreatRowsT(HK), dst: [*]i16, h: usize) void {
+    const Impl = struct {
+        fn run(p: *PendingThreatRowsT(i8), sa: [*]i16, hkp: [*]i16, pqp: *PendingThreatRowsT(HK), d: [*]i16, hh: usize) callconv(kernel_cc) void {
+            const P = PendingThreatRowsT(i8);
+            const V = @Vector(VEC16, i16);
+            const U = 8;
+            const hk_dirty = pqp.na != 0 or pqp.ns != 0;
+            const th_dirty = p.na != 0 or p.ns != 0;
+            var i: usize = 0;
+            const uf_list = if (HK == i8) .{U} else .{ 2 * U, U };
+            if (hk_dirty) prefetchFinnyRowsHead(HK, pqp);
+            inline for (uf_list) |UF| {
+                while (i + UF * VEC16 <= hh) : (i += UF * VEC16) {
+                    if (hk_dirty) {
+                        const e: [*]i16 = hkp + i;
+                        var t: [UF]V = undefined;
+                        inline for (0..UF) |u| t[u] = e[u * VEC16 ..][0..VEC16].*;
+                        for (pqp.adds[0..pqp.na]) |row| {
+                            prefetchFinnyRowAhead(HK, row, i);
+                            const r = row + i;
+                            inline for (0..UF) |u| t[u] +%= widenHalfka(HK, r[u * VEC16 ..][0..VEC16].*);
+                        }
+                        for (pqp.subs[0..pqp.ns]) |row| {
+                            prefetchFinnyRowAhead(HK, row, i);
+                            const r = row + i;
+                            inline for (0..UF) |u| t[u] -%= widenHalfka(HK, r[u * VEC16 ..][0..VEC16].*);
+                        }
+                        inline for (0..UF) |u| e[u * VEC16 ..][0..VEC16].* = t[u];
+                    }
+                    inline for (0..UF / U) |sub| {
+                        const j = i + sub * U * VEC16;
+                        const sp: [*]i16 = sa + j;
+                        const hp: [*]const i16 = hkp + j;
+                        const dp: [*]i16 = d + j;
+                        var acc: [U]V = undefined;
+                        inline for (0..U) |u| acc[u] = sp[u * VEC16 ..][0..VEC16].*;
+                        if (th_dirty) {
+                            if (j + U * VEC16 + fullthreats_mod.ROW_PREFETCH_BYTES <= hh) {
+                                for (p.adds[0..p.na]) |row| {
+                                    P.prefetchRowAhead(row, j);
+                                    const r = row + j;
+                                    inline for (0..U) |u| acc[u] +%= P.widen(r[u * VEC16 ..][0..VEC16].*);
+                                }
+                                for (p.subs[0..p.ns]) |row| {
+                                    P.prefetchRowAhead(row, j);
+                                    const r = row + j;
+                                    inline for (0..U) |u| acc[u] -%= P.widen(r[u * VEC16 ..][0..VEC16].*);
+                                }
+                            } else {
+                                for (p.adds[0..p.na]) |row| {
+                                    const r = row + j;
+                                    inline for (0..U) |u| acc[u] +%= P.widen(r[u * VEC16 ..][0..VEC16].*);
+                                }
+                                for (p.subs[0..p.ns]) |row| {
+                                    const r = row + j;
+                                    inline for (0..U) |u| acc[u] -%= P.widen(r[u * VEC16 ..][0..VEC16].*);
+                                }
+                            }
+                            inline for (0..U) |u| sp[u * VEC16 ..][0..VEC16].* = acc[u];
+                        }
+                        inline for (0..U) |u| {
+                            const o = u * VEC16;
+                            dp[o..][0..VEC16].* = acc[u] +% @as(V, hp[o..][0..VEC16].*);
+                        }
+                    }
+                }
+            }
+            while (i + VEC16 <= hh) : (i += VEC16) {
+                var hv: V = (hkp + i)[0..VEC16].*;
+                if (hk_dirty) {
+                    for (pqp.adds[0..pqp.na]) |row| hv +%= widenHalfka(HK, (row + i)[0..VEC16].*);
+                    for (pqp.subs[0..pqp.ns]) |row| hv -%= widenHalfka(HK, (row + i)[0..VEC16].*);
+                    (hkp + i)[0..VEC16].* = hv;
+                }
+                var tv: V = (sa + i)[0..VEC16].*;
+                if (th_dirty) {
+                    for (p.adds[0..p.na]) |row| tv +%= P.widen((row + i)[0..VEC16].*);
+                    for (p.subs[0..p.ns]) |row| tv -%= P.widen((row + i)[0..VEC16].*);
+                    (sa + i)[0..VEC16].* = tv;
+                }
+                (d + i)[0..VEC16].* = hv +% tv;
+            }
+            while (i < hh) : (i += 1) {
+                var hv = hkp[i];
+                if (hk_dirty) {
+                    for (pqp.adds[0..pqp.na]) |row| hv +%= @as(i16, row[i]);
+                    for (pqp.subs[0..pqp.ns]) |row| hv -%= @as(i16, row[i]);
+                    hkp[i] = hv;
+                }
+                var tv = sa[i];
+                if (th_dirty) {
+                    for (p.adds[0..p.na]) |row| tv +%= @as(i16, row[i]);
+                    for (p.subs[0..p.ns]) |row| tv -%= @as(i16, row[i]);
+                    sa[i] = tv;
+                }
+                d[i] = hv +% tv;
+            }
+            pqp.na = 0;
+            pqp.ns = 0;
+            p.na = 0;
+            p.ns = 0;
+        }
+    };
+    Impl.run(pend, slot_acc, hk, pq, dst, h);
+}
+
+fn tflipFlush(pend: *PendingThreatRowsT(i8), slot_acc: [*]i16, hk: [*]i16, pq: *PendingThreatRowsT(i16), dst: [*]i16, h: usize) callconv(kernel_cc) void {
+    tflipFlushT(i16, pend, slot_acc, hk, pq, dst, h);
 }
 
 /// Each piece code's HalfKA plane seen from `persp` (own pieces 0..5, the
@@ -2686,6 +5018,12 @@ inline fn addPsqtVecSigned(dst: *[MAX_BUCKETS]i64, net: *const Net, feat: usize,
         dst[0] += s * @as(i64, net.psqtw[feat]);
         return;
     }
+    if (net.psqtw16.len != 0) {
+        const wv: @Vector(8, i16) = net.psqtw16[feat * 8 ..][0..8].*;
+        const wide: @Vector(8, i64) = wv;
+        dst[0..8].* = @as(@Vector(8, i64), dst[0..8].*) + wide * @as(@Vector(8, i64), @splat(s));
+        return;
+    }
     const wv: @Vector(MAX_BUCKETS, i32) = net.psqtw[feat * pb ..][0..MAX_BUCKETS].*;
     const wide: @Vector(MAX_BUCKETS, i64) = wv;
     dst.* = @as(@Vector(MAX_BUCKETS, i64), dst.*) + wide * @as(@Vector(MAX_BUCKETS, i64), @splat(s));
@@ -2701,21 +5039,96 @@ inline fn addPsqtVecSigned(dst: *[MAX_BUCKETS]i64, net: *const Net, feat: usize,
 /// square order (wrapping i16 adds and i64 PSQT sums commute). Seeded with
 /// bias + empty board on first use; at most 32 adds and 32 subs, so the
 /// pending lists never overflow.
-fn finnySync(finny: *FinnyTable, net: *const Net, comptime persp: types.Color, ctx: PerspCtx, mail: *const [64]piece.Piece, pending: *PendingThreatRowsT(i16)) *FinnyEntry {
+noinline fn initFinnyEntry(entry: *FinnyEntry, net: *const Net) callconv(kernel_cc) void {
+    @branchHint(.cold);
     const h = net.hidden;
-    const slot = ctx.bucket * 2 + @as(usize, @intFromBool(ctx.flip != 0));
+    @memcpy(entry.acc[0..h], net.feature_bias[0..h]);
+    entry.mail = [_]piece.Piece{.none} ** 64;
+    entry.psqt_h = [_]i64{0} ** MAX_BUCKETS;
+    entry.valid = true;
+}
+
+fn finnySyncI8(
+    finny: *FinnyTable,
+    net: *const Net,
+    comptime persp: types.Color,
+    ctx: PerspCtx,
+    mail: *const [64]piece.Piece,
+    pending: *PendingThreatRowsT(i8),
+) *FinnyEntry {
+    const stride = net.halfka_row_stride;
+    const slot = @as(usize, ctx.bucket) * 2 + @as(usize, @intFromBool(ctx.flip != 0));
     const entry = &finny.sides[@intFromEnum(persp)][slot];
     if (!entry.valid) {
-        for (0..h) |i| entry.acc[i] = net.feature_bias[i];
-        entry.mail = [_]piece.Piece{.none} ** 64;
-        entry.psqt_h = [_]i64{0} ** MAX_BUCKETS;
-        entry.valid = true;
+        @branchHint(.cold);
+        initFinnyEntry(entry, net);
     }
     const planes = comptime halfkaPlanes(persp);
     const old: @Vector(64, u8) = @bitCast(entry.mail);
     const cur: @Vector(64, u8) = @bitCast(mail.*);
     var changed: u64 = @bitCast(old != cur);
-    const base = INPUTS * ctx.bucket;
+    const base = INPUTS * @as(usize, ctx.bucket);
+    const orient: u6 = (if (persp == .white) @as(u6, 0) else 56) ^ ctx.flip;
+    const rows = net.feature_weights_i8.ptr;
+    if (net.psqt_buckets == 8 and net.psqtw16.len != 0) {
+        const p16 = net.psqtw16.ptr;
+        var dw32: @Vector(8, i32) = @splat(0);
+        while (changed != 0) {
+            const sq: u6 = @intCast(@ctz(changed));
+            changed &= changed - 1;
+            const o = entry.mail[sq];
+            const n = mail[sq];
+            const fo = base + 64 * @as(usize, planes[@intFromEnum(o)]) + (sq ^ orient);
+            const fnew = base + 64 * @as(usize, planes[@intFromEnum(n)]) + (sq ^ orient);
+            const has_o = o != .none;
+            const has_n = n != .none;
+            pending.subs[pending.ns] = rows + fo * stride;
+            pending.ns += @intFromBool(has_o);
+            pending.adds[pending.na] = rows + fnew * stride;
+            pending.na += @intFromBool(has_n);
+            const vn: @Vector(8, i32) = @as(@Vector(8, i16), (p16 + fnew * 8)[0..8].*);
+            const vo: @Vector(8, i32) = @as(@Vector(8, i16), (p16 + fo * 8)[0..8].*);
+            const mn: @Vector(8, i32) = @splat(-@as(i32, @intFromBool(has_n)));
+            const mo: @Vector(8, i32) = @splat(-@as(i32, @intFromBool(has_o)));
+            dw32 += (vn & mn) - (vo & mo);
+        }
+        entry.psqt_h[0..8].* = @as(@Vector(8, i64), entry.psqt_h[0..8].*) + @as(@Vector(8, i64), dw32);
+    } else {
+        @branchHint(.cold);
+        while (changed != 0) {
+            const sq: u6 = @intCast(@ctz(changed));
+            changed &= changed - 1;
+            const o = entry.mail[sq];
+            const n = mail[sq];
+            const fo = base + 64 * @as(usize, planes[@intFromEnum(o)]) + (sq ^ orient);
+            const fnew = base + 64 * @as(usize, planes[@intFromEnum(n)]) + (sq ^ orient);
+            const has_o = o != .none;
+            const has_n = n != .none;
+            pending.subs[pending.ns] = rows + fo * stride;
+            pending.ns += @intFromBool(has_o);
+            pending.adds[pending.na] = rows + fnew * stride;
+            pending.na += @intFromBool(has_n);
+            addPsqtVecSigned(&entry.psqt_h, net, fnew, @intFromBool(has_n));
+            addPsqtVecSigned(&entry.psqt_h, net, fo, -@as(i64, @intFromBool(has_o)));
+        }
+    }
+    entry.mail = mail.*;
+    return entry;
+}
+
+fn finnySync(finny: *FinnyTable, net: *const Net, comptime persp: types.Color, ctx: PerspCtx, mail: *const [64]piece.Piece, pending: *PendingThreatRowsT(i16)) *FinnyEntry {
+    const h = net.hidden;
+    const slot = @as(usize, ctx.bucket) * 2 + @as(usize, @intFromBool(ctx.flip != 0));
+    const entry = &finny.sides[@intFromEnum(persp)][slot];
+    if (!entry.valid) {
+        @branchHint(.cold);
+        initFinnyEntry(entry, net);
+    }
+    const planes = comptime halfkaPlanes(persp);
+    const old: @Vector(64, u8) = @bitCast(entry.mail);
+    const cur: @Vector(64, u8) = @bitCast(mail.*);
+    var changed: u64 = @bitCast(old != cur);
+    const base = INPUTS * @as(usize, ctx.bucket);
     const orient: u6 = (if (persp == .white) @as(u6, 0) else 56) ^ ctx.flip;
     const rows = net.feature_weights.ptr;
     while (changed != 0) {
@@ -2743,7 +5156,7 @@ fn finnySync(finny: *FinnyTable, net: *const Net, comptime persp: types.Color, c
 /// `bits` is a word slice so the same code serves the lean bitsets (ZQB5-8) and the
 /// full-threat bitsets (ZQB9) — the feature index is the bit position either way.
 fn addThreatBitsetRows(comptime T: type, half: *[MAX_HIDDEN]i16, net: *const Net, bits: []const u64, psqt: *[MAX_BUCKETS]i64) void {
-    const h = net.hidden;
+    const h = if (T == i8) net.threat_hidden else net.hidden;
     const base = net.king_buckets * INPUTS; // threat block starts at the HalfKA feature count
     var pending: PendingThreatRowsT(T) = undefined;
     pending.initEmpty();
@@ -2770,7 +5183,7 @@ fn applyThreatBitsetDelta(comptime T: type, half: *[MAX_HIDDEN]i16, net: *const 
 }
 
 /// ZQBA: push pawn-pair rows (add or remove) into a copy-fused i8 row batch
-/// and their PSQT weights into `psqt` — the pawn twin of the threat toggles.
+/// Append the move's pawn-pair rows for one perspective into `pending`.
 inline fn pushPawnRows(
     net: *const Net,
     pending: *PendingThreatRowsT(i8),
@@ -2778,15 +5191,46 @@ inline fn pushPawnRows(
     src: **const [MAX_HIDDEN]i16,
     h: usize,
     rows: PawnRows,
-    psqt: *[MAX_BUCKETS]i64,
 ) void {
     for (rows.idx, rows.add) |p, add| {
         const row = pawnRow(net, p);
         if (add) {
             pending.pushAddFrom(dst, src, h, row);
-            addPsqtVecRaw(psqt, net, pawnPsqtFeature(net, p), true);
         } else {
             pending.pushSubFrom(dst, src, h, row);
+        }
+    }
+}
+
+/// ZQBC split-FT twin of `pushPawnRows`: pushes `[off .. off + len)` of each
+/// active pawn-pair row into `pending`.
+inline fn pushPawnRowsSlice(
+    net: *const Net,
+    pending: *PendingThreatRowsT(i8),
+    dst: [*]i16,
+    src: *[*]const i16,
+    len: usize,
+    off: usize,
+    rows: PawnRows,
+) void {
+    for (rows.idx, rows.add) |p, add| {
+        const row_ptr = pawnRow(net, p).ptr + off;
+        if (add) {
+            pending.pushAddFromPtr(dst, src, len, row_ptr);
+        } else {
+            pending.pushSubFromPtr(dst, src, len, row_ptr);
+        }
+    }
+}
+
+/// Legacy (non-hybrid-psqtw16) pawn-pair PSQT update fallback; out-of-line so
+/// `advanceMoveImpl` stays compact on ZQBC v3.
+noinline fn addPawnPsqtLegacy(psqt: *[MAX_BUCKETS]i64, net: *const Net, rows: PawnRows) void {
+    @branchHint(.cold);
+    for (rows.idx, rows.add) |p, add| {
+        if (add) {
+            addPsqtVecRaw(psqt, net, pawnPsqtFeature(net, p), true);
+        } else {
             addPsqtVecRaw(psqt, net, pawnPsqtFeature(net, p), false);
         }
     }
@@ -2869,7 +5313,10 @@ fn applyThreatBitsetDeltaInto(
         }
     }
     if (comptime T == i8) {
-        if (pawn.idx.len != 0) pushPawnRows(net, &pending, half, &src, h, pawn, &psqt_local);
+        if (pawn.idx.len != 0) {
+            pushPawnRows(net, &pending, half, &src, h, pawn);
+            addPawnPsqtLegacy(&psqt_local, net, pawn);
+        }
     } else std.debug.assert(pawn.idx.len == 0);
     if (also) |dst_b| {
         // Both destinations must always be written (dst_b is a copy target).
@@ -2953,7 +5400,7 @@ inline fn toggleThreatFeature(comptime T: type, comptime add: bool, bits: *threa
 /// the 20-per-perspective branchy per-feature bitset probes of the pre-restructure form.
 /// Bit-exact: the same feature set toggles in the same directions; row adds/subs are
 /// wrapping i16 (commute) and the PSQT sums are i64 adds (commute).
-fn updateThreatTarget(comptime T: type, self: *Accumulator, net: *const Net, pos: *const position.Position, t: u6, cu: *const [2][5]bitboard.Bitboard, changes: []const Change, wflip: u6, bflip: u6, wpend: *PendingThreatRowsT(T), bpend: *PendingThreatRowsT(T), wpsqt: *[MAX_BUCKETS]i64, bpsqt: *[MAX_BUCKETS]i64) void {
+fn updateThreatTarget(comptime T: type, self: *Accumulator, lean_bits: *LeanAccBits, net: *const Net, pos: *const position.Position, t: u6, cu: *const [2][5]bitboard.Bitboard, changes: []const Change, wflip: u6, bflip: u6, wpend: *PendingThreatRowsT(T), bpend: *PendingThreatRowsT(T), wpsqt: *[MAX_BUCKETS]i64, bpsqt: *[MAX_BUCKETS]i64) void {
     const child_piece = pos.mailbox[t];
     var parent_piece = child_piece;
     for (changes) |c| {
@@ -2970,7 +5417,7 @@ fn updateThreatTarget(comptime T: type, self: *Accumulator, net: *const Net, pos
     inline for ([_]types.Color{ .white, .black }) |persp| {
         const flip = if (persp == .white) wflip else bflip;
         const oriented_t: u6 = (if (persp == .white) t else t ^ 56) ^ flip;
-        const bits = if (persp == .white) &self.tw else &self.tb;
+        const bits = if (persp == .white) &lean_bits.tw else &lean_bits.tb;
         const half = if (persp == .white) &self.white else &self.black;
         const psqt = if (persp == .white) wpsqt else bpsqt;
         const pending = if (persp == .white) wpend else bpend;
@@ -3024,7 +5471,7 @@ fn updateThreatTarget(comptime T: type, self: *Accumulator, net: *const Net, pos
 /// features a move can change — the moved/captured pieces' squares + attack sets, plus every
 /// slider's attack symmetric-difference (discovered/blocked rays) — then recompute each. The
 /// bitsets start as a copy of the parent's; this toggles only the deltas (+rows +PSQT).
-fn directThreatDelta(comptime T: type, self: *Accumulator, net: *const Net, pos: *const position.Position, changes: []const Change, wflip: u6, bflip: u6) void {
+fn directThreatDelta(comptime T: type, self: *Accumulator, lean_bits: *LeanAccBits, net: *const Net, pos: *const position.Position, changes: []const Change, wflip: u6, bflip: u6) void {
     const child_occ = pos.occupancy();
     var flip_bb: bitboard.Bitboard = 0;
     for (changes) |c| flip_bb ^= (@as(bitboard.Bitboard, 1) << c.sq);
@@ -3090,7 +5537,7 @@ fn directThreatDelta(comptime T: type, self: *Accumulator, net: *const Net, pos:
     }
     while (affected != 0) {
         const t = bitboard.popLsbUnchecked(&affected);
-        updateThreatTarget(T, self, net, pos, @intFromEnum(t), &cu, changes, wflip, bflip, &wpend, &bpend, &wpsqt, &bpsqt);
+        updateThreatTarget(T, self, lean_bits, net, pos, @intFromEnum(t), &cu, changes, wflip, bflip, &wpend, &bpend, &wpsqt, &bpsqt);
     }
     wpend.flush(&self.white, net.hidden);
     bpend.flush(&self.black, net.hidden);
@@ -3110,7 +5557,7 @@ pub fn evaluateThreatsIncremental(net: *const Net, acc: *const Accumulator, pos:
     // All PSQT bucket scalars are maintained incrementally (HalfKA via the change-list,
     // threats via the bitset delta) — eval picks the position's bucket: two array reads.
     const pc: usize = if (net.buckets > 1 or net.psqt_buckets > 1) @popCount(pos.occupancy()) else 0;
-    const pbkt = if (net.psqt_buckets > 1) net.bucketIndex(pc) else 0;
+    const pbkt = if (net.psqt_buckets > 1) net.bucketOf(pc) else 0;
     var psqt: i64 = net.psqtb[pbkt];
     psqt += if (stm == .white) acc.psqt_hw[pbkt] else acc.psqt_hb[pbkt];
     psqt += if (stm == .white) acc.psqt_tw[pbkt] else acc.psqt_tb[pbkt];
@@ -3130,21 +5577,49 @@ pub fn evaluateThreatsIncremental(net: *const Net, acc: *const Accumulator, pos:
 pub fn evaluateFull9Incremental(net: *const Net, acc: *const Accumulator, pos: *const position.Position, scale_percent: u16) i32 {
     const stm = pos.side_to_move;
     const pc: usize = @popCount(pos.occupancy());
-    const pbkt = if (net.psqt_buckets > 1) net.bucketIndex(pc) else 0;
-    var psqt: i64 = net.psqtb[pbkt];
-    psqt += if (stm == .white) acc.psqt_hw[pbkt] else acc.psqt_hb[pbkt];
-    psqt += if (stm == .white) acc.psqt_tw[pbkt] else acc.psqt_tb[pbkt];
-    if (stm == .white) {
-        if (evalFusedVnni(net, &acc.white, &acc.black, pc, psqt, scale_percent)) |v| return v;
-        if (evalFusedAvx2(net, &acc.white, &acc.black, pc, psqt, scale_percent)) |v| return v;
-    } else {
-        if (evalFusedVnni(net, &acc.black, &acc.white, pc, psqt, scale_percent)) |v| return v;
-        if (evalFusedAvx2(net, &acc.black, &acc.white, pc, psqt, scale_percent)) |v| return v;
+    const pbkt = if (net.psqt_buckets > 1) net.bucketOf(pc) else 0;
+    const h_sum = if (stm == .white) acc.psqt_hw[pbkt] else acc.psqt_hb[pbkt];
+    const t_vec = if (stm == .white) &acc.psqt_tw else &acc.psqt_tb;
+    const psqt: i64 = if (net.pawn_psqt_bucketed)
+        net.psqtb[pbkt] + ((h_sum + t_vec[pbkt]) << (PSQT_Q - net.psqt_q)) + t_vec[8]
+    else if (net.threat_psqt_shared)
+        net.psqtb[pbkt] + (h_sum << (PSQT_Q - net.psqt_q)) + t_vec[0]
+    else
+        net.psqtb[pbkt] + h_sum + t_vec[pbkt];
+    // Select perspective halves once via branchless cmov rather than
+    // duplicating the entire fused-kernel dispatch tree across `stm == .white`
+    // (halves `EngineState.evaluate` in L1I and removes a 50/50 branch on stm).
+    const us: *const [MAX_HIDDEN]i16 = if (stm == .white) &acc.white else &acc.black;
+    const them: *const [MAX_HIDDEN]i16 = if (stm == .white) &acc.black else &acc.white;
+    if (comptime L1_FUSED_AVX2) {
+        const bucket = net.bucketOf(pc);
+        if (net.eval_v3_fn[bucket]) |f| {
+            return f(net, bucket, us, them, psqt, scale_percent);
+        } else {
+            @branchHint(.cold);
+            return evaluateFull9FallbackCold(net, acc, stm, us, them, pc, psqt, scale_percent);
+        }
     }
+    if (evalFusedVnni(net, us, them, pc, psqt, scale_percent)) |v| return v;
     return evaluateFull9Unfused(net, acc, stm, pc, psqt, scale_percent);
 }
 
-/// The unfused ZQB9/ZQBA readout (no fused kernel for this net/ISA): kept out of
+noinline fn evaluateFull9FallbackCold(
+    net: *const Net,
+    acc: *const Accumulator,
+    stm: types.Color,
+    us: *const [MAX_HIDDEN]i16,
+    them: *const [MAX_HIDDEN]i16,
+    pc: usize,
+    psqt: i64,
+    scale_percent: u16,
+) i32 {
+    @branchHint(.cold);
+    if (evalFusedAvx2(net, us, them, pc, psqt, scale_percent)) |v| return v;
+    return evaluateFull9Unfused(net, acc, stm, pc, psqt, scale_percent);
+}
+
+/// The unfused ZQB9/ZQBA/ZQBB/ZQBC readout (no fused kernel for this net/ISA): kept out of
 /// line so its 2 KB aligned activation buffer is not part of the frame of every
 /// caller that inlines evaluateFull9Incremental (EngineState.evaluate).
 noinline fn evaluateFull9Unfused(net: *const Net, acc: *const Accumulator, stm: types.Color, pc: usize, psqt: i64, scale_percent: u16) i32 {
@@ -3152,11 +5627,11 @@ noinline fn evaluateFull9Unfused(net: *const Net, acc: *const Accumulator, stm: 
     const half = h / 2;
     var p_u8: [MAX_HIDDEN]u8 align(64) = undefined;
     if (stm == .white) {
-        fillPairwiseU8(p_u8[0..half], acc.white[0..h], net.qa);
-        fillPairwiseU8(p_u8[half..h], acc.black[0..h], net.qa);
+        fillPairwiseNet(net, p_u8[0..half], acc.white[0..h]);
+        fillPairwiseNet(net, p_u8[half..h], acc.black[0..h]);
     } else {
-        fillPairwiseU8(p_u8[0..half], acc.black[0..h], net.qa);
-        fillPairwiseU8(p_u8[half..h], acc.white[0..h], net.qa);
+        fillPairwiseNet(net, p_u8[0..half], acc.black[0..h]);
+        fillPairwiseNet(net, p_u8[half..h], acc.white[0..h]);
     }
     // ZQB9 is always a layerstack net (same body as ZQB8).
     return finishMultiActivated(net, &p_u8, pc, psqt, scale_percent);
@@ -3226,6 +5701,33 @@ const PawnRows = struct {
     add: []const bool = &.{},
 };
 
+/// Out-of-line pawn-pair delta computation and prefetching (~15% of moves touch
+/// a pawn). Kept `noinline` + cold so the ~85% non-pawn moves do not skip over
+/// ~2.9 KB of inlined `pawnpairs.rowDelta` + prefetch code inside `advanceMoveImpl`.
+noinline fn pawnRowDeltaCompute(
+    net: *const Net,
+    board: *const position.Position,
+    removed: []const pawnpairs_mod.PawnChange,
+    added: []const pawnpairs_mod.PawnChange,
+    wflip: u6,
+    bflip: u6,
+    out: *PawnRowDelta,
+) void {
+    @branchHint(.cold);
+    pawnpairs_mod.rowDelta(board.pieceBitboard(.white, .pawn), board.pieceBitboard(.black, .pawn), removed, added, wflip, bflip, &out.rows);
+    const h = net.hidden;
+    const p16: ?[*]const i16 = if (net.pawn_psqt_bucketed and net.psqtw16.len != 0)
+        net.psqtw16.ptr + net.king_buckets * INPUTS * 8
+    else
+        null;
+    inline for (0..2) |pi| {
+        for (out.rows.idx[pi][0..out.rows.n[pi]]) |i| {
+            @prefetch(net.pawn_w8.ptr + @as(usize, i) * h, .{ .rw = .read, .locality = 3, .cache = .data });
+            if (p16) |ptr| @prefetch(ptr + @as(usize, i) * 8, .{ .rw = .read, .locality = 3, .cache = .data });
+        }
+    }
+}
+
 /// Fill `out` with the pawn-pair rows the move whose piece changes are `changes`
 /// adds and removes; `board` is the POST-move position and `wflip`/`bflip` the
 /// post-move flips (only used for perspectives whose flip did not change). The
@@ -3249,11 +5751,7 @@ fn pawnRowDelta(net: *const Net, changes: []const Change, board: *const position
         }
     }
     if (nr == 0 and na == 0) return;
-    pawnpairs_mod.rowDelta(board.pieceBitboard(.white, .pawn), board.pieceBitboard(.black, .pawn), removed[0..nr], added[0..na], wflip, bflip, &out.rows);
-    const h = net.hidden;
-    for (0..2) |pi| {
-        for (out.rows.idx[pi][0..out.rows.n[pi]]) |i| @prefetch(net.pawn_w8.ptr + @as(usize, i) * h, .{ .rw = .read, .locality = 3, .cache = .data });
-    }
+    pawnRowDeltaCompute(net, board, removed[0..nr], added[0..na], wflip, bflip, out);
 }
 
 pub const FullThreatState = struct {
@@ -3317,8 +5815,9 @@ pub const FullThreatState = struct {
         advanceMoveImpl(self, net, child, parent, changes.ptr, changes.len, board, finny);
     }
 
-    /// advanceMove's body behind a kernel_cc entry.
-    fn advanceMoveImpl(self: *FullThreatState, net: *const Net, child: *Accumulator, parent: *const Accumulator, chg_ptr: [*]const Change, chg_len: usize, board: *const position.Position, finny: *FinnyTable) align(64) callconv(kernel_cc) void { // align(64): pins hot entry placement (layout stability, not call speed)
+    /// advanceMove's body behind a kernel_cc entry. `noinline` keeps its 3 KB
+    /// RowSink frame and hot threat-walk out of `ensureMaterialized`.
+    noinline fn advanceMoveImpl(self: *FullThreatState, net: *const Net, child: *Accumulator, parent: *const Accumulator, chg_ptr: [*]const Change, chg_len: usize, board: *const position.Position, finny: *FinnyTable) align(64) callconv(kernel_cc) void { // align(64): pins hot entry placement (layout stability, not call speed)
         std.debug.assert(self.depth + 1 < FT_MAX_PLY);
         const changes = chg_ptr[0..chg_len];
         const h = net.hidden;
@@ -3342,23 +5841,64 @@ pub const FullThreatState = struct {
         }
         // The move's HalfKA rows per perspective (same counts for both), gathered
         // and prefetched before the threat walk so the loads overlap it.
-        var hadd: [2][2][*]const i16 = undefined;
-        var hsub: [2][2][*]const i16 = undefined;
+        const th = net.threat_hidden;
+        const hk_i8 = net.feature_weights_i8.len != 0;
+        const split_ft = th < h;
+        var hadd8: [2][2][*]const i8 = undefined;
+        var hsub8: [2][2][*]const i8 = undefined;
+        var hwi: [4]usize = undefined;
+        var hbi: [4]usize = undefined;
         var na: usize = 0;
         var ns: usize = 0;
-        for (changes) |c| {
-            const wr = featureRow(net, .white, ctx[0], c.color, c.pt, c.sq);
-            const br = featureRow(net, .black, ctx[1], c.color, c.pt, c.sq);
-            if (!tflip[0] and !cross[0]) @prefetch(wr.ptr, .{ .rw = .read, .locality = 3, .cache = .data });
-            if (!tflip[1] and !cross[1]) @prefetch(br.ptr, .{ .rw = .read, .locality = 3, .cache = .data });
-            if (c.add) {
-                hadd[0][na] = wr.ptr;
-                hadd[1][na] = br.ptr;
-                na += 1;
-            } else {
-                hsub[0][ns] = wr.ptr;
-                hsub[1][ns] = br.ptr;
-                ns += 1;
+        std.debug.assert(changes.len <= 4);
+        if (hk_i8) {
+            const rows8 = net.feature_weights_i8.ptr;
+            const stride8 = net.halfka_row_stride;
+            for (changes, 0..) |c, ci| {
+                const wi = halfkaIndex(.white, ctx[0], c.color, c.pt, c.sq);
+                const bi = halfkaIndex(.black, ctx[1], c.color, c.pt, c.sq);
+                hwi[ci] = wi;
+                hbi[ci] = bi;
+                const wr = rows8 + wi * stride8;
+                const br = rows8 + bi * stride8;
+                if (c.add) {
+                    hadd8[0][na] = wr;
+                    hadd8[1][na] = br;
+                    na += 1;
+                } else {
+                    hsub8[0][ns] = wr;
+                    hsub8[1][ns] = br;
+                    ns += 1;
+                }
+            }
+        } else {
+            @branchHint(.cold);
+            gatherHalfkaI16Cold(ctx, changes, &hwi, &hbi, &na, &ns);
+        }
+        // Prefetch HalfKA Tile-0 heads outside `for (changes)` so LLVM does not
+        // unswitch `for (changes)` across `tflip`/`cross`/`th < h` (saves ~3.5 KB
+        // of duplicated `halfkaIndex`+prefetch code). `na` and `ns` are always 1 or 2.
+        std.debug.assert(na >= 1 and ns >= 1);
+        if (hk_i8 and split_ft) {
+            inline for (0..2) |pi| {
+                if (!tflip[pi] and !cross[pi]) {
+                    prefetchHalfkaSplitHeadI8(hadd8[pi][0], th);
+                    prefetchHalfkaSplitHeadI8(hsub8[pi][0], th);
+                    if (na > 1) prefetchHalfkaSplitHeadI8(hadd8[pi][1], th);
+                    if (ns > 1) prefetchHalfkaSplitHeadI8(hsub8[pi][1], th);
+                }
+            }
+        } else {
+            @branchHint(.cold);
+            prefetchHalfkaLegacyCold(net, hk_i8, split_ft, th, h, tflip, cross, changes, &hwi, &hbi, &hadd8, &hsub8, na, ns);
+        }
+        // Prefetch packed HalfKA PSQT rows (random 16B lookups into 300KB table)
+        // outside the feature loop so LLVM doesn't unswitch/duplicate halfkaIndex.
+        if (net.psqtw16.len != 0) {
+            const p16 = net.psqtw16.ptr;
+            for (0..changes.len) |ci| {
+                @prefetch(p16 + hwi[ci] * 8, .{ .rw = .read, .locality = 3, .cache = .data });
+                @prefetch(p16 + hbi[ci] * 8, .{ .rw = .read, .locality = 3, .cache = .data });
             }
         }
         var sqbuf: [4]fullthreats_mod.SquareChange = undefined;
@@ -3371,8 +5911,17 @@ pub const FullThreatState = struct {
 
         var sink: RowSink = undefined;
         sink.rows = net.threat_w8.ptr;
-        sink.h = h;
-        sink.psqt = net.psqtw.ptr + net.king_buckets * INPUTS;
+        sink.h = th;
+        if (net.threat_psqt_shared) {
+            sink.psqt_bytes = @ptrCast(net.psqtw.ptr);
+            sink.psqt_stride = @sizeOf(i32);
+        } else if (net.psqtw16.len != 0) {
+            sink.psqt_bytes = @ptrCast(net.psqtw16.ptr + net.king_buckets * INPUTS * 8);
+            sink.psqt_stride = 8 * @sizeOf(i16);
+        } else {
+            sink.psqt_bytes = @ptrCast(net.psqtw.ptr + net.king_buckets * INPUTS * pb);
+            sink.psqt_stride = pb * @sizeOf(i32);
+        }
         sink.wdst = &child.white;
         sink.bdst = &child.black;
         sink.wpend.initEmpty();
@@ -3381,128 +5930,711 @@ pub const FullThreatState = struct {
         // materializes a child half early — see pushAddFrom/pushSubFrom.
         sink.wsrc = &parent.white;
         sink.bsrc = &parent.black;
-        sink.nq = 0;
-        // Two changed squares (all but en passant and castling): the slot-space walk.
+        // Two changed squares (all but en passant and castling): specialized
+        // ordered slot-space walk with unchecked sink appends (<= 46 < 48),
+        // eliminating all mid-walk flushInto calls and ClassBoard/RayFocus YMM spills.
         if (comptime fullthreats_mod.has_avx2) {
-            if (nsq == 2) fullthreats_mod.emitMoveDeltaRay2(board, sqbuf[0..2], &sink) else fullthreats_mod.emitMoveDelta(board, sqbuf[0..nsq], &sink);
-        } else fullthreats_mod.emitMoveDelta(board, sqbuf[0..nsq], &sink);
+            if (nsq == 2 and ((sqbuf[0].new == .none and sqbuf[1].new != .none) or (sqbuf[1].new == .none and sqbuf[0].new != .none))) {
+                const from_i: usize = @intFromBool(sqbuf[0].new != .none);
+                const ray2_sink = Ray2Sink{ .inner = &sink };
+                fullthreats_mod.emitMoveDeltaRay2Ordered(board, sqbuf[from_i], sqbuf[1 - from_i], ray2_sink);
+                sink.nqa = sink.wpend.na;
+                sink.nqs = sink.wpend.ns;
+            } else {
+                sink.nqa = 0;
+                sink.nqs = 0;
+                emitMoveDeltaCold(board, &sqbuf, nsq, &sink);
+            }
+        } else {
+            sink.nqa = 0;
+            sink.nqs = 0;
+            fullthreats_mod.emitMoveDelta(board, sqbuf[0..nsq], &sink);
+        }
         var wpsqt: [MAX_BUCKETS]i64 = undefined;
         var bpsqt: [MAX_BUCKETS]i64 = undefined;
         sink.sumPsqt(net, &wpsqt, &bpsqt);
+
+        // Consume prefetched HalfKA `psqtw16` and ZQBC pawn-pair `psqtw16` rows
+        // right after the threat walk — while still L1D-hot and BEFORE
+        // `CombinedFlush` streams ~45 KB of threat rows through L1D.
+        // Rebuilt perspectives (`cross` / `tflip`) overwrite their outputs below.
+        if (pb == 8 and net.psqtw16.len != 0) {
+            var dw32: @Vector(8, i32) = @splat(0);
+            var db32: @Vector(8, i32) = @splat(0);
+            const p16 = net.psqtw16.ptr;
+            for (changes, 0..) |c, ci| {
+                const dw: @Vector(8, i32) = @as(@Vector(8, i16), (p16 + hwi[ci] * 8)[0..8].*);
+                const db: @Vector(8, i32) = @as(@Vector(8, i16), (p16 + hbi[ci] * 8)[0..8].*);
+                if (c.add) {
+                    dw32 += dw;
+                    db32 += db;
+                } else {
+                    dw32 -= dw;
+                    db32 -= db;
+                }
+            }
+            child.psqt_hw[0..8].* = @as(@Vector(8, i64), parent.psqt_hw[0..8].*) + @as(@Vector(8, i64), dw32);
+            child.psqt_hb[0..8].* = @as(@Vector(8, i64), parent.psqt_hb[0..8].*) + @as(@Vector(8, i64), db32);
+        } else {
+            @branchHint(.cold);
+            updateHalfkaPsqtCold(net, child, parent, changes, &hwi, &hbi);
+        }
+
+        const hybrid_pp_p16 = net.pawn_psqt_bucketed and net.psqtw16.len != 0;
+        if (hybrid_pp_p16) {
+            const pp16 = net.psqtw16.ptr + net.king_buckets * INPUTS * 8;
+            inline for (0..2) |pi| {
+                const tpsqt = if (pi == 0) &child.psqt_tw else &child.psqt_tb;
+                const ppsqt = if (pi == 0) &parent.psqt_tw else &parent.psqt_tb;
+                const spsqt = if (pi == 0) &wpsqt else &bpsqt;
+                tpsqt[8] = ppsqt[8] + spsqt[8];
+                if (pd.rows.n[pi] == 0) {
+                    tpsqt[0..8].* = ppsqt[0..8].*;
+                } else {
+                    var d32: @Vector(8, i32) = @splat(0);
+                    const rows = pd.slice(pi);
+                    for (rows.idx, rows.add) |p, add| {
+                        const neg: @Vector(8, i32) = @splat(@as(i32, @intFromBool(add)) - 1);
+                        const v: @Vector(8, i32) = @as(@Vector(8, i16), (pp16 + @as(usize, p) * 8)[0..8].*);
+                        d32 += (v ^ neg) - neg;
+                    }
+                    tpsqt[0..8].* = @as(@Vector(8, i64), ppsqt[0..8].*) + @as(@Vector(8, i64), d32);
+                }
+            }
+        }
 
         var mover_h: ?*const [MAX_BUCKETS]i64 = null;
         inline for (0..2) |pi| {
             const persp: types.Color = @enumFromInt(pi);
             const half = if (pi == 0) &child.white else &child.black;
+            const parent_half = if (pi == 0) &parent.white else &parent.black;
             const pend = if (pi == 0) &sink.wpend else &sink.bpend;
             const src = if (pi == 0) &sink.wsrc else &sink.bsrc;
             const tpsqt = if (pi == 0) &child.psqt_tw else &child.psqt_tb;
             const ppsqt = if (pi == 0) &parent.psqt_tw else &parent.psqt_tb;
             const spsqt = if (pi == 0) &wpsqt else &bpsqt;
             if (tflip[pi]) {
-                // HalfKA: the new frame's finny entry, synced to the child's pieces
-                // in place; threats + pawn pairs: the flip slot for the new mirror,
-                // diffed against a fresh enumeration; the child half is their sum.
-                var pq: PendingThreatRowsT(i16) = undefined;
-                pq.initEmpty();
-                const entry = finnySync(finny, net, persp, ctx[pi], &board.mailbox, &pq);
-                pq.flush(&entry.acc, h);
-                self.rebuildFromSlot(net, persp, child, if (pi == 0) new_flips.w else new_flips.b, board, &entry.acc);
-                mover_h = &entry.psqt_h;
+                @branchHint(.cold);
+                mover_h = self.advanceTflip(net, persp, child, ctx[pi], if (pi == 0) new_flips.w else new_flips.b, board, finny);
             } else {
-                if (pb == 1) tpsqt[0] = ppsqt[0] else tpsqt.* = ppsqt.*;
-                // ZQBA: the move's pawn-pair rows join the same batch.
-                if (pd.rows.n[pi] != 0) pushPawnRows(net, pend, half, src, h, pd.slice(pi), spsqt);
-                for (0..pb) |b| tpsqt[b] += spsqt[b];
-                if (cross[pi]) {
-                    // The parent's mailbox: the child's with the change list
-                    // undone (added pieces lifted first, then the removed ones
-                    // put back, which also restores a captured piece).
-                    var mail_parent = board.mailbox;
-                    for (changes) |c| {
-                        if (c.add) mail_parent[c.sq] = .none;
-                    }
-                    for (changes) |c| {
-                        if (!c.add) mail_parent[c.sq] = piece.Piece.make(c.color, c.pt);
-                    }
-                    var qa: PendingThreatRowsT(i16) = undefined;
-                    var qb: PendingThreatRowsT(i16) = undefined;
-                    qa.initEmpty();
-                    qb.initEmpty();
-                    const fa = finnySync(finny, net, persp, pre_ctx, &mail_parent, &qa);
-                    const fb = finnySync(finny, net, persp, ctx[pi], &board.mailbox, &qb);
-                    crossFlush(pend, half, src.*, h, &fa.acc, &qa, &fb.acc, &qb);
-                    mover_h = &fb.psqt_h;
-                } else {
-                    switch (na) {
-                        inline 1, 2 => |cna| switch (ns) {
-                            inline 1, 2 => |cns| CombinedFlush(cna, cns).run(pend, half, src.*, h, &hadd[pi], &hsub[pi]),
+                if (!hybrid_pp_p16) {
+                    @branchHint(.cold);
+                    updateThreatPsqtLegacyCold(net, tpsqt, ppsqt, spsqt, pd.slice(pi));
+                }
+                if (split_ft and hk_i8) {
+                    // ZQBC split-width FT + i8 HalfKA: Block A [0..th) gets
+                    // HalfKA + Threats + Pawn_A; Block B [th..h) gets HalfKA +
+                    // Pawn_B ONLY (zero threat loads or adds).
+                    var src_a: [*]const i16 = src.*;
+                    if (pd.rows.n[pi] != 0) pushPawnRowsSlice(net, pend, half, &src_a, th, 0, pd.slice(pi));
+                    if (cross[pi]) {
+                        @branchHint(.cold);
+                        mover_h = advanceCrossSplit(net, persp, pend, half, src_a, parent_half, th, h, changes, pd.slice(pi), pre_ctx, ctx[pi], board, finny);
+                    } else {
+                        const ovf = net.halfka_out_packed.ptr;
+                        switch (na) {
+                            inline 1, 2 => |cna| switch (ns) {
+                                inline 1, 2 => |cns| {
+                                    CombinedFlushT(i8, cna, cns).run(pend, half, src_a, th, &hadd8[pi], &hsub8[pi]);
+                                    if (pd.rows.n[pi] == 0) {
+                                        FlushHalfkaOnlyT(i8, cna, cns).run(half, parent_half, th, h, &hadd8[pi], &hsub8[pi], ovf);
+                                    } else {
+                                        flushBlockBPawnT(i8, cna, cns, net, half, parent_half, th, h, &hadd8[pi], &hsub8[pi], pd.slice(pi));
+                                    }
+                                },
+                                else => unreachable,
+                            },
                             else => unreachable,
-                        },
-                        else => unreachable,
+                        }
+                    }
+                } else {
+                    @branchHint(.cold);
+                    if (flushPerspLegacyCold(
+                        net,
+                        persp,
+                        hk_i8,
+                        th,
+                        h,
+                        cross[pi],
+                        pend,
+                        half,
+                        src,
+                        parent_half,
+                        changes,
+                        pd.slice(pi),
+                        pre_ctx,
+                        ctx[pi],
+                        board,
+                        finny,
+                        if (pi == 0) &hwi else &hbi,
+                        &hadd8[pi],
+                        &hsub8[pi],
+                        na,
+                        ns,
+                    )) |mh| {
+                        mover_h = mh;
                     }
                 }
             }
         }
 
-        // HalfKA PSQT head: parent sums + the change list's delta (post-move
-        // frames); a rebuilt mover perspective takes its finny entry's sum
-        // instead (over exactly the child's pieces in the new frame).
-        if (pb == 1) {
-            child.psqt_hw[0] = parent.psqt_hw[0];
-            child.psqt_hb[0] = parent.psqt_hb[0];
-        } else {
-            child.psqt_hw = parent.psqt_hw;
-            child.psqt_hb = parent.psqt_hb;
-        }
-        var hw_delta: [MAX_BUCKETS]i64 = undefined;
-        var hb_delta: [MAX_BUCKETS]i64 = undefined;
-        if (pb == 1) {
-            hw_delta[0] = 0;
-            hb_delta[0] = 0;
-        } else {
-            @memset(&hw_delta, 0);
-            @memset(&hb_delta, 0);
-        }
-        for (changes) |c| {
-            const wi = halfkaIndex(.white, ctx[0], c.color, c.pt, c.sq);
-            const bi = halfkaIndex(.black, ctx[1], c.color, c.pt, c.sq);
-            if (c.add) {
-                addPsqtVecRaw(&hw_delta, net, wi, true);
-                addPsqtVecRaw(&hb_delta, net, bi, true);
-            } else {
-                addPsqtVecRaw(&hw_delta, net, wi, false);
-                addPsqtVecRaw(&hb_delta, net, bi, false);
-            }
-        }
-        for (0..pb) |b| {
-            child.psqt_hw[b] += hw_delta[b];
-            child.psqt_hb[b] += hb_delta[b];
-        }
         if (mover_h) |mh| {
             if (tflip[0] or cross[0]) child.psqt_hw = mh.* else child.psqt_hb = mh.*;
         }
         self.depth += 1;
     }
 
+    inline fn prefetchHalfkaHeadI8(row: [*]const i8) void {
+        const hk_t0_pairs = (8 * VEC16) / 128;
+        inline for (0..hk_t0_pairs) |l| @prefetch(row + 128 * l, .{ .rw = .read, .locality = 3, .cache = .data });
+    }
+
+    inline fn prefetchHalfkaSplitHeadI8(row: [*]const i8, th: usize) void {
+        prefetchHalfkaHeadI8(row);
+        @prefetch(row + th, .{ .rw = .read, .locality = 3, .cache = .data });
+        @prefetch(row + th + 128, .{ .rw = .read, .locality = 3, .cache = .data });
+    }
+
+    /// Prefetch Tile 0 of one HalfKA row: 2x 128B pairs (256B) on AVX2, 4x 128B
+    /// pairs (512B) on AVX-512, matching `CombinedFlush`'s `U = 8` Tile 0 width.
+    inline fn prefetchHalfkaHead(row: [*]const i16) void {
+        const hk_t0_pairs = (8 * VEC16) / 64;
+        inline for (0..hk_t0_pairs) |l| @prefetch(row + 64 * l, .{ .rw = .read, .locality = 3, .cache = .data });
+    }
+
+    inline fn prefetchHalfkaSplitHead(row: [*]const i16, th: usize) void {
+        prefetchHalfkaHead(row);
+        @prefetch(row + th, .{ .rw = .read, .locality = 3, .cache = .data });
+        @prefetch(row + th + 64, .{ .rw = .read, .locality = 3, .cache = .data });
+    }
+
+    /// Cold threat+pawn PSQT fallback for legacy nets without `hybrid_pp_p16`
+    /// (`pawn_psqt_bucketed and psqtw16.len != 0`). Out-of-line so `advanceMoveImpl`
+    /// does not inline two copies (white/black) of the legacy 4-way `tpb` dispatch.
+    noinline fn updateThreatPsqtLegacyCold(
+        net: *const Net,
+        tpsqt: *[MAX_BUCKETS]i64,
+        ppsqt: *const [MAX_BUCKETS]i64,
+        spsqt: *[MAX_BUCKETS]i64,
+        pawn: PawnRows,
+    ) void {
+        @branchHint(.cold);
+        const pb = net.psqt_buckets;
+        const tpb: usize = if (net.pawn_psqt_bucketed) 9 else if (net.threat_psqt_shared) 1 else pb;
+        if (tpb == 1) {
+            tpsqt[0] = ppsqt[0];
+        } else if (tpb == 8) {
+            tpsqt[0..8].* = ppsqt[0..8].*;
+        } else if (tpb == 9) {
+            tpsqt[0..8].* = ppsqt[0..8].*;
+            tpsqt[8] = ppsqt[8] + spsqt[8];
+        } else {
+            tpsqt.* = ppsqt.*;
+        }
+        if (pawn.idx.len != 0) addPawnPsqtLegacy(if (tpb == 9) tpsqt else spsqt, net, pawn);
+        if (tpb == 1) {
+            tpsqt[0] += spsqt[0];
+        } else if (tpb == 8) {
+            tpsqt[0..8].* = @as(@Vector(8, i64), tpsqt[0..8].*) + @as(@Vector(8, i64), spsqt[0..8].*);
+        } else if (tpb != 9) {
+            for (0..tpb) |b| tpsqt[b] += spsqt[b];
+        }
+    }
+
+    /// Cold HalfKA gather for legacy i16 HalfKA nets (`!hk_i8`). Kept out-of-line
+    /// so `advanceMoveImpl` stays compact on ZQBC v3 i8-HalfKA nets.
+    noinline fn gatherHalfkaI16Cold(
+        ctx: [2]PerspCtx,
+        changes: []const Change,
+        hwi: *[4]usize,
+        hbi: *[4]usize,
+        na: *usize,
+        ns: *usize,
+    ) void {
+        @branchHint(.cold);
+        for (changes, 0..) |c, ci| {
+            hwi[ci] = halfkaIndex(.white, ctx[0], c.color, c.pt, c.sq);
+            hbi[ci] = halfkaIndex(.black, ctx[1], c.color, c.pt, c.sq);
+            if (c.add) {
+                na.* += 1;
+            } else {
+                ns.* += 1;
+            }
+        }
+    }
+
+    /// Cold HalfKA prefetch fallback for legacy non-split (`th == h`) or i16
+    /// (`!hk_i8`) nets. Preserves exact prefetch patterns out-of-line.
+    noinline fn prefetchHalfkaLegacyCold(
+        net: *const Net,
+        hk_i8: bool,
+        split_ft: bool,
+        th: usize,
+        h: usize,
+        tflip: [2]bool,
+        cross: [2]bool,
+        changes: []const Change,
+        hwi: *const [4]usize,
+        hbi: *const [4]usize,
+        hadd8: *const [2][2][*]const i8,
+        hsub8: *const [2][2][*]const i8,
+        na: usize,
+        ns: usize,
+    ) void {
+        @branchHint(.cold);
+        if (hk_i8) {
+            inline for (0..2) |pi| {
+                if (!tflip[pi] and !cross[pi]) {
+                    prefetchHalfkaHeadI8(hadd8[pi][0]);
+                    prefetchHalfkaHeadI8(hsub8[pi][0]);
+                    if (na > 1) prefetchHalfkaHeadI8(hadd8[pi][1]);
+                    if (ns > 1) prefetchHalfkaHeadI8(hsub8[pi][1]);
+                }
+            }
+            return;
+        }
+        var hadd: [2][2][*]const i16 = undefined;
+        var hsub: [2][2][*]const i16 = undefined;
+        var a: usize = 0;
+        var s: usize = 0;
+        for (changes, 0..) |c, ci| {
+            const wr = net.feature_weights.ptr + hwi[ci] * h;
+            const br = net.feature_weights.ptr + hbi[ci] * h;
+            if (c.add) {
+                hadd[0][a] = wr;
+                hadd[1][a] = br;
+                a += 1;
+            } else {
+                hsub[0][s] = wr;
+                hsub[1][s] = br;
+                s += 1;
+            }
+        }
+        inline for (0..2) |pi| {
+            if (!tflip[pi] and !cross[pi]) {
+                if (split_ft) {
+                    prefetchHalfkaSplitHead(hadd[pi][0], th);
+                    prefetchHalfkaSplitHead(hsub[pi][0], th);
+                    if (na > 1) prefetchHalfkaSplitHead(hadd[pi][1], th);
+                    if (ns > 1) prefetchHalfkaSplitHead(hsub[pi][1], th);
+                } else {
+                    prefetchHalfkaHead(hadd[pi][0]);
+                    prefetchHalfkaHead(hsub[pi][0]);
+                    if (na > 1) prefetchHalfkaHead(hadd[pi][1]);
+                    if (ns > 1) prefetchHalfkaHead(hsub[pi][1]);
+                }
+            }
+        }
+    }
+
+    /// Cold perspective flush for legacy non-split (`th == h`) or i16-HalfKA
+    /// (`!hk_i8`) nets. Out-of-line so `advanceMoveImpl` does not inline two copies
+    /// of ZQBA/ZQBB and i16 HalfKA flushes alongside the hot ZQBC v3 i8 split path.
+    noinline fn flushPerspLegacyCold(
+        net: *const Net,
+        persp: types.Color,
+        hk_i8: bool,
+        th: usize,
+        h: usize,
+        is_cross: bool,
+        pend: *PendingThreatRowsT(i8),
+        half: *[MAX_HIDDEN]i16,
+        src: **const [MAX_HIDDEN]i16,
+        parent_half: *const [MAX_HIDDEN]i16,
+        changes: []const Change,
+        pawn: PawnRows,
+        pre_ctx: PerspCtx,
+        cur_ctx: PerspCtx,
+        board: *const position.Position,
+        finny: *FinnyTable,
+        hi: *const [4]usize,
+        hadd8_p: *const [2][*]const i8,
+        hsub8_p: *const [2][*]const i8,
+        na: usize,
+        ns: usize,
+    ) ?*const [MAX_BUCKETS]i64 {
+        @branchHint(.cold);
+        var hadd_p: [2][*]const i16 = undefined;
+        var hsub_p: [2][*]const i16 = undefined;
+        if (!hk_i8) {
+            var a: usize = 0;
+            var s: usize = 0;
+            for (changes, 0..) |c, ci| {
+                const r = net.feature_weights.ptr + hi[ci] * h;
+                if (c.add) {
+                    hadd_p[a] = r;
+                    a += 1;
+                } else {
+                    hsub_p[s] = r;
+                    s += 1;
+                }
+            }
+        }
+        if (th == h) {
+            // ZQBA/ZQBB: the move's pawn-pair rows join the same batch.
+            if (pawn.idx.len != 0) pushPawnRows(net, pend, half, src, h, pawn);
+            if (is_cross) {
+                return if (persp == .white)
+                    advanceCross(net, .white, pend, half, src.*, h, changes, pre_ctx, cur_ctx, board, finny)
+                else
+                    advanceCross(net, .black, pend, half, src.*, h, changes, pre_ctx, cur_ctx, board, finny);
+            } else if (hk_i8) {
+                const ovf = net.halfka_out_packed.ptr;
+                switch (na) {
+                    inline 1, 2 => |cna| switch (ns) {
+                        inline 1, 2 => |cns| {
+                            CombinedFlushT(i8, cna, cns).run(pend, half, src.*, h, hadd8_p, hsub8_p);
+                            inline for (0..cna) |k| applyHalfkaOutliersTail(half, hadd8_p[k], h, ovf, true);
+                            inline for (0..cns) |k| applyHalfkaOutliersTail(half, hsub8_p[k], h, ovf, false);
+                        },
+                        else => unreachable,
+                    },
+                    else => unreachable,
+                }
+            } else {
+                switch (na) {
+                    inline 1, 2 => |cna| switch (ns) {
+                        inline 1, 2 => |cns| CombinedFlush(cna, cns).run(pend, half, src.*, h, &hadd_p, &hsub_p),
+                        else => unreachable,
+                    },
+                    else => unreachable,
+                }
+            }
+        } else {
+            // ZQBC split-width FT with legacy i16 HalfKA (`!hk_i8`).
+            var src_a: [*]const i16 = src.*;
+            if (pawn.idx.len != 0) pushPawnRowsSlice(net, pend, half, &src_a, th, 0, pawn);
+            if (is_cross) {
+                return if (persp == .white)
+                    advanceCrossSplit(net, .white, pend, half, src_a, parent_half, th, h, changes, pawn, pre_ctx, cur_ctx, board, finny)
+                else
+                    advanceCrossSplit(net, .black, pend, half, src_a, parent_half, th, h, changes, pawn, pre_ctx, cur_ctx, board, finny);
+            } else {
+                switch (na) {
+                    inline 1, 2 => |cna| switch (ns) {
+                        inline 1, 2 => |cns| {
+                            CombinedFlush(cna, cns).run(pend, half, src_a, th, &hadd_p, &hsub_p);
+                            if (pawn.idx.len == 0) {
+                                FlushHalfkaOnly(cna, cns).run(half, parent_half, th, h, &hadd_p, &hsub_p, 0);
+                            } else {
+                                flushBlockBPawnT(i16, cna, cns, net, half, parent_half, th, h, &hadd_p, &hsub_p, pawn);
+                            }
+                        },
+                        else => unreachable,
+                    },
+                    else => unreachable,
+                }
+            }
+        }
+        return null;
+    }
+
+    /// Cold HalfKA PSQT fallback for nets other than packed `pb == 8` (`psqtw16`),
+    /// including `pb == 1`. Out-of-line to keep `advanceMoveImpl` compact.
+    noinline fn updateHalfkaPsqtCold(
+        net: *const Net,
+        child: *Accumulator,
+        parent: *const Accumulator,
+        changes: []const Change,
+        hwi: *const [4]usize,
+        hbi: *const [4]usize,
+    ) void {
+        @branchHint(.cold);
+        const pb = net.psqt_buckets;
+        if (pb == 1) {
+            var sw = parent.psqt_hw[0];
+            var sb = parent.psqt_hb[0];
+            for (changes, 0..) |c, ci| {
+                const wv: i64 = net.psqtw[hwi[ci]];
+                const bv: i64 = net.psqtw[hbi[ci]];
+                if (c.add) {
+                    sw += wv;
+                    sb += bv;
+                } else {
+                    sw -= wv;
+                    sb -= bv;
+                }
+            }
+            child.psqt_hw[0] = sw;
+            child.psqt_hb[0] = sb;
+            return;
+        }
+        if (pb == 8) {
+            child.psqt_hw[0..8].* = parent.psqt_hw[0..8].*;
+            child.psqt_hb[0..8].* = parent.psqt_hb[0..8].*;
+        } else {
+            child.psqt_hw = parent.psqt_hw;
+            child.psqt_hb = parent.psqt_hb;
+        }
+        var hw_delta: [MAX_BUCKETS]i64 = [_]i64{0} ** MAX_BUCKETS;
+        var hb_delta: [MAX_BUCKETS]i64 = [_]i64{0} ** MAX_BUCKETS;
+        for (changes, 0..) |c, ci| {
+            if (c.add) {
+                addPsqtVecRaw(&hw_delta, net, hwi[ci], true);
+                addPsqtVecRaw(&hb_delta, net, hbi[ci], true);
+            } else {
+                addPsqtVecRaw(&hw_delta, net, hwi[ci], false);
+                addPsqtVecRaw(&hb_delta, net, hbi[ci], false);
+            }
+        }
+        if (pb == 8) {
+            child.psqt_hw[0..8].* = @as(@Vector(8, i64), child.psqt_hw[0..8].*) + @as(@Vector(8, i64), hw_delta[0..8].*);
+            child.psqt_hb[0..8].* = @as(@Vector(8, i64), child.psqt_hb[0..8].*) + @as(@Vector(8, i64), hb_delta[0..8].*);
+        } else {
+            for (0..pb) |b| {
+                child.psqt_hw[b] += hw_delta[b];
+                child.psqt_hb[b] += hb_delta[b];
+            }
+        }
+    }
+
+    /// Cold direct-delta walk for moves touching != 2 squares (castling, en passant).
+    /// Kept out-of-line so `advanceMoveImpl` does not pay the scalar walk's I-cache
+    /// footprint on the >99% 2-square moves.
+    noinline fn emitMoveDeltaCold(board: *const position.Position, sqbuf: *const [4]fullthreats_mod.SquareChange, nsq: usize, sink: *RowSink) void {
+        @branchHint(.cold);
+        fullthreats_mod.emitMoveDelta(board, sqbuf[0..nsq], sink);
+    }
+
+    noinline fn advanceTflip(
+        self: *FullThreatState,
+        net: *const Net,
+        comptime persp: types.Color,
+        child: *Accumulator,
+        ctx_p: PerspCtx,
+        flip: u6,
+        board: *const position.Position,
+        finny: *FinnyTable,
+    ) *const [MAX_BUCKETS]i64 {
+        @branchHint(.cold);
+        if (net.feature_weights_i8.len != 0) {
+            var pq8: PendingThreatRowsT(i8) = undefined;
+            pq8.initEmpty();
+            const entry = finnySyncI8(finny, net, persp, ctx_p, &board.mailbox, &pq8);
+            const pq_na = pq8.na;
+            const pq_ns = pq8.ns;
+            self.rebuildFromSlotT(i8, net, persp, child, flip, board, &entry.acc, &pq8);
+            const child_half: [*]i16 = if (persp == .white) &child.white else &child.black;
+            const ovf = net.halfka_out_packed.ptr;
+            const h = net.hidden;
+            for (pq8.adds[0..pq_na]) |row| applyHalfkaOutliersPairTail(&entry.acc, true, child_half, true, row, h, ovf);
+            for (pq8.subs[0..pq_ns]) |row| applyHalfkaOutliersPairTail(&entry.acc, false, child_half, false, row, h, ovf);
+            return &entry.psqt_h;
+        }
+        var pq: PendingThreatRowsT(i16) = undefined;
+        pq.initEmpty();
+        const entry = finnySync(finny, net, persp, ctx_p, &board.mailbox, &pq);
+        self.rebuildFromSlotT(i16, net, persp, child, flip, board, &entry.acc, &pq);
+        return &entry.psqt_h;
+    }
+
+    noinline fn advanceCross(
+        net: *const Net,
+        comptime persp: types.Color,
+        pend: *PendingThreatRowsT(i8),
+        half: *[MAX_HIDDEN]i16,
+        src: *const [MAX_HIDDEN]i16,
+        h: usize,
+        changes: []const Change,
+        pre_ctx: PerspCtx,
+        ctx_p: PerspCtx,
+        board: *const position.Position,
+        finny: *FinnyTable,
+    ) *const [MAX_BUCKETS]i64 {
+        var mail_parent = board.mailbox;
+        for (changes) |c| {
+            if (c.add) mail_parent[c.sq] = .none;
+        }
+        for (changes) |c| {
+            if (!c.add) mail_parent[c.sq] = piece.Piece.make(c.color, c.pt);
+        }
+        if (net.feature_weights_i8.len != 0) {
+            var qa8: PendingThreatRowsT(i8) = undefined;
+            var qb8: PendingThreatRowsT(i8) = undefined;
+            qa8.initEmpty();
+            qb8.initEmpty();
+            const fa = finnySyncI8(finny, net, persp, pre_ctx, &mail_parent, &qa8);
+            const fb = finnySyncI8(finny, net, persp, ctx_p, &board.mailbox, &qb8);
+            const qa_na = qa8.na;
+            const qa_ns = qa8.ns;
+            const qb_na = qb8.na;
+            const qb_ns = qb8.ns;
+            crossFlushT(i8, pend, half, src, h, &fa.acc, &qa8, &fb.acc, &qb8);
+            const ovf = net.halfka_out_packed.ptr;
+            for (qa8.adds[0..qa_na]) |row| applyHalfkaOutliersPairTail(&fa.acc, true, half, false, row, h, ovf);
+            for (qa8.subs[0..qa_ns]) |row| applyHalfkaOutliersPairTail(&fa.acc, false, half, true, row, h, ovf);
+            for (qb8.adds[0..qb_na]) |row| applyHalfkaOutliersPairTail(&fb.acc, true, half, true, row, h, ovf);
+            for (qb8.subs[0..qb_ns]) |row| applyHalfkaOutliersPairTail(&fb.acc, false, half, false, row, h, ovf);
+            return &fb.psqt_h;
+        }
+        var qa: PendingThreatRowsT(i16) = undefined;
+        var qb: PendingThreatRowsT(i16) = undefined;
+        qa.initEmpty();
+        qb.initEmpty();
+        const fa = finnySync(finny, net, persp, pre_ctx, &mail_parent, &qa);
+        const fb = finnySync(finny, net, persp, ctx_p, &board.mailbox, &qb);
+        crossFlush(pend, half, src, h, &fa.acc, &qa, &fb.acc, &qb);
+        return &fb.psqt_h;
+    }
+
+    noinline fn flushBlockBPawnT(
+        comptime HK: type,
+        comptime na: usize,
+        comptime ns: usize,
+        net: *const Net,
+        half: *[MAX_HIDDEN]i16,
+        parent_half: *const [MAX_HIDDEN]i16,
+        th: usize,
+        h: usize,
+        hadd_a: *const [2][*]const HK,
+        hsub_a: *const [2][*]const HK,
+        pawn: PawnRows,
+    ) void {
+        @branchHint(.cold);
+        const dst_b: [*]i16 = @as([*]i16, half) + th;
+        var src_b: [*]const i16 = @as([*]const i16, parent_half) + th;
+        const len_b = h - th;
+        var hadd_b: [2][*]const HK = undefined;
+        var hsub_b: [2][*]const HK = undefined;
+        inline for (0..na) |k| {
+            hadd_b[k] = hadd_a[k] + th;
+            if (comptime HK == i8) @prefetch(hadd_a[k] + h, .{ .rw = .read, .locality = 3, .cache = .data });
+        }
+        inline for (0..ns) |k| {
+            hsub_b[k] = hsub_a[k] + th;
+            if (comptime HK == i8) @prefetch(hsub_a[k] + h, .{ .rw = .read, .locality = 3, .cache = .data });
+        }
+        var ppend: PendingThreatRowsT(i8) = undefined;
+        ppend.initEmpty();
+        pushPawnRowsSlice(net, &ppend, dst_b, &src_b, len_b, th, pawn);
+        CombinedFlushT(HK, na, ns).run(&ppend, dst_b, src_b, len_b, &hadd_b, &hsub_b);
+        if (comptime HK == i8) {
+            const ovf = net.halfka_out_packed.ptr;
+            inline for (0..na) |k| applyHalfkaOutliersAll15(half, hadd_a[k], h, ovf, true);
+            inline for (0..ns) |k| applyHalfkaOutliersAll15(half, hsub_a[k], h, ovf, false);
+        }
+    }
+
+    noinline fn advanceCrossSplit(
+        net: *const Net,
+        comptime persp: types.Color,
+        pend: *PendingThreatRowsT(i8),
+        half: *[MAX_HIDDEN]i16,
+        src_a: [*]const i16,
+        parent_half: *const [MAX_HIDDEN]i16,
+        th: usize,
+        h: usize,
+        changes: []const Change,
+        pawn: PawnRows,
+        pre_ctx: PerspCtx,
+        ctx_p: PerspCtx,
+        board: *const position.Position,
+        finny: *FinnyTable,
+    ) *const [MAX_BUCKETS]i64 {
+        @branchHint(.cold);
+        var mail_parent = board.mailbox;
+        for (changes) |c| {
+            if (c.add) mail_parent[c.sq] = .none;
+        }
+        for (changes) |c| {
+            if (!c.add) mail_parent[c.sq] = piece.Piece.make(c.color, c.pt);
+        }
+        if (net.feature_weights_i8.len != 0) {
+            var qa8: PendingThreatRowsT(i8) = undefined;
+            var qb8: PendingThreatRowsT(i8) = undefined;
+            qa8.initEmpty();
+            qb8.initEmpty();
+            const fa = finnySyncI8(finny, net, persp, pre_ctx, &mail_parent, &qa8);
+            const fb = finnySyncI8(finny, net, persp, ctx_p, &board.mailbox, &qb8);
+            const qa_na = qa8.na;
+            const qa_ns = qa8.ns;
+            const qb_na = qb8.na;
+            const qb_ns = qb8.ns;
+            if (pawn.idx.len == 0) {
+                crossFlushRangeT(i8, pend, half, src_a, th, &fa.acc, &qa8, &fb.acc, &qb8, false);
+                crossFlushBlockBOnlyT(i8, half, parent_half, th, h, &fa.acc, &qa8, &fb.acc, &qb8);
+            } else {
+                var qa_b: PendingThreatRowsT(i8) = undefined;
+                var qb_b: PendingThreatRowsT(i8) = undefined;
+                qa_b.na = qa8.na;
+                qa_b.ns = qa8.ns;
+                qb_b.na = qb8.na;
+                qb_b.ns = qb8.ns;
+                for (0..qa8.na) |k| qa_b.adds[k] = qa8.adds[k] + th;
+                for (0..qa8.ns) |k| qa_b.subs[k] = qa8.subs[k] + th;
+                for (0..qb8.na) |k| qb_b.adds[k] = qb8.adds[k] + th;
+                for (0..qb8.ns) |k| qb_b.subs[k] = qb8.subs[k] + th;
+                crossFlushRangeT(i8, pend, half, src_a, th, &fa.acc, &qa8, &fb.acc, &qb8, true);
+                const dst_b: [*]i16 = @as([*]i16, half) + th;
+                var src_b: [*]const i16 = @as([*]const i16, parent_half) + th;
+                const len_b = h - th;
+                var ppend: PendingThreatRowsT(i8) = undefined;
+                ppend.initEmpty();
+                pushPawnRowsSlice(net, &ppend, dst_b, &src_b, len_b, th, pawn);
+                crossFlushT(i8, &ppend, dst_b, src_b, len_b, @as([*]i16, &fa.acc) + th, &qa_b, @as([*]i16, &fb.acc) + th, &qb_b);
+            }
+            const ovf = net.halfka_out_packed.ptr;
+            for (qa8.adds[0..qa_na]) |row| applyHalfkaOutliersPairTail(&fa.acc, true, half, false, row, h, ovf);
+            for (qa8.subs[0..qa_ns]) |row| applyHalfkaOutliersPairTail(&fa.acc, false, half, true, row, h, ovf);
+            for (qb8.adds[0..qb_na]) |row| applyHalfkaOutliersPairTail(&fb.acc, true, half, true, row, h, ovf);
+            for (qb8.subs[0..qb_ns]) |row| applyHalfkaOutliersPairTail(&fb.acc, false, half, false, row, h, ovf);
+            return &fb.psqt_h;
+        }
+        var qa: PendingThreatRowsT(i16) = undefined;
+        var qb: PendingThreatRowsT(i16) = undefined;
+        qa.initEmpty();
+        qb.initEmpty();
+        const fa = finnySync(finny, net, persp, pre_ctx, &mail_parent, &qa);
+        const fb = finnySync(finny, net, persp, ctx_p, &board.mailbox, &qb);
+        if (pawn.idx.len == 0) {
+            crossFlushRange(pend, half, src_a, th, &fa.acc, &qa, &fb.acc, &qb, false);
+            crossFlushBlockBOnly(half, parent_half, th, h, &fa.acc, &qa, &fb.acc, &qb);
+        } else {
+            var qa_b: PendingThreatRowsT(i16) = undefined;
+            var qb_b: PendingThreatRowsT(i16) = undefined;
+            qa_b.na = qa.na;
+            qa_b.ns = qa.ns;
+            qb_b.na = qb.na;
+            qb_b.ns = qb.ns;
+            for (0..qa.na) |k| qa_b.adds[k] = qa.adds[k] + th;
+            for (0..qa.ns) |k| qa_b.subs[k] = qa.subs[k] + th;
+            for (0..qb.na) |k| qb_b.adds[k] = qb.adds[k] + th;
+            for (0..qb.ns) |k| qb_b.subs[k] = qb.subs[k] + th;
+            crossFlushRange(pend, half, src_a, th, &fa.acc, &qa, &fb.acc, &qb, true);
+            const dst_b: [*]i16 = @as([*]i16, half) + th;
+            var src_b: [*]const i16 = @as([*]const i16, parent_half) + th;
+            const len_b = h - th;
+            var ppend: PendingThreatRowsT(i8) = undefined;
+            ppend.initEmpty();
+            pushPawnRowsSlice(net, &ppend, dst_b, &src_b, len_b, th, pawn);
+            crossFlush(&ppend, dst_b, src_b, len_b, @as([*]i16, &fa.acc) + th, &qa_b, @as([*]i16, &fb.acc) + th, &qb_b);
+        }
+        return &fb.psqt_h;
+    }
+
     /// Direct-delta sink: each changed feature pushes its two threat rows into
     /// the perspectives' fused batches (copy-fused against the parent halves),
-    /// prefetches their heads and PSQT lines, and logs one PSQT entry (white |
-    /// black << 16 | add << 32), summed after the walk when the lines have
-    /// landed. A flip-changed perspective's batch is never flushed (its child
-    /// half is rebuilt from the flip cache), so its rows are simply dropped.
+    /// prefetches their heads and PSQT lines, and logs packed `u32` PSQT pairs
+    /// (`iw | (ib << 16)`) split by direction (`q_add`, `q_sub`), summed after
+    /// the walk when the lines have landed. Splitting by direction saves 1 KB of
+    /// stack vs `[2*MAX]u64`, lets `emitPairUnchecked` index directly via
+    /// `wpend.na`/`ns` (zero separate `nq` counter or shift-by-32), and eliminates
+    /// branchless sign-flipping and STLF stalls in `sumPsqt`.
     const RowSink = struct {
         rows: [*]const i8,
         h: usize,
-        psqt: [*]const i32,
+        psqt_bytes: [*]const u8,
+        psqt_stride: usize,
         wdst: *[MAX_HIDDEN]i16,
         bdst: *[MAX_HIDDEN]i16,
         wpend: PendingThreatRowsT(i8),
         bpend: PendingThreatRowsT(i8),
         wsrc: *const [MAX_HIDDEN]i16,
         bsrc: *const [MAX_HIDDEN]i16,
-        nq: usize,
-        q: [2 * fullthreats_mod.MAX_MOVE_FEATURES]u64,
+        nqa: usize,
+        nqs: usize,
+        q_add: [fullthreats_mod.MAX_MOVE_FEATURES]u32,
+        q_sub: [fullthreats_mod.MAX_MOVE_FEATURES]u32,
 
         comptime {
             std.debug.assert(fullthreats_mod.NUM_FULLTHREAT_FEATURES <= 1 << 16);
@@ -3510,64 +6642,189 @@ pub const FullThreatState = struct {
 
         pub inline fn emitPair(self: *RowSink, comptime add: bool, iw: usize, ib: usize) void {
             // All threat-row addressing goes through threatRowT's layout (row
-            // `idx` at idx * h); PSQT weights at psqtw[king_buckets * INPUTS + idx].
+            // `idx` at idx * h); PSQT weights at psqtw/psqtw16[(king_buckets * INPUTS + idx) * pb].
             const rw = self.rows + iw * self.h;
             const rb = self.rows + ib * self.h;
-            @prefetch(self.psqt + iw, .{ .rw = .read, .locality = 3, .cache = .data });
-            @prefetch(self.psqt + ib, .{ .rw = .read, .locality = 3, .cache = .data });
+            @prefetch(self.psqt_bytes + iw * self.psqt_stride, .{ .rw = .read, .locality = 3, .cache = .data });
+            @prefetch(self.psqt_bytes + ib * self.psqt_stride, .{ .rw = .read, .locality = 3, .cache = .data });
             inline for (0..fullthreats_mod.ROW_PREFETCH_BYTES / 64) |l| {
                 @prefetch(rw + 64 * l, .{ .rw = .read, .locality = 3, .cache = .data });
                 @prefetch(rb + 64 * l, .{ .rw = .read, .locality = 3, .cache = .data });
             }
+            const packed_pair: u32 = @intCast(iw | (ib << 16));
             if (add) {
                 self.wpend.pushAddFrom(self.wdst, &self.wsrc, self.h, rw[0..self.h]);
                 self.bpend.pushAddFrom(self.bdst, &self.bsrc, self.h, rb[0..self.h]);
+                if (std.debug.runtime_safety) std.debug.assert(self.nqa < fullthreats_mod.MAX_MOVE_FEATURES);
+                self.q_add[self.nqa] = packed_pair;
+                self.nqa += 1;
             } else {
                 self.wpend.pushSubFrom(self.wdst, &self.wsrc, self.h, rw[0..self.h]);
                 self.bpend.pushSubFrom(self.bdst, &self.bsrc, self.h, rb[0..self.h]);
+                if (std.debug.runtime_safety) std.debug.assert(self.nqs < fullthreats_mod.MAX_MOVE_FEATURES);
+                self.q_sub[self.nqs] = packed_pair;
+                self.nqs += 1;
             }
-            if (std.debug.runtime_safety) std.debug.assert(self.nq < 2 * fullthreats_mod.MAX_MOVE_FEATURES);
-            self.q[self.nq] = iw | (ib << 16) | (@as(u64, @intFromBool(add)) << 32);
-            self.nq += 1;
+        }
+
+        /// Unchecked twin of `emitPair` for `emitMoveDeltaRay2Ordered` (where
+        /// each direction is bounded at <= 30 adds / <= 46 subs < MAX=48):
+        /// zero overflow branches, zero function calls, and indexes `q_add`/`q_sub`
+        /// directly from `wpend.na`/`ns` (synced to `nqa`/`nqs` once after the walk).
+        pub inline fn emitPairUnchecked(self: *RowSink, comptime add: bool, iw: usize, ib: usize) void {
+            const rw = self.rows + iw * self.h;
+            const rb = self.rows + ib * self.h;
+            @prefetch(self.psqt_bytes + iw * self.psqt_stride, .{ .rw = .read, .locality = 3, .cache = .data });
+            @prefetch(self.psqt_bytes + ib * self.psqt_stride, .{ .rw = .read, .locality = 3, .cache = .data });
+            inline for (0..fullthreats_mod.ROW_PREFETCH_BYTES / 64) |l| {
+                @prefetch(rw + 64 * l, .{ .rw = .read, .locality = 3, .cache = .data });
+                @prefetch(rb + 64 * l, .{ .rw = .read, .locality = 3, .cache = .data });
+            }
+            const packed_pair: u32 = @intCast(iw | (ib << 16));
+            if (add) {
+                const idx = self.wpend.na;
+                self.wpend.pushAddUnchecked(rw);
+                self.bpend.pushAddUnchecked(rb);
+                self.q_add[idx] = packed_pair;
+            } else {
+                const idx = self.wpend.ns;
+                self.wpend.pushSubUnchecked(rw);
+                self.bpend.pushSubUnchecked(rb);
+                self.q_sub[idx] = packed_pair;
+            }
+        }
+
+        /// Cold multi-bucket threat-PSQT summation (non-shared `pb > 1` nets).
+        /// Out-of-line so `advanceMoveImpl` stays compact on ZQBC v3 (`threat_psqt_shared`).
+        noinline fn sumPsqtMultiCold(self: *const RowSink, net: *const Net, w: *[MAX_BUCKETS]i64, b: *[MAX_BUCKETS]i64) void {
+            @branchHint(.cold);
+            const base = net.king_buckets * INPUTS;
+            if (net.psqtw16.len != 0) {
+                // Packed 16-byte/feature 8-bucket PSQT sum (2 YMM i32 accumulators):
+                // single aligned 16B vpmovsxwd per perspective; max |sum| <= 256*32768 << i32 max.
+                var w0: @Vector(8, i32) = @splat(0);
+                var b0: @Vector(8, i32) = @splat(0);
+                const p16 = net.psqtw16.ptr + base * 8;
+                for (self.q_add[0..self.nqa]) |e| {
+                    const iw: usize = e & 0xFFFF;
+                    const ib: usize = e >> 16;
+                    w0 += @as(@Vector(8, i16), (p16 + iw * 8)[0..8].*);
+                    b0 += @as(@Vector(8, i16), (p16 + ib * 8)[0..8].*);
+                }
+                for (self.q_sub[0..self.nqs]) |e| {
+                    const iw: usize = e & 0xFFFF;
+                    const ib: usize = e >> 16;
+                    w0 -= @as(@Vector(8, i16), (p16 + iw * 8)[0..8].*);
+                    b0 -= @as(@Vector(8, i16), (p16 + ib * 8)[0..8].*);
+                }
+                w[0..8].* = @as(@Vector(8, i64), w0);
+                b[0..8].* = @as(@Vector(8, i64), b0);
+            } else if (net.psqt_buckets == 8) {
+                var w0: @Vector(4, i64) = @splat(0);
+                var w1: @Vector(4, i64) = @splat(0);
+                var b0: @Vector(4, i64) = @splat(0);
+                var b1: @Vector(4, i64) = @splat(0);
+                const psqtw = net.psqtw.ptr + base * 8;
+                for (self.q_add[0..self.nqa]) |e| {
+                    const pw = psqtw + @as(usize, e & 0xFFFF) * 8;
+                    const pb_ptr = psqtw + @as(usize, e >> 16) * 8;
+                    w0 += @as(@Vector(4, i32), pw[0..4].*);
+                    w1 += @as(@Vector(4, i32), pw[4..8].*);
+                    b0 += @as(@Vector(4, i32), pb_ptr[0..4].*);
+                    b1 += @as(@Vector(4, i32), pb_ptr[4..8].*);
+                }
+                for (self.q_sub[0..self.nqs]) |e| {
+                    const pw = psqtw + @as(usize, e & 0xFFFF) * 8;
+                    const pb_ptr = psqtw + @as(usize, e >> 16) * 8;
+                    w0 -= @as(@Vector(4, i32), pw[0..4].*);
+                    w1 -= @as(@Vector(4, i32), pw[4..8].*);
+                    b0 -= @as(@Vector(4, i32), pb_ptr[0..4].*);
+                    b1 -= @as(@Vector(4, i32), pb_ptr[4..8].*);
+                }
+                w[0..4].* = w0;
+                w[4..8].* = w1;
+                b[0..4].* = b0;
+                b[4..8].* = b1;
+            } else {
+                @memset(w, 0);
+                @memset(b, 0);
+                for (self.q_add[0..self.nqa]) |e| {
+                    addThreatPsqt(w, net, base, e & 0xFFFF, true);
+                    addThreatPsqt(b, net, base, e >> 16, true);
+                }
+                for (self.q_sub[0..self.nqs]) |e| {
+                    addThreatPsqt(w, net, base, e & 0xFFFF, false);
+                    addThreatPsqt(b, net, base, e >> 16, false);
+                }
+            }
         }
 
         /// The logged features' PSQT sums per perspective (sets `w`, `b`).
         inline fn sumPsqt(self: *const RowSink, net: *const Net, w: *[MAX_BUCKETS]i64, b: *[MAX_BUCKETS]i64) void {
             const base = net.king_buckets * INPUTS;
-            if (net.psqt_buckets == 1) {
+            if (net.psqt_buckets == 1 or net.threat_psqt_shared) {
+                const tp_ptr: [*]const i32 = if (net.threat_psqt_shared) net.psqtw.ptr else net.psqtw.ptr + base;
                 var sw: i64 = 0;
                 var sb: i64 = 0;
-                for (self.q[0..self.nq]) |e| {
-                    // +weight for an add, -weight for a removal, without a branch.
-                    const neg: i64 = @as(i64, @intCast(e >> 32)) - 1; // 0 (add) or -1
-                    sw += (threatPsqtWeight(net, base, e & 0xFFFF) ^ neg) - neg;
-                    sb += (threatPsqtWeight(net, base, (e >> 16) & 0xFFFF) ^ neg) - neg;
+                // Keep scalar GP loads matching `emitPairUnchecked`'s 4B stores
+                // (prevents LLVM auto-vectorization into 32B reloads + vpinsrd
+                // that triggered STLF stalls and 8x unroll bloat).
+                for (self.q_add[0..self.nqa]) |e| {
+                    sw += @as(i64, tp_ptr[e & 0xFFFF]);
+                    sb += @as(i64, tp_ptr[e >> 16]);
+                    asm volatile (""
+                        : [sw] "+r" (sw),
+                          [sb] "+r" (sb),
+                    );
                 }
-                w[0] = sw;
-                b[0] = sb;
+                for (self.q_sub[0..self.nqs]) |e| {
+                    sw -= @as(i64, tp_ptr[e & 0xFFFF]);
+                    sb -= @as(i64, tp_ptr[e >> 16]);
+                    asm volatile (""
+                        : [sw] "+r" (sw),
+                          [sb] "+r" (sb),
+                    );
+                }
+                if (net.pawn_psqt_bucketed) {
+                    w[8] = sw;
+                    b[8] = sb;
+                } else {
+                    w[0] = sw;
+                    b[0] = sb;
+                }
             } else {
-                @memset(w, 0);
-                @memset(b, 0);
-                for (self.q[0..self.nq]) |e| {
-                    if (e >> 32 != 0) {
-                        addThreatPsqt(w, net, base, e & 0xFFFF, true);
-                        addThreatPsqt(b, net, base, (e >> 16) & 0xFFFF, true);
-                    } else {
-                        addThreatPsqt(w, net, base, e & 0xFFFF, false);
-                        addThreatPsqt(b, net, base, (e >> 16) & 0xFFFF, false);
-                    }
-                }
+                @branchHint(.cold);
+                self.sumPsqtMultiCold(net, w, b);
             }
         }
     };
 
-    /// slot.acc / slot.psqt += rows of `cur` not in the slot's list - rows of
-    /// the slot's list not in `cur` (+ the ZQBA pawn rows), in one in-place
-    /// flush. Membership goes through `mark` (set, tested, cleared word by word
-    /// for the two short lists). The same row set as the bitset XOR diff in
-    /// another order: wrapping i16 and i64 sums commute, so bit-exact.
-    fn applyFeatureListDelta(self: *FullThreatState, net: *const Net, slot: *FtFlipSlot, cur: []const u16, pawn: PawnRows) void {
+    const Ray2Sink = struct {
+        inner: *RowSink,
+
+        pub inline fn emitPair(self: Ray2Sink, comptime add: bool, iw: usize, ib: usize) void {
+            self.inner.emitPairUnchecked(add, iw, ib);
+        }
+    };
+
+    /// Diff `cur` against `slot.feats` using a 2-pass `mark` walk (half the
+    /// random `mark` touches of the 4-pass form, leaving `mark` all-zero),
+    /// prefetching each changed threat row's head and fusing the HalfKA finny
+    /// flush (`pq` -> `hk`), the threat flip-slot flush (`pending` -> `slot.acc`),
+    /// and `child_half = hk +% slot.acc` into one L1-resident pass (`tflipFlush`).
+    fn applyFeatureListDeltaFusedT(
+        self: *FullThreatState,
+        comptime HK: type,
+        net: *const Net,
+        slot: *FtFlipSlot,
+        cur: []const u16,
+        pawn: PawnRows,
+        hk: *[MAX_HIDDEN]i16,
+        pq: *PendingThreatRowsT(HK),
+        child_half: *[MAX_HIDDEN]i16,
+    ) void {
         const h = net.hidden;
+        const th = net.threat_hidden;
         const base = net.king_buckets * INPUTS;
         const old = slot.feats[0..slot.nfeats];
         const mark = &self.mark;
@@ -3575,37 +6832,73 @@ pub const FullThreatState = struct {
         pending.initEmpty();
         var src: *const [MAX_HIDDEN]i16 = &slot.acc;
         var psqt_local: [MAX_BUCKETS]i64 = [_]i64{0} ** MAX_BUCKETS;
-        for (cur) |f| mark[f >> 6] |= @as(u64, 1) << @as(u6, @intCast(f & 63));
-        for (old) |f| {
-            if ((mark[f >> 6] >> @as(u6, @intCast(f & 63))) & 1 == 0) {
-                pending.pushSubFrom(&slot.acc, &src, h, threatRowT(i8, net, f));
-                addPsqtVecRaw(&psqt_local, net, base + f, false);
-            }
-        }
-        for (cur) |f| mark[f >> 6] = 0;
         for (old) |f| mark[f >> 6] |= @as(u64, 1) << @as(u6, @intCast(f & 63));
         for (cur) |f| {
-            if ((mark[f >> 6] >> @as(u6, @intCast(f & 63))) & 1 == 0) {
-                pending.pushAddFrom(&slot.acc, &src, h, threatRowT(i8, net, f));
+            const w = f >> 6;
+            const m = @as(u64, 1) << @as(u6, @intCast(f & 63));
+            if (mark[w] & m != 0) {
+                mark[w] &= ~m;
+            } else {
+                const row = threatRowT(i8, net, f);
+                inline for (0..fullthreats_mod.ROW_PREFETCH_BYTES / 64) |l|
+                    @prefetch(row.ptr + 64 * l, .{ .rw = .read, .locality = 3, .cache = .data });
+                pending.pushAddFrom(&slot.acc, &src, th, row);
                 addPsqtVecRaw(&psqt_local, net, base + f, true);
             }
         }
-        for (old) |f| mark[f >> 6] = 0;
-        if (pawn.idx.len != 0) pushPawnRows(net, &pending, &slot.acc, &src, h, pawn, &psqt_local);
-        if (pending.na != 0 or pending.ns != 0) pending.flushInto(&slot.acc, src, h);
-        for (0..net.psqt_buckets) |b| slot.psqt[b] += psqt_local[b];
+        for (old) |f| {
+            const w = f >> 6;
+            const m = @as(u64, 1) << @as(u6, @intCast(f & 63));
+            if (mark[w] & m != 0) {
+                mark[w] &= ~m;
+                const row = threatRowT(i8, net, f);
+                inline for (0..fullthreats_mod.ROW_PREFETCH_BYTES / 64) |l|
+                    @prefetch(row.ptr + 64 * l, .{ .rw = .read, .locality = 3, .cache = .data });
+                pending.pushSubFrom(&slot.acc, &src, th, row);
+                addPsqtVecRaw(&psqt_local, net, base + f, false);
+            }
+        }
+        if (th == h) {
+            if (pawn.idx.len != 0) {
+                pushPawnRows(net, &pending, &slot.acc, &src, h, pawn);
+                addPawnPsqtLegacy(&psqt_local, net, pawn);
+            }
+            tflipFlushT(HK, &pending, &slot.acc, hk, pq, child_half, h);
+        } else {
+            var src_a: [*]const i16 = src;
+            if (pawn.idx.len != 0) {
+                pushPawnRowsSlice(net, &pending, &slot.acc, &src_a, th, 0, pawn);
+                addPawnPsqtLegacy(&psqt_local, net, pawn);
+            }
+            var pq_b: PendingThreatRowsT(HK) = undefined;
+            pq_b.na = pq.na;
+            pq_b.ns = pq.ns;
+            for (0..pq.na) |k| pq_b.adds[k] = pq.adds[k] + th;
+            for (0..pq.ns) |k| pq_b.subs[k] = pq.subs[k] + th;
+            tflipFlushT(HK, &pending, &slot.acc, hk, pq, child_half, th);
+            const slot_b: [*]i16 = @as([*]i16, &slot.acc) + th;
+            var src_b: [*]const i16 = slot_b;
+            const len_b = h - th;
+            var ppend: PendingThreatRowsT(i8) = undefined;
+            ppend.initEmpty();
+            if (pawn.idx.len != 0) pushPawnRowsSlice(net, &ppend, slot_b, &src_b, len_b, th, pawn);
+            tflipFlushT(HK, &ppend, slot_b, @as([*]i16, hk) + th, &pq_b, @as([*]i16, child_half) + th, len_b);
+        }
+        const tpb: usize = if (net.pawn_psqt_bucketed) 9 else if (net.threat_psqt_shared) 1 else net.psqt_buckets;
+        for (0..tpb) |b| slot.psqt[b] += psqt_local[b];
     }
 
-    /// Flip-changed perspective: the parent's threat part is indexed under the
-    /// OLD mirror, so rebuild it from the flip-cache slot for the NEW flip
-    /// (seeded empty on first use), diff-applied in place against the freshly
-    /// enumerated truth (a feature list, diffed against the slot's list through
-    /// the sparse `mark` set) like finnyRefresh; the child half is
-    /// then `hk` (the perspective's HalfKA half for the child, from its finny
-    /// entry) plus the slot. ZQBA: the slot's cached pawn sets are diffed
-    /// against `board`'s (the pawn analog of the slot's threat-list diff) —
-    /// this also covers a king capturing a pawn while crossing the d/e boundary.
-    noinline fn rebuildFromSlot(self: *FullThreatState, net: *const Net, comptime persp: types.Color, child: *Accumulator, flip: u6, board: *const position.Position, hk: *const [MAX_HIDDEN]i16) void {
+    noinline fn rebuildFromSlotT(
+        self: *FullThreatState,
+        comptime HK: type,
+        net: *const Net,
+        comptime persp: types.Color,
+        child: *Accumulator,
+        flip: u6,
+        board: *const position.Position,
+        hk: *[MAX_HIDDEN]i16,
+        pq: *PendingThreatRowsT(HK),
+    ) void {
         const h = net.hidden;
         const child_half = if (persp == .white) &child.white else &child.black;
         const child_psqt = if (persp == .white) &child.psqt_tw else &child.psqt_tb;
@@ -3624,35 +6917,32 @@ pub const FullThreatState = struct {
         var pawn_rows: PawnRows = .{};
         if (net.pawn_inputs != 0) {
             const sets = pawnpairs_mod.pawnSets(board);
-            var old_pairs: pawnpairs_mod.PairBits = undefined;
-            var new_pairs: pawnpairs_mod.PairBits = undefined;
-            pawnpairs_mod.enumerateBits(persp, slot.pawns[0], slot.pawns[1], flip, &old_pairs);
-            pawnpairs_mod.enumerateBits(persp, sets[0], sets[1], flip, &new_pairs);
-            var n: usize = 0;
-            for (0..pawnpairs_mod.WORDS) |w| {
-                var changed = old_pairs[w] ^ new_pairs[w];
-                while (changed != 0) {
-                    const b: u6 = @intCast(@ctz(changed));
-                    changed &= changed - 1;
-                    pawn_idx[n] = @intCast(w * 64 + b);
-                    pawn_add[n] = (new_pairs[w] >> b) & 1 == 1;
-                    n += 1;
+            if (sets[0] != slot.pawns[0] or sets[1] != slot.pawns[1]) {
+                var old_pairs: pawnpairs_mod.PairBits = undefined;
+                var new_pairs: pawnpairs_mod.PairBits = undefined;
+                pawnpairs_mod.enumerateBits(persp, slot.pawns[0], slot.pawns[1], flip, &old_pairs);
+                pawnpairs_mod.enumerateBits(persp, sets[0], sets[1], flip, &new_pairs);
+                var n: usize = 0;
+                for (0..pawnpairs_mod.WORDS) |w| {
+                    var changed = old_pairs[w] ^ new_pairs[w];
+                    while (changed != 0) {
+                        const b: u6 = @intCast(@ctz(changed));
+                        changed &= changed - 1;
+                        pawn_idx[n] = @intCast(w * 64 + b);
+                        pawn_add[n] = (new_pairs[w] >> b) & 1 == 1;
+                        n += 1;
+                    }
                 }
+                pawn_rows = .{ .idx = pawn_idx[0..n], .add = pawn_add[0..n] };
+                slot.pawns = sets;
             }
-            pawn_rows = .{ .idx = pawn_idx[0..n], .add = pawn_add[0..n] };
-            slot.pawns = sets;
         }
         var cur: [fullthreats_mod.MAX_ACTIVE]u16 = undefined;
         const ncur = fullthreats_mod.enumeratePerspList(board, persp, &cur);
-        self.applyFeatureListDelta(net, slot, cur[0..ncur], pawn_rows);
+        self.applyFeatureListDeltaFusedT(HK, net, slot, cur[0..ncur], pawn_rows, hk, pq, child_half);
         @memcpy(slot.feats[0..ncur], cur[0..ncur]);
         slot.nfeats = ncur;
         child_psqt.* = slot.psqt;
-        var i: usize = 0;
-        while (i + VEC16 <= h) : (i += VEC16) {
-            child_half[i..][0..VEC16].* = @as(@Vector(VEC16, i16), hk[i..][0..VEC16].*) +% @as(@Vector(VEC16, i16), slot.acc[i..][0..VEC16].*);
-        }
-        while (i < h) : (i += 1) child_half[i] = hk[i] +% slot.acc[i];
     }
 };
 
@@ -3674,8 +6964,8 @@ fn finishMultiHalves(net: *const Net, us: *const [MAX_HIDDEN]i16, them: *const [
     const half = h / 2;
     // crelu + pairwise_mul -> u8 products; concat(stm half, ntm half) = h wide.
     var p_u8: [MAX_HIDDEN]u8 align(64) = undefined;
-    fillPairwiseU8(p_u8[0..half], us[0..h], net.qa);
-    fillPairwiseU8(p_u8[half..h], them[0..h], net.qa);
+    fillPairwiseNet(net, p_u8[0..half], us[0..h]);
+    fillPairwiseNet(net, p_u8[half..h], them[0..h]);
     return finishMultiActivated(net, &p_u8, piece_count, psqt, scale_percent);
 }
 
@@ -3685,14 +6975,235 @@ fn finishMultiHalves(net: *const Net, us: *const [MAX_HIDDEN]i16, them: *const [
 fn finishMultiActivated(net: *const Net, p_u8: *[MAX_HIDDEN]u8, piece_count: usize, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 { // align(64): pins hot entry placement (layout stability, not call speed)
     // Material-bucketed stacks (bucket 0 for single-stack nets): bucket-major slices.
     const bucket = net.bucketOf(piece_count);
-    const z3 = finishHotBucket(net, bucket, p_u8) orelse finishGeneralZ3(net, bucket, p_u8);
+    const z3 = if (net.dual_head)
+        finishDualHeadZ3(net, bucket, p_u8)
+    else
+        finishHotBucket(net, bucket, p_u8) orelse finishGeneralZ3(net, bucket, p_u8);
     return combineOutput(net, z3, psqt, scale_percent);
+}
+
+inline fn computeL1Dequant(qa: i32, qb: i32) f32 {
+    const qaf: f32 = @floatFromInt(qa);
+    return 256.0 / (@as(f32, @floatFromInt(qb)) * qaf * qaf);
+}
+
+/// ZQBB zero-death symmetric dual-activation + skip head:
+///   z1 = l1_dots * l1_dequant + l1b
+///   t  = clamp(z1, -1, 1), a1 = [t, t^2]          (2*l2_size)
+///   z2 = l2w * a1 + l2b                            (l3_size)
+///   u  = clamp(z2, -1, 1), a2 = [u, u^2, t]        (2*l3_size + l2_size)
+///   z3 = l3w . a2 + l3b
+/// Reuses the exact blocked AVX-512 VNNI (16-row) and AVX2 grouped (8-row) L1
+/// kernels, register-resident L2 accumulation, and fixed 16-lane `dotF` for
+/// cross-ISA bit-exactness.
+inline fn finishDualHeadZ3(net: *const Net, bucket: usize, p_u8: *[MAX_HIDDEN]u8) f32 {
+    @setEvalBranchQuota(100_000);
+    const h = net.hidden;
+    const l2n = net.l2_size;
+    const l3n = net.l3_size;
+    const l2_in = 2 * l2n;
+    const l3_in = if (net.posskip_head) l3n + l2n else 2 * l3n + l2n;
+    const l1w = net.l1_weights[bucket * l2n * h ..];
+    const l1b = net.l1_bias[bucket * l2n ..];
+    const l2wt = net.l2_weights_t[bucket * l3n * l2_in ..];
+    const l2b = net.l2_bias[bucket * l3n ..];
+    const l3w = net.l3_weights[bucket * l3_in ..][0..l3_in];
+    const l3b = net.l3_bias[bucket];
+
+    const l1_dequant = l1Dequant(net);
+    const blocked = net.l1_blocked.len != 0;
+    var z1: [MAX_L2]f32 align(64) = undefined;
+    if (comptime L1_BLOCK_ROWS == 16) {
+        const perm64 = l2n == DUAL16_L1 and (l3n == DUAL_L2 or l3n == DUAL_L2_64);
+        const use_blocked = blocked and !perm64 and !(l2n == DUAL16_L1 and (net.l1_dual_residual[bucket].compacted or net.l1_dual_residual[bucket].rows != DUAL16_L1));
+        if (use_blocked)
+            l1RawBlocked(.vnni16, net.l1_blocked[bucket * l2n * h ..], l1b, p_u8[0..h], z1[0..l2n], l1_dequant)
+        else
+            l1RawPairs(.generic, l1w, l1b, p_u8[0..h], z1[0..l2n], l1_dequant);
+    } else if (comptime has_avx2 and !has_avx512vnni and builtin.zig_backend == .stage2_llvm) {
+        const permutation = &net.l1_permutations[bucket];
+        if (permutation.ready) {
+            permutation.apply(p_u8[0..h]);
+            const paired = net.l1_byte_weights[bucket * l2n * h ..];
+            if (permutation.grouped and blocked)
+                l1RawBlocked(.group8, net.l1_blocked[bucket * l2n * h ..], l1b, p_u8[0..h], z1[0..l2n], l1_dequant)
+            else if (permutation.grouped)
+                l1RawPairs(.grouped, paired, l1b, p_u8[0..h], z1[0..l2n], l1_dequant)
+            else
+                l1RawPairs(.pairs, paired, l1b, p_u8[0..h], z1[0..l2n], l1_dequant);
+        } else {
+            l1RawPairs(.generic, l1w, l1b, p_u8[0..h], z1[0..l2n], l1_dequant);
+        }
+    } else {
+        l1RawPairs(.generic, l1w, l1b, p_u8[0..h], z1[0..l2n], l1_dequant);
+    }
+
+    if (l2n == DUAL_L1 and l3n == DUAL_L2 and !net.bipolar_head and !net.posskip_head) {
+        return dualTailZ3(z1[0..DUAL_L1], l2wt[0 .. 2 * DUAL_L1 * DUAL_L2], l2b[0..DUAL_L2], l3w[0 .. 2 * DUAL_L2 + DUAL_L1], l3b);
+    }
+    if (l2n == DUAL16_L1 and l3n == DUAL_L2) {
+        const raw_rows = if (net.l1_dual_residual[bucket].compacted) DUAL16_L1 else net.l1_dual_residual[bucket].rows;
+        if (net.posskip_head) {
+            return switch (raw_rows) {
+                inline 8, 12, 14 => |r| dualTail16Z3(DUAL_L2, r, .posskip, z1[0..DUAL16_L1], l2wt[0 .. 2 * DUAL16_L1 * DUAL_L2], null, l2b[0..DUAL_L2], l3w[0 .. DUAL_L2 + DUAL16_L1], l3b, null),
+                else => dualTail16Z3(DUAL_L2, DUAL16_L1, .posskip, z1[0..DUAL16_L1], l2wt[0 .. 2 * DUAL16_L1 * DUAL_L2], null, l2b[0..DUAL_L2], l3w[0 .. DUAL_L2 + DUAL16_L1], l3b, null),
+            };
+        }
+        if (net.bipolar_head) {
+            return switch (raw_rows) {
+                inline 8, 12, 14 => |r| dualTail16Z3(DUAL_L2, r, .bipolar, z1[0..DUAL16_L1], l2wt[0 .. 2 * DUAL16_L1 * DUAL_L2], null, l2b[0..DUAL_L2], l3w[0 .. 2 * DUAL_L2 + DUAL16_L1], l3b, null),
+                else => dualTail16Z3(DUAL_L2, DUAL16_L1, .bipolar, z1[0..DUAL16_L1], l2wt[0 .. 2 * DUAL16_L1 * DUAL_L2], null, l2b[0..DUAL_L2], l3w[0 .. 2 * DUAL_L2 + DUAL16_L1], l3b, null),
+            };
+        }
+        return switch (raw_rows) {
+            inline 8, 12, 14 => |r| dualTail16Z3(DUAL_L2, r, .sym, z1[0..DUAL16_L1], l2wt[0 .. 2 * DUAL16_L1 * DUAL_L2], null, l2b[0..DUAL_L2], l3w[0 .. 2 * DUAL_L2 + DUAL16_L1], l3b, null),
+            else => dualTail16Z3(DUAL_L2, DUAL16_L1, .sym, z1[0..DUAL16_L1], l2wt[0 .. 2 * DUAL16_L1 * DUAL_L2], null, l2b[0..DUAL_L2], l3w[0 .. 2 * DUAL_L2 + DUAL16_L1], l3b, null),
+        };
+    }
+    if (l2n == DUAL16_L1 and l3n == DUAL_L2_64) {
+        const raw_rows = if (net.l1_dual_residual[bucket].compacted) DUAL16_L1 else net.l1_dual_residual[bucket].rows;
+        if (net.posskip_head) {
+            return switch (raw_rows) {
+                inline 8, 12, 14 => |r| dualTail16Z3(DUAL_L2_64, r, .posskip, z1[0..DUAL16_L1], l2wt[0 .. 2 * DUAL16_L1 * DUAL_L2_64], null, l2b[0..DUAL_L2_64], l3w[0 .. DUAL_L2_64 + DUAL16_L1], l3b, null),
+                else => dualTail16Z3(DUAL_L2_64, DUAL16_L1, .posskip, z1[0..DUAL16_L1], l2wt[0 .. 2 * DUAL16_L1 * DUAL_L2_64], null, l2b[0..DUAL_L2_64], l3w[0 .. DUAL_L2_64 + DUAL16_L1], l3b, null),
+            };
+        }
+        if (net.bipolar_head) {
+            return switch (raw_rows) {
+                inline 8, 12, 14 => |r| dualTail16Z3(DUAL_L2_64, r, .bipolar, z1[0..DUAL16_L1], l2wt[0 .. 2 * DUAL16_L1 * DUAL_L2_64], null, l2b[0..DUAL_L2_64], l3w[0 .. 2 * DUAL_L2_64 + DUAL16_L1], l3b, null),
+                else => dualTail16Z3(DUAL_L2_64, DUAL16_L1, .bipolar, z1[0..DUAL16_L1], l2wt[0 .. 2 * DUAL16_L1 * DUAL_L2_64], null, l2b[0..DUAL_L2_64], l3w[0 .. 2 * DUAL_L2_64 + DUAL16_L1], l3b, null),
+            };
+        }
+        return switch (raw_rows) {
+            inline 8, 12, 14 => |r| dualTail16Z3(DUAL_L2_64, r, .sym, z1[0..DUAL16_L1], l2wt[0 .. 2 * DUAL16_L1 * DUAL_L2_64], null, l2b[0..DUAL_L2_64], l3w[0 .. 2 * DUAL_L2_64 + DUAL16_L1], l3b, null),
+            else => dualTail16Z3(DUAL_L2_64, DUAL16_L1, .sym, z1[0..DUAL16_L1], l2wt[0 .. 2 * DUAL16_L1 * DUAL_L2_64], null, l2b[0..DUAL_L2_64], l3w[0 .. 2 * DUAL_L2_64 + DUAL16_L1], l3b, null),
+        };
+    }
+    if (l2n == DUAL8_L1 and l3n == DUAL_L2 and !net.bipolar_head and !net.posskip_head) {
+        return dualTail8Z3(z1[0..DUAL8_L1], l2wt[0 .. 2 * DUAL8_L1 * DUAL_L2], l2b[0..DUAL_L2], l3w[0 .. 2 * DUAL_L2 + DUAL8_L1], l3b);
+    }
+
+    // Dual activation 1: [c1, c1^2] (posskip), [p^2, n^2] (bipolar), or [t, t^2] (sym).
+    var t_skip: [MAX_L2]f32 align(64) = undefined;
+    var a1: [2 * MAX_L2]f32 align(64) = undefined;
+    {
+        for (0..l2n) |j| {
+            if (net.posskip_head) {
+                const c = std.math.clamp(z1[j], 0.0, 1.0);
+                t_skip[j] = c;
+                a1[j] = c;
+                a1[l2n + j] = c * c;
+            } else {
+                const t = std.math.clamp(z1[j], -1.0, 1.0);
+                t_skip[j] = t;
+                if (net.bipolar_head) {
+                    const p = @max(t, 0.0);
+                    const n = @min(t, 0.0);
+                    a1[j] = p * p;
+                    a1[l2n + j] = n * n;
+                } else {
+                    a1[j] = t;
+                    a1[l2n + j] = t * t;
+                }
+            }
+        }
+    }
+
+    // L2: acc3 = l2b + a1 * l2wT (register-blocked over l3n outputs).
+    var acc3: [MAX_L3]f32 align(64) = undefined;
+    @memcpy(acc3[0..l3n], l2b[0..l3n]);
+    if (l3n % VECF_L2 == 0 and l3n <= 4 * VECF_L2) {
+        switch (l3n / VECF_L2) {
+            inline 1, 2, 3, 4 => |nb| l2ForwardBlocked(VECF_L2, nb, acc3[0..l3n], a1[0..l2_in], l2wt, l3n),
+            else => unreachable,
+        }
+    } else if (VECF_L2 != VECF and l3n % VECF == 0 and l3n <= 4 * VECF) {
+        switch (l3n / VECF) {
+            inline 1, 2, 3, 4 => |nb| l2ForwardBlocked(VECF, nb, acc3[0..l3n], a1[0..l2_in], l2wt, l3n),
+            else => unreachable,
+        }
+    } else {
+        for (0..l2_in) |kk| {
+            const hk: @Vector(VECF, f32) = @splat(a1[kk]);
+            var j: usize = 0;
+            while (j + VECF <= l3n) : (j += VECF) {
+                const wv: @Vector(VECF, f32) = l2wt[kk * l3n + j ..][0..VECF].*;
+                const av: @Vector(VECF, f32) = acc3[j..][0..VECF].*;
+                acc3[j..][0..VECF].* = av + hk * wv;
+            }
+            while (j < l3n) : (j += 1) acc3[j] += a1[kk] * l2wt[kk * l3n + j];
+        }
+    }
+
+    // Dual activation 2 + L1->L3 skip connection.
+    var a2: [2 * MAX_L3 + MAX_L2]f32 align(64) = undefined;
+    if (net.posskip_head) {
+        for (0..l3n) |j| {
+            const u = std.math.clamp(acc3[j], 0.0, 1.0);
+            a2[j] = u * u;
+        }
+        @memcpy(a2[l3n..][0..l2n], t_skip[0..l2n]);
+    } else {
+        for (0..l3n) |j| {
+            const u = std.math.clamp(acc3[j], -1.0, 1.0);
+            if (net.bipolar_head) {
+                const p = @max(u, 0.0);
+                const n = @min(u, 0.0);
+                a2[j] = p * p;
+                a2[l3n + j] = n * n;
+            } else {
+                a2[j] = u;
+                a2[l3n + j] = u * u;
+            }
+        }
+        @memcpy(a2[2 * l3n ..][0..l2n], t_skip[0..l2n]);
+    }
+    return l3b + dotF(l3w, a2[0..l3_in]);
+}
+
+inline fn l1RawPairs(comptime kernel: L1Kernel, l1w: []const i8, l1b: []const f32, p_u8: []const u8, z1: []f32, l1_dequant: f32) void {
+    const h = p_u8.len;
+    const l2n = z1.len;
+    const dot4 = switch (kernel) {
+        .generic => dotI8U8x4,
+        .pairs => dotI8U8x4ByteSafe,
+        .grouped => dotI8U8x4GroupSafe,
+    };
+    var k: usize = 0;
+    while (k + 4 <= l2n) : (k += 4) {
+        var dots: [4]i32 = undefined;
+        dot4(l1w[k * h ..][0..h], l1w[(k + 1) * h ..][0..h], l1w[(k + 2) * h ..][0..h], l1w[(k + 3) * h ..][0..h], p_u8[0..h], &dots);
+        inline for (0..4) |j| {
+            z1[k + j] = @as(f32, @floatFromInt(dots[j])) * l1_dequant + l1b[k + j];
+        }
+    }
+    while (k < l2n) : (k += 1) {
+        const dot = dotI8U8(l1w[k * h ..][0..h], p_u8[0..h]);
+        z1[k] = @as(f32, @floatFromInt(dot)) * l1_dequant + l1b[k];
+    }
+}
+
+inline fn l1RawBlocked(comptime kind: L1BlockKind, wb: []const i8, l1b: []const f32, x: []const u8, z1: []f32, l1_dequant: f32) void {
+    const R = switch (kind) {
+        .vnni16 => 16,
+        .group8 => 8,
+    };
+    const h = x.len;
+    const deq: @Vector(R, f32) = @splat(l1_dequant);
+    var k: usize = 0;
+    while (k < z1.len) : (k += R) {
+        const dots = switch (kind) {
+            .vnni16 => l1DotsVnni16(wb[k * h ..].ptr, x),
+            .group8 => l1DotsGroup8(wb[k * h ..].ptr, x),
+        };
+        const bias: @Vector(R, f32) = l1b[k..][0..R].*;
+        z1[k..][0..R].* = @as(@Vector(R, f32), @floatFromInt(dots)) * deq + bias;
+    }
 }
 
 /// l1 dequant: 256 / (qb * qa^2) (the 256 folds the pairwise >>8).
 inline fn l1Dequant(net: *const Net) f32 {
-    const qaf: f32 = @floatFromInt(net.qa);
-    return 256.0 / (@as(f32, @floatFromInt(net.qb)) * qaf * qaf);
+    return net.l1_dequant;
 }
 
 /// z3 through finishHotZ3 when `bucket` qualifies: the HOT_L2 x HOT_L3 shape on a
@@ -3848,7 +7359,7 @@ inline fn finishHotZ3(comptime kind: L1BlockKind, wb: [*]const i8, h: usize, l1b
 inline fn hotTailZ3(hv: @Vector(HOT_L2, f32), l2wt: *const [HOT_L2 * HOT_L3]f32, l2b: *const [HOT_L3]f32, l3w: *const [HOT_L3]f32, l3b: f32) f32 {
     const V = VECF_L2;
     const NB = HOT_L3 / V;
-    comptime std.debug.assert(HOT_L3 % V == 0 and NB <= 4 and HOT_L3 % 16 == 0);
+    comptime std.debug.assert(HOT_L3 % V == 0 and NB <= 8 and HOT_L3 % 16 == 0);
     var av: [NB]@Vector(V, f32) = undefined;
     inline for (0..NB) |b| av[b] = l2b[b * V ..][0..V].*;
     inline for (0..HOT_L2) |kk| {
@@ -3890,9 +7401,10 @@ inline fn screluRows(comptime R: usize, dots: @Vector(R, i32), bias: @Vector(R, 
 /// then scale_percent.
 inline fn combineOutput(net: *const Net, z3: f32, psqt: i64, scale_percent: u16) i32 {
     var out: i64 = @intFromFloat(@round(z3 * @as(f32, @floatFromInt(net.scale))));
+    const q = if (net.threat_psqt_shared) PSQT_Q else net.psqt_q;
     const num: i64 = psqt * net.scale;
-    const half_q: i64 = @as(i64, 1) << (PSQT_Q - 1);
-    out += if (num >= 0) (num + half_q) >> PSQT_Q else -((-num + half_q) >> PSQT_Q);
+    const half_q: i64 = @as(i64, 1) << (q - 1);
+    out += if (num >= 0) (num + half_q) >> q else -((-num + half_q) >> q);
     if (scale_percent != 100) out = @divTrunc(out * @as(i64, scale_percent), 100);
     return @intCast(out);
 }
@@ -4005,6 +7517,10 @@ const ACT_LANES: usize = if (builtin.zig_backend == .stage2_llvm and has_avx2) @
 /// into the l1 dequant constant; it keeps the activation in u8 so the l1 matmul is a
 /// `vpdpbusd` (i8*u8->i32) dot — the whole point of bullet quantising l1 to i8.
 inline fn fillPairwiseU8(out: []u8, acc: []const i16, qa: i32) void {
+    fillPairwiseU8Impl(false, out, acc, qa);
+}
+
+inline fn fillPairwiseU8Impl(comptime rounded: bool, out: []u8, acc: []const i16, qa: i32) void {
     // i16 lanes -> size by the i16 SIMD width (VEC16 = 32 on AVX-512), not VECF:
     // VECF (=16 f32 lanes) only filled a ymm here, running the clamp/mul at 256-bit.
     // Elementwise ops only, so the width is bit-exact-neutral.
@@ -4018,18 +7534,43 @@ inline fn fillPairwiseU8(out: []u8, acc: []const i16, qa: i32) void {
         const hi: @Vector(V, i16) = acc[i + half ..][0..V].*;
         const a = @min(@max(lo, zero16), qa16);
         const b = @min(@max(hi, zero16), qa16);
-        // u16 low-multiply is EXACT here (a,b <= qa=255 -> a*b <= 65025 < 2^16), so
-        // (a*b)>>8 in u16 == the old widen-to-i32 path bit-for-bit, without pmulld.
+        // u16 low-multiply is EXACT here (a,b <= qa=255 -> a*b <= 65025, a*b+128 <= 65153 < 2^16),
+        // so both truncating and rounded forms match their i32 formulas bit-for-bit.
         const au: @Vector(V, u16) = @bitCast(a);
         const bu: @Vector(V, u16) = @bitCast(b);
-        const pu: @Vector(V, u16) = (au *% bu) >> @splat(8);
+        const pu: @Vector(V, u16) = if (comptime rounded)
+            ((au *% bu) +% @as(@Vector(V, u16), @splat(128))) >> @splat(8)
+        else
+            (au *% bu) >> @splat(8);
         const ov: @Vector(V, u8) = @intCast(pu);
         out[i..][0..V].* = ov;
     }
     while (i < half) : (i += 1) {
         const a: i32 = std.math.clamp(@as(i32, acc[i]), 0, qa);
         const b: i32 = std.math.clamp(@as(i32, acc[i + half]), 0, qa);
-        out[i] = @intCast((a * b) >> 8);
+        out[i] = @intCast(if (comptime rounded) (a * b + 128) >> 8 else (a * b) >> 8);
+    }
+}
+
+/// Net-aware pairwise activation: dispatches split-width (Block A `[0..ft_a)` then
+/// Block B `[ft_a..h)`) and/or rounded pairwise `(a*b + 128) >> 8` for ZQBC v3.
+inline fn fillPairwiseNet(net: *const Net, out: []u8, acc: []const i16) void {
+    const h = net.hidden;
+    const ft_a = net.threat_hidden;
+    if (ft_a < h) {
+        const ha = ft_a / 2;
+        const hb = (h - ft_a) / 2;
+        if (net.rounded_pairwise) {
+            fillPairwiseU8Impl(true, out[0..ha], acc[0..ft_a], net.qa);
+            fillPairwiseU8Impl(true, out[ha .. ha + hb], acc[ft_a..h], net.qa);
+        } else {
+            fillPairwiseU8Impl(false, out[0..ha], acc[0..ft_a], net.qa);
+            fillPairwiseU8Impl(false, out[ha .. ha + hb], acc[ft_a..h], net.qa);
+        }
+    } else if (net.rounded_pairwise) {
+        fillPairwiseU8Impl(true, out, acc, net.qa);
+    } else {
+        fillPairwiseU8Impl(false, out, acc, net.qa);
     }
 }
 
@@ -4067,6 +7608,14 @@ inline fn madd16(w: @Vector(16, i16), x: @Vector(16, i16)) @Vector(8, i32) {
     return asm ("vpmaddwd %[w], %[x], %[p]"
         : [p] "=v" (-> @Vector(8, i32)),
         : [w] "v" (w),
+          [x] "v" (x),
+    );
+}
+
+inline fn madd16Mem(w: [*]const i16, comptime byte_disp: usize, x: @Vector(16, i16)) @Vector(8, i32) {
+    return asm (std.fmt.comptimePrint("vpmaddwd {d}(%[w]), %[x], %[p]", .{byte_disp})
+        : [p] "=v" (-> @Vector(8, i32)),
+        : [w] "r" (w),
           [x] "v" (x),
     );
 }
@@ -4189,11 +7738,198 @@ inline fn l1DotsVnni16(wb: [*]const i8, x: []const u8) @Vector(16, i32) {
 /// reloaded, and each chunk's weight loads issue next to its activation work.
 /// Every returned lane is l1DotsVnni16's exact integer dot.
 inline fn l1DotsFusedVnni16(wb: [*]const i8, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, half: usize, qa: i32) @Vector(16, i32) {
+    return l1DotsFusedVnni16Impl(16, false, false, false, wb, us, them, half * 2, half * 2, qa);
+}
+
+inline fn vnniAct64(comptime rounded: bool, acc_ptr: [*]const i16, i: usize, half: usize, qa16: @Vector(32, i16), zero16: @Vector(32, i16)) @Vector(64, u8) {
+    const H = 32;
+    const lo0: @Vector(H, i16) = (acc_ptr + i)[0..H].*;
+    const lo1: @Vector(H, i16) = (acc_ptr + i + H)[0..H].*;
+    const hi0: @Vector(H, i16) = (acc_ptr + i + half)[0..H].*;
+    const hi1: @Vector(H, i16) = (acc_ptr + i + half + H)[0..H].*;
+    const a0: @Vector(H, i16) = @min(@max(lo0, zero16), qa16);
+    const a1: @Vector(H, i16) = @min(@max(lo1, zero16), qa16);
+    const b0: @Vector(H, i16) = @min(@max(hi0, zero16), qa16);
+    const b1: @Vector(H, i16) = @min(@max(hi1, zero16), qa16);
+    const x0: @Vector(H, u8) = if (comptime rounded) blk: {
+        // Exact ((a*b)+128)>>8 via AVX-512BW vpmulhrsw(a<<7, b): 2 ZMM ops, zero +128 constant.
+        const s0: @Vector(H, i16) = a0 << @as(@Vector(H, u4), @splat(7));
+        const p0: @Vector(H, i16) = asm ("vpmulhrsw %[b], %[a], %[out]"
+            : [out] "=v" (-> @Vector(H, i16)),
+            : [a] "v" (s0),
+              [b] "v" (b0),
+        );
+        break :blk @intCast(@as(@Vector(H, u16), @bitCast(p0)));
+    } else @intCast((@as(@Vector(H, u16), @bitCast(a0)) *% @as(@Vector(H, u16), @bitCast(b0))) >> @splat(8));
+    const x1: @Vector(H, u8) = if (comptime rounded) blk: {
+        const s1: @Vector(H, i16) = a1 << @as(@Vector(H, u4), @splat(7));
+        const p1: @Vector(H, i16) = asm ("vpmulhrsw %[b], %[a], %[out]"
+            : [out] "=v" (-> @Vector(H, i16)),
+            : [a] "v" (s1),
+              [b] "v" (b1),
+        );
+        break :blk @intCast(@as(@Vector(H, u16), @bitCast(p1)));
+    } else @intCast((@as(@Vector(H, u16), @bitCast(a1)) *% @as(@Vector(H, u16), @bitCast(b1))) >> @splat(8));
+    return @shuffle(u8, x0, x1, laneMask(64, struct {
+        fn f(j: usize) i32 {
+            return if (j < 32) @intCast(j) else ~@as(i32, @intCast(j - 32));
+        }
+    }.f));
+}
+
+/// AVX-512BW activation of one 64-byte chunk in in-lane `vpackuswb` order:
+/// for each 128-bit lane `q in 0..4`, `[8*q..+8, 32+8*q..+8]` (matched at load
+/// time by `blockL1WeightsPerm64`). Combines P9-E1 (no negative clamp on `hi`
+/// when `rounded == true`) with single-uop in-lane `vpackuswb` (replacing
+/// `vpmovwb + vpmovwb + vinserti64x4`).
+inline fn vnniAct64Packed(comptime rounded: bool, acc_ptr: [*]const i16, i: usize, half: usize, qa16: @Vector(32, i16), zero16: @Vector(32, i16)) @Vector(64, u8) {
+    const H = 32;
+    const lo0: @Vector(H, i16) = (acc_ptr + i)[0..H].*;
+    const lo1: @Vector(H, i16) = (acc_ptr + i + H)[0..H].*;
+    const hi0: @Vector(H, i16) = (acc_ptr + i + half)[0..H].*;
+    const hi1: @Vector(H, i16) = (acc_ptr + i + half + H)[0..H].*;
+    const a0: @Vector(H, i16) = @min(@max(lo0, zero16), qa16);
+    const a1: @Vector(H, i16) = @min(@max(lo1, zero16), qa16);
+    // Exact negative-clamp elimination for `rounded` (QA <= 255): `s = a << 7`
+    // is in `[0, 32640]`, so any `hi < 0` yields `vpmulhrsw(s, hi)` in
+    // `[-32640, 0]`, which `vpackuswb` saturates to 0 bit-identically.
+    const b0: @Vector(H, i16) = if (comptime rounded) @min(hi0, qa16) else @min(@max(hi0, zero16), qa16);
+    const b1: @Vector(H, i16) = if (comptime rounded) @min(hi1, qa16) else @min(@max(hi1, zero16), qa16);
+    const p0: @Vector(H, i16) = if (comptime rounded) blk: {
+        const s0: @Vector(H, i16) = a0 << @as(@Vector(H, u4), @splat(7));
+        break :blk asm ("vpmulhrsw %[b], %[a], %[out]"
+            : [out] "=v" (-> @Vector(H, i16)),
+            : [a] "v" (s0),
+              [b] "v" (b0),
+        );
+    } else @bitCast((@as(@Vector(H, u16), @bitCast(a0)) *% @as(@Vector(H, u16), @bitCast(b0))) >> @splat(8));
+    const p1: @Vector(H, i16) = if (comptime rounded) blk: {
+        const s1: @Vector(H, i16) = a1 << @as(@Vector(H, u4), @splat(7));
+        break :blk asm ("vpmulhrsw %[b], %[a], %[out]"
+            : [out] "=v" (-> @Vector(H, i16)),
+            : [a] "v" (s1),
+              [b] "v" (b1),
+        );
+    } else @bitCast((@as(@Vector(H, u16), @bitCast(a1)) *% @as(@Vector(H, u16), @bitCast(b1))) >> @splat(8));
+    // AT&T: `vpackuswb src2(p1), src1(p0), dst` -> per 128-bit lane q in 0..4:
+    // `[p0[8*q..+8], p1[8*q..+8]]`.
+    return asm ("vpackuswb %[p1], %[p0], %[out]"
+        : [out] "=v" (-> @Vector(64, u8)),
+        : [p0] "v" (p0),
+          [p1] "v" (p1),
+    );
+}
+
+inline fn l1DotsFusedVnni16Impl(comptime rows: usize, comptime rounded: bool, comptime split_ft: bool, comptime packed64: bool, wb: [*]const i8, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, ft_a: usize, h: usize, qa: i32) @Vector(16, i32) {
+    comptime std.debug.assert(rows == 8 or rows == 12 or rows == 14 or rows == 16);
+    const V = 64;
+    const qa16: @Vector(32, i16) = @splat(@intCast(qa));
+    const zero16: @Vector(32, i16) = @splat(0);
+    var acc: [rows]@Vector(16, i32) = @splat(@splat(0));
+    var p = wb;
+    inline for (0..2) |side| {
+        const acc_half: [*]const i16 = if (side == 0) us else them;
+        if (comptime !split_ft) {
+            const half = h / 2;
+            var i: usize = 0;
+            while (i < half) : (i += V) {
+                const xv = if (comptime packed64)
+                    vnniAct64Packed(rounded, acc_half, i, half, qa16, zero16)
+                else
+                    vnniAct64(rounded, acc_half, i, half, qa16, zero16);
+                inline for (0..rows) |r| {
+                    acc[r] = asm (std.fmt.comptimePrint("vpdpbusd {d}(%[p]), %[x], %[acc]", .{r * L1_BLOCK_SPAN})
+                        : [acc] "=v" (-> @Vector(16, i32)),
+                        : [p] "r" (p),
+                          [x] "v" (xv),
+                          [accin] "0" (acc[r]),
+                    );
+                }
+                p += rows * L1_BLOCK_SPAN;
+            }
+        } else {
+            const half_a = ft_a / 2;
+            const half_b = (h - ft_a) / 2;
+            var i: usize = 0;
+            while (i < half_a) : (i += V) {
+                const xv = if (comptime packed64)
+                    vnniAct64Packed(rounded, acc_half, i, half_a, qa16, zero16)
+                else
+                    vnniAct64(rounded, acc_half, i, half_a, qa16, zero16);
+                inline for (0..rows) |r| {
+                    acc[r] = asm (std.fmt.comptimePrint("vpdpbusd {d}(%[p]), %[x], %[acc]", .{r * L1_BLOCK_SPAN})
+                        : [acc] "=v" (-> @Vector(16, i32)),
+                        : [p] "r" (p),
+                          [x] "v" (xv),
+                          [accin] "0" (acc[r]),
+                    );
+                }
+                p += rows * L1_BLOCK_SPAN;
+            }
+            const acc_b = acc_half + ft_a;
+            i = 0;
+            while (i < half_b) : (i += V) {
+                const xv = if (comptime packed64)
+                    vnniAct64Packed(rounded, acc_b, i, half_b, qa16, zero16)
+                else
+                    vnniAct64(rounded, acc_b, i, half_b, qa16, zero16);
+                inline for (0..rows) |r| {
+                    acc[r] = asm (std.fmt.comptimePrint("vpdpbusd {d}(%[p]), %[x], %[acc]", .{r * L1_BLOCK_SPAN})
+                        : [acc] "=v" (-> @Vector(16, i32)),
+                        : [p] "r" (p),
+                          [x] "v" (xv),
+                          [accin] "0" (acc[r]),
+                    );
+                }
+                p += rows * L1_BLOCK_SPAN;
+            }
+        }
+    }
+    return reduceRowsUpTo16(rows, acc);
+}
+
+/// The fused VNNI evaluation (activation + l1 + l2 + l3 + output) for the hot
+/// shape (ZQBA L1=16 and ZQBB/ZQBC dual-head L1=16/32); null when it does not apply.
+inline fn evalFusedVnni(net: *const Net, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, piece_count: usize, psqt: i64, scale_percent: u16) ?i32 {
+    if (comptime !(L1_BLOCK_ROWS == 16 and builtin.zig_backend == .stage2_llvm and has_avx512bw_512)) return null;
+    const h = net.hidden;
+    if (net.l1_blocked.len == 0 or h % 128 != 0) return null;
+    if (net.rounded_pairwise or net.threat_hidden < h) {
+        if (net.threat_hidden % 128 != 0 or (h - net.threat_hidden) % 128 != 0) return null;
+        if (net.dual_head and net.posskip_head and net.rounded_pairwise and net.l2_size == DUAL16_L1 and net.l3_size == DUAL_L2) {
+            return finishFusedVnniDual16L32PosSkipV3(net, us, them, piece_count, psqt, scale_percent);
+        }
+        return null;
+    }
+    if (net.dual_head) {
+        if (net.l2_size == DUAL16_L1 and net.l3_size == DUAL_L2) {
+            if (net.posskip_head) return finishFusedVnniDual16L32PosSkip(net, us, them, piece_count, psqt, scale_percent);
+            return if (net.bipolar_head)
+                finishFusedVnniDual16L32Bipolar(net, us, them, piece_count, psqt, scale_percent)
+            else
+                finishFusedVnniDual16L32(net, us, them, piece_count, psqt, scale_percent);
+        }
+        if (net.l2_size == DUAL16_L1 and net.l3_size == DUAL_L2_64) {
+            if (net.posskip_head) return finishFusedVnniDual16L64PosSkip(net, us, them, piece_count, psqt, scale_percent);
+            return if (net.bipolar_head)
+                finishFusedVnniDual16L64Bipolar(net, us, them, piece_count, psqt, scale_percent)
+            else
+                finishFusedVnniDual16L64(net, us, them, piece_count, psqt, scale_percent);
+        }
+        if (net.bipolar_head or net.posskip_head or net.l2_size != DUAL_L1 or net.l3_size != DUAL_L2) return null;
+        return finishFusedVnniDual32(net, us, them, piece_count, psqt, scale_percent);
+    }
+    if (net.l2_size != HOT_L2 or net.l3_size != HOT_L3) return null;
+    return finishFusedVnni(net, us, them, piece_count, psqt, scale_percent);
+}
+
+inline fn l1DotsFusedVnni16Store(wb: [*]const i8, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, half: usize, qa: i32, x: *[MAX_HIDDEN]u8) @Vector(16, i32) {
     const V = 64;
     const qa16: @Vector(V, i16) = @splat(@intCast(qa));
     const zero16: @Vector(V, i16) = @splat(0);
     var acc: [16]@Vector(16, i32) = @splat(@splat(0));
     var p = wb;
+    var o: usize = 0;
     inline for (0..2) |side| {
         const acc_half = if (side == 0) us else them;
         var i: usize = 0;
@@ -4206,6 +7942,7 @@ inline fn l1DotsFusedVnni16(wb: [*]const i8, us: *const [MAX_HIDDEN]i16, them: *
             const bu: @Vector(V, u16) = @bitCast(b);
             const pu: @Vector(V, u16) = (au *% bu) >> @splat(8);
             const xv: @Vector(64, u8) = @intCast(pu);
+            x[o..][0..64].* = xv;
             inline for (0..16) |r| {
                 acc[r] = asm (std.fmt.comptimePrint("vpdpbusd {d}(%[p]), %[x], %[acc]", .{r * L1_BLOCK_SPAN})
                     : [acc] "=v" (-> @Vector(16, i32)),
@@ -4215,19 +7952,448 @@ inline fn l1DotsFusedVnni16(wb: [*]const i8, us: *const [MAX_HIDDEN]i16, them: *
                 );
             }
             p += 16 * L1_BLOCK_SPAN;
+            o += 64;
         }
     }
     return reduceRows16(acc);
 }
 
-/// The fused VNNI evaluation (activation + l1 + l2 + l3 + output) for the hot
-/// shape; null when it does not apply (then the caller runs the activation pass
-/// and finishMultiActivated, which give the identical result).
-inline fn evalFusedVnni(net: *const Net, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, piece_count: usize, psqt: i64, scale_percent: u16) ?i32 {
-    if (comptime !(L1_BLOCK_ROWS == 16 and builtin.zig_backend == .stage2_llvm and has_avx512bw_512)) return null;
+const DualAct = enum { sym, bipolar, posskip };
+
+fn finishFusedVnniDual16L32(net: *const Net, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, piece_count: usize, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+    return finishFusedVnniDual16(DUAL_L2, .sym, net, us, them, piece_count, psqt, scale_percent);
+}
+
+fn finishFusedVnniDual16L64(net: *const Net, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, piece_count: usize, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+    return finishFusedVnniDual16(DUAL_L2_64, .sym, net, us, them, piece_count, psqt, scale_percent);
+}
+
+fn finishFusedVnniDual16L32Bipolar(net: *const Net, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, piece_count: usize, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+    return finishFusedVnniDual16(DUAL_L2, .bipolar, net, us, them, piece_count, psqt, scale_percent);
+}
+
+fn finishFusedVnniDual16L64Bipolar(net: *const Net, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, piece_count: usize, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+    return finishFusedVnniDual16(DUAL_L2_64, .bipolar, net, us, them, piece_count, psqt, scale_percent);
+}
+
+fn finishFusedVnniDual16L32PosSkip(net: *const Net, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, piece_count: usize, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+    return finishFusedVnniDual16(DUAL_L2, .posskip, net, us, them, piece_count, psqt, scale_percent);
+}
+
+fn finishFusedVnniDual16L64PosSkip(net: *const Net, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, piece_count: usize, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+    return finishFusedVnniDual16(DUAL_L2_64, .posskip, net, us, them, piece_count, psqt, scale_percent);
+}
+
+fn finishFusedVnniDual16L32PosSkipV3(net: *const Net, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, piece_count: usize, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+    return finishFusedVnniDual16Impl(DUAL_L2, .posskip, true, true, net, us, them, piece_count, psqt, scale_percent);
+}
+
+inline fn finishFusedVnniDual16(comptime l2_w: usize, comptime mode: DualAct, net: *const Net, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, piece_count: usize, psqt: i64, scale_percent: u16) i32 {
+    return finishFusedVnniDual16Impl(l2_w, mode, false, false, net, us, them, piece_count, psqt, scale_percent);
+}
+
+inline fn finishFusedVnniDual16Rows(comptime rows: usize, comptime l2_w: usize, comptime mode: DualAct, comptime rounded: bool, comptime split_ft: bool, net: *const Net, bucket: usize, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, psqt: i64, scale_percent: u16) i32 {
+    @setEvalBranchQuota(100_000);
     const h = net.hidden;
-    if (net.l1_blocked.len == 0 or net.l2_size != HOT_L2 or net.l3_size != HOT_L3 or h % 128 != 0) return null;
-    return finishFusedVnni(net, us, them, piece_count, psqt, scale_percent);
+    const wb = net.l1_blocked[bucket * DUAL16_L1 * h ..].ptr;
+    const info = &net.l1_dual_residual[bucket];
+    const l1b = &info.l1_bias_ord;
+    const deq: @Vector(16, f32) = @splat(l1Dequant(net));
+    const d0 = l1DotsFusedVnni16Impl(rows, rounded, split_ft, true, wb, us, them, net.threat_hidden, h, net.qa);
+    const z1: [DUAL16_L1]f32 = @as(@Vector(16, f32), @floatFromInt(d0)) * deq + @as(@Vector(16, f32), l1b.*);
+    const l2_in = 2 * DUAL16_L1;
+    const l3_in = if (mode == .posskip) l2_w + DUAL16_L1 else 2 * l2_w + DUAL16_L1;
+    const l2wt = net.l2_weights_t[bucket * l2_w * l2_in ..][0 .. l2_in * l2_w];
+    const l2wt_ord: ?*const [2 * DUAL16_L1 * l2_w]f32 = if (net.l2_weights_ord.len != 0)
+        net.l2_weights_ord[bucket * l2_w * l2_in ..][0 .. l2_in * l2_w]
+    else
+        null;
+    const l2b = net.l2_bias[bucket * l2_w ..][0..l2_w];
+    const l3w = net.l3_weights[bucket * l3_in ..][0..l3_in];
+    const l3b = net.l3_bias[bucket];
+    const z3 = dualTail16Z3(l2_w, rows, mode, &z1, l2wt, l2wt_ord, l2b, l3w, l3b, info);
+    return combineOutput(net, z3, psqt, scale_percent);
+}
+
+inline fn finishFusedVnniDual16Impl(comptime l2_w: usize, comptime mode: DualAct, comptime rounded: bool, comptime split_ft: bool, net: *const Net, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, piece_count: usize, psqt: i64, scale_percent: u16) i32 {
+    const bucket = net.bucketOf(piece_count);
+    return switch (net.l1_dual_residual[bucket].rows) {
+        inline 8, 12, 14 => |r| finishFusedVnniDual16Rows(r, l2_w, mode, rounded, split_ft, net, bucket, us, them, psqt, scale_percent),
+        else => finishFusedVnniDual16Rows(DUAL16_L1, l2_w, mode, rounded, split_ft, net, bucket, us, them, psqt, scale_percent),
+    };
+}
+
+/// Restore compacted `tv_v` lanes back to original 0..15 row order (`out[r] = v[slot[r]]`)
+/// so the L1->L3 skip accumulation lands in the exact original vector lanes (100% bit-exact).
+inline fn permRows16F32(comptime rows: usize, v: @Vector(16, f32), slot: *const [DUAL16_L1]i32) @Vector(16, f32) {
+    if (comptime has_avx512bw_512 and builtin.zig_backend == .stage2_llvm) {
+        const idx: @Vector(16, i32) = slot.*;
+        return asm ("vpermps %[v], %[idx], %[out]"
+            : [out] "=v" (-> @Vector(16, f32)),
+            : [v] "v" (v),
+              [idx] "v" (idx),
+        );
+    }
+    if (comptime has_avx2 and builtin.zig_backend == .stage2_llvm) {
+        const arr: [16]f32 = v;
+        const lo: @Vector(8, i32) = @bitCast(arr[0..8].*);
+        const hi: @Vector(8, i32) = @bitCast(arr[8..16].*);
+        const ordered = l1RowOrder(rows, lo, hi, slot);
+        const f_lo: @Vector(8, f32) = @bitCast(ordered[0]);
+        const f_hi: @Vector(8, f32) = @bitCast(ordered[1]);
+        return @shuffle(f32, f_lo, f_hi, laneMask(16, struct {
+            fn f(j: usize) i32 {
+                return if (j < 8) @intCast(j) else ~@as(i32, @intCast(j - 8));
+            }
+        }.f));
+    }
+    const arr: [16]f32 = v;
+    var out: [16]f32 = undefined;
+    for (0..16) |r| out[r] = arr[@intCast(slot[r])];
+    return out;
+}
+
+/// Cold fallback L2+L3 tail when `l2_weights_ord` was not built (e.g. OOM at
+/// load). Returning `f32` directly keeps `&z2` untaken on the hot `l2wt_ord != null`
+/// path so LLVM holds all 32 `z2` lanes in YMM registers straight into L3 with
+/// zero stack stores/reloads. Identical FP order.
+noinline fn dualTail16FallbackCold(
+    comptime l2_w: usize,
+    comptime mode: DualAct,
+    rows: usize,
+    z1: *const [DUAL16_L1]f32,
+    l2wt: *const [2 * DUAL16_L1 * l2_w]f32,
+    l2b: *const [l2_w]f32,
+    l3w: *const [if (mode == .posskip) l2_w + DUAL16_L1 else 2 * l2_w + DUAL16_L1]f32,
+    l3b: f32,
+    comp: ?*const DualL1Residual,
+) f32 {
+    @branchHint(.cold);
+    const V = VECF_L2;
+    const compacted = comp != null and comp.?.compacted;
+    const loop_n: usize = if (comp) |c| c.live else rows;
+    const neg1_16: @Vector(16, f32) = @splat(-1.0);
+    const pos1_16: @Vector(16, f32) = @splat(1.0);
+    const zero_16: @Vector(16, f32) = @splat(0.0);
+    var tv_v = if (mode == .posskip)
+        @min(@max(@as(@Vector(16, f32), z1.*), zero_16), pos1_16)
+    else
+        @min(@max(@as(@Vector(16, f32), z1.*), neg1_16), pos1_16);
+    var tv: [DUAL16_L1]f32 align(64) = tv_v;
+    if (rows < DUAL16_L1) {
+        for (rows..DUAL16_L1) |r| tv[r] = 0.0;
+        tv_v = tv;
+    }
+    const t2: [DUAL16_L1]f32 align(64) = tv_v * tv_v;
+    var z2: [l2_w]f32 align(64) = undefined;
+    if (mode == .bipolar) {
+        const BTILE: usize = @min(l2_w, 8 * V);
+        const BNT: usize = BTILE / V;
+        inline for (0..l2_w / BTILE) |tile| {
+            const base = tile * BTILE;
+            var av: [BNT]@Vector(V, f32) = undefined;
+            inline for (0..BNT) |b| av[b] = l2b[base + b * V ..][0..V].*;
+            for (0..loop_n) |kk| {
+                const orig: usize = if (compacted) comp.?.order[kk] else kk;
+                const hk: @Vector(V, f32) = @splat(t2[kk]);
+                const row_idx: usize = if (tv[kk] >= 0.0) orig else DUAL16_L1 + orig;
+                const r = l2wt[row_idx * l2_w + base ..];
+                inline for (0..BNT) |b| {
+                    av[b] = @mulAdd(@Vector(V, f32), hk, r[b * V ..][0..V].*, av[b]);
+                }
+            }
+            inline for (0..BNT) |b| z2[base + b * V ..][0..V].* = av[b];
+        }
+    } else {
+        const TILE: usize = @min(l2_w, 4 * V);
+        const NT: usize = TILE / V;
+        inline for (0..l2_w / TILE) |tile| {
+            const base = tile * TILE;
+            var av0: [NT]@Vector(V, f32) = undefined;
+            var av1: [NT]@Vector(V, f32) = @splat(@splat(0.0));
+            inline for (0..NT) |b| av0[b] = l2b[base + b * V ..][0..V].*;
+            for (0..loop_n) |kk| {
+                const orig: usize = if (compacted) comp.?.order[kk] else kk;
+                const h0: @Vector(V, f32) = @splat(tv[kk]);
+                const h1: @Vector(V, f32) = @splat(t2[kk]);
+                const r0 = l2wt[orig * l2_w + base ..];
+                const r1 = l2wt[(DUAL16_L1 + orig) * l2_w + base ..];
+                inline for (0..NT) |b| {
+                    av0[b] = @mulAdd(@Vector(V, f32), h0, r0[b * V ..][0..V].*, av0[b]);
+                    av1[b] = @mulAdd(@Vector(V, f32), h1, r1[b * V ..][0..V].*, av1[b]);
+                }
+            }
+            inline for (0..NT) |b| z2[base + b * V ..][0..V].* = av0[b] + av1[b];
+        }
+    }
+    const skip_v = if (compacted) permRows16F32(DUAL16_L1, tv_v, &comp.?.slot) else tv_v;
+    var acc: @Vector(16, f32) = @splat(0.0);
+    if (mode == .posskip) {
+        inline for (0..l2_w / 16) |q| {
+            const uq = @min(@max(@as(@Vector(16, f32), z2[q * 16 ..][0..16].*), zero_16), pos1_16);
+            acc = @mulAdd(@Vector(16, f32), l3w[q * 16 ..][0..16].*, uq * uq, acc);
+        }
+        acc = @mulAdd(@Vector(16, f32), l3w[l2_w..][0..16].*, skip_v, acc);
+    } else {
+        inline for (0..l2_w / 16) |q| {
+            const uq = @min(@max(@as(@Vector(16, f32), z2[q * 16 ..][0..16].*), neg1_16), pos1_16);
+            if (mode == .bipolar) {
+                const w_pos: @Vector(16, f32) = l3w[q * 16 ..][0..16].*;
+                const w_neg: @Vector(16, f32) = l3w[l2_w + q * 16 ..][0..16].*;
+                const w_sel = @select(f32, uq >= zero_16, w_pos, w_neg);
+                acc = @mulAdd(@Vector(16, f32), w_sel, uq * uq, acc);
+            } else {
+                acc = @mulAdd(@Vector(16, f32), l3w[q * 16 ..][0..16].*, uq, acc);
+                acc = @mulAdd(@Vector(16, f32), l3w[l2_w + q * 16 ..][0..16].*, uq * uq, acc);
+            }
+        }
+        acc = @mulAdd(@Vector(16, f32), l3w[2 * l2_w ..][0..16].*, skip_v, acc);
+    }
+    return l3b + @reduce(.Add, acc);
+}
+
+/// Adaptive-tier ZQBB/ZQBC tail (L1=16 with `rows` in {8, 12, 16} live rows ->
+/// [t, t^2], bipolar SCReLU [p^2, n^2], or positive-only [c1, c1^2] + c1 skip).
+/// Uses a register-tiled FMA loop (zero register spills) with identical per-lane
+/// floating-point order across AVX2 / AVX-512 / scalar -> 100% bit-exact.
+inline fn dualTail16Z3(comptime l2_w: usize, comptime rows: usize, comptime mode: DualAct, z1: *const [DUAL16_L1]f32, l2wt: *const [2 * DUAL16_L1 * l2_w]f32, l2wt_ord: ?*const [2 * DUAL16_L1 * l2_w]f32, l2b: *const [l2_w]f32, l3w: *const [if (mode == .posskip) l2_w + DUAL16_L1 else 2 * l2_w + DUAL16_L1]f32, l3b: f32, comp: ?*const DualL1Residual) f32 {
+    const V = VECF_L2;
+    const TILE: usize = @min(l2_w, 4 * V);
+    const NT: usize = TILE / V;
+    comptime std.debug.assert(DUAL16_L1 == 16 and (l2_w == 32 or l2_w == 64) and (rows == 8 or rows == 12 or rows == 14 or rows == 16));
+    comptime std.debug.assert(l2_w % TILE == 0 and TILE % V == 0 and NT <= 4);
+    const ord_w = l2wt_ord orelse {
+        @branchHint(.cold);
+        return dualTail16FallbackCold(l2_w, mode, rows, z1, l2wt, l2b, l3w, l3b, comp);
+    };
+    const compacted = comp != null and comp.?.compacted;
+    const loop_n: usize = if (comp) |c| c.live else rows;
+    const neg1_16: @Vector(16, f32) = @splat(-1.0);
+    const pos1_16: @Vector(16, f32) = @splat(1.0);
+    const zero_16: @Vector(16, f32) = @splat(0.0);
+    var tv_v = if (mode == .posskip)
+        @min(@max(@as(@Vector(16, f32), z1.*), zero_16), pos1_16)
+    else
+        @min(@max(@as(@Vector(16, f32), z1.*), neg1_16), pos1_16);
+    if (comptime rows < DUAL16_L1) {
+        const keep: @Vector(DUAL16_L1, bool) = comptime blk: {
+            var m: [DUAL16_L1]bool = undefined;
+            for (0..DUAL16_L1) |r| m[r] = r < rows;
+            break :blk m;
+        };
+        tv_v = @select(f32, keep, tv_v, zero_16);
+    }
+    var tv: [DUAL16_L1]f32 align(64) = tv_v;
+    var z2: [l2_w]f32 align(64) = undefined;
+    if (mode == .bipolar) {
+        // Exact bipolar sparsity: for every L1 neuron kk, either tv[kk] >= 0
+        // (p^2 = tv^2, n^2 = 0) or tv[kk] < 0 (p^2 = 0, n^2 = tv^2). Branchlessly
+        // selecting the single active weight row halves L2 FMAs & weight loads
+        // and fits all 64 outputs in 8 YMM registers in one pass on AVX2!
+        var t2: [DUAL16_L1]f32 align(64) = tv_v * tv_v;
+        // Hide `&tv` and `&t2` behind a zero-instruction pointer barrier so LLVM
+        // stores each array ONCE before the loop and emits direct `vbroadcastss`
+        // inside the loop (zero sunk `vmovaps` / store-forwarding stalls).
+        var tv_p: [*]const f32 = &tv;
+        var t2_p: [*]const f32 = &t2;
+        if (comptime has_avx2 and builtin.zig_backend == .stage2_llvm) {
+            tv_p = asm volatile (""
+                : [p] "=r" (-> [*]const f32),
+                : [in] "0" (tv_p),
+                : .{ .memory = true });
+            t2_p = asm volatile (""
+                : [p] "=r" (-> [*]const f32),
+                : [in] "0" (t2_p),
+                : .{ .memory = true });
+        }
+        const BTILE: usize = @min(l2_w, 8 * V);
+        const BNT: usize = BTILE / V;
+        comptime std.debug.assert(l2_w % BTILE == 0 and BTILE % V == 0 and BNT <= 8);
+        inline for (0..l2_w / BTILE) |tile| {
+            const base = tile * BTILE;
+            var av: [BNT]@Vector(V, f32) = undefined;
+            inline for (0..BNT) |b| av[b] = l2b[base + b * V ..][0..V].*;
+            var p: [*]const f32 = @as([*]const f32, ord_w) + base;
+            for (0..loop_n) |kk| {
+                const hk: @Vector(V, f32) = @splat(t2_p[kk]);
+                const r = if (tv_p[kk] >= 0.0) p else p + l2_w;
+                inline for (0..BNT) |b| {
+                    av[b] = @mulAdd(@Vector(V, f32), hk, r[b * V ..][0..V].*, av[b]);
+                }
+                p += 2 * l2_w;
+            }
+            inline for (0..BNT) |b| z2[base + b * V ..][0..V].* = av[b];
+        }
+    } else {
+        var a1_hi: [DUAL16_L1]f32 align(64) = tv_v * tv_v;
+        // Hide `&tv` and `&a1_hi` behind a zero-instruction pointer barrier so
+        // LLVM stores each array ONCE before the loop and emits direct
+        // `vbroadcastss` inside the loop (killing all 6 sunk `vmovaps` + stalls!).
+        var tv_p: [*]const f32 = &tv;
+        var t2_p: [*]const f32 = &a1_hi;
+        if (comptime has_avx2 and builtin.zig_backend == .stage2_llvm) {
+            tv_p = asm volatile (""
+                : [p] "=r" (-> [*]const f32),
+                : [in] "0" (tv_p),
+                : .{ .memory = true });
+            t2_p = asm volatile (""
+                : [p] "=r" (-> [*]const f32),
+                : [in] "0" (t2_p),
+                : .{ .memory = true });
+        }
+        inline for (0..l2_w / TILE) |tile| {
+            const base = tile * TILE;
+            var av0: [NT]@Vector(V, f32) = undefined;
+            var av1: [NT]@Vector(V, f32) = @splat(@splat(0.0));
+            inline for (0..NT) |b| av0[b] = l2b[base + b * V ..][0..V].*;
+            // Pre-compacted interleaved `[kk][0=lin, 1=sq][l2_w]` streaming pointer:
+            // compact L1I footprint (~90B), zero `ord[kk]` gather, zero 2 KB stride
+            // jumps, zero sunk vector stores!
+            var p: [*]const f32 = @as([*]const f32, ord_w) + base;
+            for (0..loop_n) |kk| {
+                const h0: @Vector(V, f32) = @splat(tv_p[kk]);
+                const h1: @Vector(V, f32) = @splat(t2_p[kk]);
+                inline for (0..NT) |b| {
+                    av0[b] = @mulAdd(@Vector(V, f32), h0, p[b * V ..][0..V].*, av0[b]);
+                    av1[b] = @mulAdd(@Vector(V, f32), h1, (p + l2_w)[b * V ..][0..V].*, av1[b]);
+                }
+                p += 2 * l2_w;
+            }
+            inline for (0..NT) |b| z2[base + b * V ..][0..V].* = av0[b] + av1[b];
+        }
+    }
+
+    // Fixed 16-lane FMA accumulation for L3: identical across AVX2 / AVX-512 / scalar.
+    const skip_v = if (compacted) permRows16F32(rows, tv_v, &comp.?.slot) else tv_v;
+    var acc: @Vector(16, f32) = @splat(0.0);
+    if (mode == .posskip) {
+        inline for (0..l2_w / 16) |q| {
+            const uq = @min(@max(@as(@Vector(16, f32), z2[q * 16 ..][0..16].*), zero_16), pos1_16);
+            acc = @mulAdd(@Vector(16, f32), l3w[q * 16 ..][0..16].*, uq * uq, acc);
+        }
+        acc = @mulAdd(@Vector(16, f32), l3w[l2_w..][0..16].*, skip_v, acc);
+    } else {
+        inline for (0..l2_w / 16) |q| {
+            const uq = @min(@max(@as(@Vector(16, f32), z2[q * 16 ..][0..16].*), neg1_16), pos1_16);
+            if (mode == .bipolar) {
+                const w_pos: @Vector(16, f32) = l3w[q * 16 ..][0..16].*;
+                const w_neg: @Vector(16, f32) = l3w[l2_w + q * 16 ..][0..16].*;
+                const w_sel = @select(f32, uq >= zero_16, w_pos, w_neg);
+                acc = @mulAdd(@Vector(16, f32), w_sel, uq * uq, acc);
+            } else {
+                acc = @mulAdd(@Vector(16, f32), l3w[q * 16 ..][0..16].*, uq, acc);
+                acc = @mulAdd(@Vector(16, f32), l3w[l2_w + q * 16 ..][0..16].*, uq * uq, acc);
+            }
+        }
+        acc = @mulAdd(@Vector(16, f32), l3w[2 * l2_w ..][0..16].*, skip_v, acc);
+    }
+    return l3b + @reduce(.Add, acc);
+}
+
+fn finishFusedVnniDual32(net: *const Net, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, piece_count: usize, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+    const h = net.hidden;
+    const bucket = net.bucketOf(piece_count);
+    const wb = net.l1_blocked[bucket * DUAL_L1 * h ..].ptr;
+    const l1b = net.l1_bias[bucket * DUAL_L1 ..][0..DUAL_L1];
+    const deq: @Vector(16, f32) = @splat(l1Dequant(net));
+    var x: [MAX_HIDDEN]u8 align(64) = undefined;
+    const d0 = l1DotsFusedVnni16Store(wb, us, them, h / 2, net.qa, &x);
+    const d1 = l1DotsVnni16(wb + 16 * h, x[0..h]);
+    var z1: [DUAL_L1]f32 align(64) = undefined;
+    z1[0..16].* = @as(@Vector(16, f32), @floatFromInt(d0)) * deq + @as(@Vector(16, f32), l1b[0..16].*);
+    z1[16..32].* = @as(@Vector(16, f32), @floatFromInt(d1)) * deq + @as(@Vector(16, f32), l1b[16..32].*);
+    const l2_in = 2 * DUAL_L1;
+    const l3_in = 2 * DUAL_L2 + DUAL_L1;
+    const z3 = dualTailZ3(&z1, net.l2_weights_t[bucket * DUAL_L2 * l2_in ..][0 .. l2_in * DUAL_L2], net.l2_bias[bucket * DUAL_L2 ..][0..DUAL_L2], net.l3_weights[bucket * l3_in ..][0..l3_in], net.l3_bias[bucket]);
+    return combineOutput(net, z3, psqt, scale_percent);
+}
+
+/// Register-resident ZQBB tail (L1=32 -> [t, t^2] -> L2=32 -> [u, u^2, t] -> L3=1).
+/// Uses a compact 2-chain FMA loop (accumulating `t` and `t^2` in parallel across
+/// 2*NB independent vector chains to hide Zen3/Skylake FMA latency and cut icache)
+/// shared identically by `finishDualHeadZ3`, `finishFusedAvx2Dual32`, and
+/// `finishFusedVnniDual32` -> 100% bit-identical across AVX2 / AVX-512 / scalar.
+inline fn dualTailZ3(z1: *const [DUAL_L1]f32, l2wt: *const [2 * DUAL_L1 * DUAL_L2]f32, l2b: *const [DUAL_L2]f32, l3w: *const [2 * DUAL_L2 + DUAL_L1]f32, l3b: f32) f32 {
+    const V = VECF_L2;
+    const NB = DUAL_L2 / V;
+    comptime std.debug.assert(DUAL_L1 == 32 and DUAL_L2 == 32 and DUAL_L2 % V == 0 and NB <= 8);
+    const neg1: @Vector(16, f32) = @splat(-1.0);
+    const pos1: @Vector(16, f32) = @splat(1.0);
+    const t0 = @min(@max(@as(@Vector(16, f32), z1[0..16].*), neg1), pos1);
+    const t1 = @min(@max(@as(@Vector(16, f32), z1[16..32].*), neg1), pos1);
+    var tv: [DUAL_L1]f32 align(64) = undefined;
+    tv[0..16].* = t0;
+    tv[16..32].* = t1;
+
+    var av0: [NB]@Vector(V, f32) = undefined;
+    var av1: [NB]@Vector(V, f32) = @splat(@splat(0.0));
+    inline for (0..NB) |b| av0[b] = l2b[b * V ..][0..V].*;
+    for (0..DUAL_L1) |kk| {
+        const tk = tv[kk];
+        const h0: @Vector(V, f32) = @splat(tk);
+        const h1: @Vector(V, f32) = @splat(tk * tk);
+        const r0 = l2wt[kk * DUAL_L2 ..];
+        const r1 = l2wt[(DUAL_L1 + kk) * DUAL_L2 ..];
+        inline for (0..NB) |b| {
+            av0[b] = @mulAdd(@Vector(V, f32), h0, r0[b * V ..][0..V].*, av0[b]);
+            av1[b] = @mulAdd(@Vector(V, f32), h1, r1[b * V ..][0..V].*, av1[b]);
+        }
+    }
+    var z2: [32]f32 align(64) = undefined;
+    inline for (0..NB) |b| z2[b * V ..][0..V].* = av0[b] + av1[b];
+    const ua = @min(@max(@as(@Vector(16, f32), z2[0..16].*), neg1), pos1);
+    const ub = @min(@max(@as(@Vector(16, f32), z2[16..32].*), neg1), pos1);
+
+    // Fixed 16-lane FMA accumulation for L3: identical across AVX2 / AVX-512 / scalar.
+    var acc: @Vector(16, f32) = @splat(0.0);
+    acc = @mulAdd(@Vector(16, f32), l3w[0..16].*, ua, acc);
+    acc = @mulAdd(@Vector(16, f32), l3w[16..32].*, ub, acc);
+    acc = @mulAdd(@Vector(16, f32), l3w[32..48].*, ua * ua, acc);
+    acc = @mulAdd(@Vector(16, f32), l3w[48..64].*, ub * ub, acc);
+    acc = @mulAdd(@Vector(16, f32), l3w[64..80].*, tv[0..16].*, acc);
+    acc = @mulAdd(@Vector(16, f32), l3w[80..96].*, tv[16..32].*, acc);
+    return l3b + @reduce(.Add, acc);
+}
+
+/// Single-pass ZQBB tail (L1=8 -> [t, t^2] (16) -> L2=32 (2 KB) -> [u, u^2, t] (72) -> L3=1).
+/// Shared identically by `finishDualHeadZ3` and `finishFusedAvx2Dual8` -> 100% bit-exact.
+inline fn dualTail8Z3(z1: *const [DUAL8_L1]f32, l2wt: *const [2 * DUAL8_L1 * DUAL_L2]f32, l2b: *const [DUAL_L2]f32, l3w: *const [2 * DUAL_L2 + DUAL8_L1]f32, l3b: f32) f32 {
+    const V = VECF_L2;
+    const NB = DUAL_L2 / V;
+    comptime std.debug.assert(DUAL8_L1 == 8 and DUAL_L2 == 32 and DUAL_L2 % V == 0 and NB <= 8);
+    const neg1_8: @Vector(8, f32) = @splat(-1.0);
+    const pos1_8: @Vector(8, f32) = @splat(1.0);
+    const tv_v = @min(@max(@as(@Vector(8, f32), z1.*), neg1_8), pos1_8);
+    const tv: [DUAL8_L1]f32 = tv_v;
+
+    var av0: [NB]@Vector(V, f32) = undefined;
+    var av1: [NB]@Vector(V, f32) = @splat(@splat(0.0));
+    inline for (0..NB) |b| av0[b] = l2b[b * V ..][0..V].*;
+    inline for (0..DUAL8_L1) |kk| {
+        const tk = tv[kk];
+        const h0: @Vector(V, f32) = @splat(tk);
+        const h1: @Vector(V, f32) = @splat(tk * tk);
+        const r0 = l2wt[kk * DUAL_L2 ..];
+        const r1 = l2wt[(DUAL8_L1 + kk) * DUAL_L2 ..];
+        inline for (0..NB) |b| {
+            av0[b] = @mulAdd(@Vector(V, f32), h0, r0[b * V ..][0..V].*, av0[b]);
+            av1[b] = @mulAdd(@Vector(V, f32), h1, r1[b * V ..][0..V].*, av1[b]);
+        }
+    }
+    var z2: [32]f32 align(64) = undefined;
+    inline for (0..NB) |b| z2[b * V ..][0..V].* = av0[b] + av1[b];
+    const neg1_16: @Vector(16, f32) = @splat(-1.0);
+    const pos1_16: @Vector(16, f32) = @splat(1.0);
+    const ua = @min(@max(@as(@Vector(16, f32), z2[0..16].*), neg1_16), pos1_16);
+    const ub = @min(@max(@as(@Vector(16, f32), z2[16..32].*), neg1_16), pos1_16);
+
+    var acc: @Vector(16, f32) = @splat(0.0);
+    acc = @mulAdd(@Vector(16, f32), l3w[0..16].*, ua, acc);
+    acc = @mulAdd(@Vector(16, f32), l3w[16..32].*, ub, acc);
+    acc = @mulAdd(@Vector(16, f32), l3w[32..48].*, ua * ua, acc);
+    acc = @mulAdd(@Vector(16, f32), l3w[48..64].*, ub * ub, acc);
+    const skip_v: @Vector(8, f32) = @as(@Vector(8, f32), l3w[64..72].*) * tv_v;
+    return l3b + (@reduce(.Add, acc) + @reduce(.Add, skip_v));
 }
 
 fn finishFusedVnni(net: *const Net, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, piece_count: usize, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 { // align(64): pins hot entry placement (layout stability, not call speed)
@@ -4276,57 +8442,115 @@ inline fn l1DotsGroupRows(comptime R: usize, wb: [*]const i8, x: []const u8) @Ve
     return reduceRowsUpTo8(R, acc);
 }
 
-/// AVX2 activation of one 32-byte chunk: fillPairwiseU8's per-lane ops at
-/// ACT_LANES = 32 for l1 input bytes [i, i + 32) of the side whose accumulator
-/// half is `acc_half` (clamp to [0, qa], exact u16 product >> 8, narrow).
-inline fn act32(acc_half: *const [MAX_HIDDEN]i16, i: usize, half: usize, qa16: @Vector(32, i16)) @Vector(32, u8) {
-    const zero16: @Vector(32, i16) = @splat(0);
-    const lo: @Vector(32, i16) = acc_half[i..][0..32].*;
-    const hi: @Vector(32, i16) = acc_half[i + half ..][0..32].*;
-    const a = @min(@max(lo, zero16), qa16);
-    const b = @min(@max(hi, zero16), qa16);
-    const au: @Vector(32, u16) = @bitCast(a);
-    const bu: @Vector(32, u16) = @bitCast(b);
-    const pu: @Vector(32, u16) = (au *% bu) >> @splat(8);
-    return @intCast(pu);
+/// AVX2 activation of one 32-byte chunk in in-lane `vpackuswb` order
+/// (`[0..7, 16..23, 8..15, 24..31]`): clamp to [0, qa], exact u16 product >> 8,
+/// narrow directly without cross-lane `vpermq $0xd8` (matched at load time by
+/// `blockL1WeightsPerm32` and `perm32Offset`).
+inline fn act32Packed(acc_half: *const [MAX_HIDDEN]i16, i: usize, half: usize, qa16: @Vector(16, i16)) @Vector(32, u8) {
+    return act32PackedImpl(false, acc_half, i, half, qa16);
+}
+
+inline fn act32PackedImpl(comptime rounded: bool, acc_half: [*]const i16, i: usize, half: usize, qa16: @Vector(16, i16)) @Vector(32, u8) {
+    const zero16: @Vector(16, i16) = @splat(0);
+    const lo0: @Vector(16, i16) = (acc_half + i)[0..16].*;
+    const lo1: @Vector(16, i16) = (acc_half + i + 16)[0..16].*;
+    const hi0: @Vector(16, i16) = (acc_half + i + half)[0..16].*;
+    const hi1: @Vector(16, i16) = (acc_half + i + half + 16)[0..16].*;
+    const ca0: @Vector(16, i16) = @min(@max(lo0, zero16), qa16);
+    const ca1: @Vector(16, i16) = @min(@max(lo1, zero16), qa16);
+    // Exact negative-clamp elimination for `rounded` (QA <= 255): since
+    // `s = ca << 7` is in `[0, 32640]`, any `hi < 0` yields `vpmulhrsw(s, hi)`
+    // in `[-32640, 0]` (never wraps `i16`), which `vpackuswb` saturates to 0
+    // bit-identically across all 65,536^2 (lo, hi) pairs — saving 96 YMM ops/eval.
+    const cb0: @Vector(16, i16) = if (comptime rounded) @min(hi0, qa16) else @min(@max(hi0, zero16), qa16);
+    const cb1: @Vector(16, i16) = if (comptime rounded) @min(hi1, qa16) else @min(@max(hi1, zero16), qa16);
+    const p0: @Vector(16, u16) = if (comptime rounded) blk: {
+        // Exact ((a*b)+128)>>8 via vpmulhrsw(a<<7, b): for a,b in [0,255],
+        // a<<7 <= 32640 fits signed i16, and ((a*128*b + 16384) >> 15) == (a*b + 128) >> 8.
+        const s0: @Vector(16, i16) = ca0 << @as(@Vector(16, u4), @splat(7));
+        break :blk @bitCast(asm ("vpmulhrsw %[b], %[a], %[out]"
+            : [out] "=v" (-> @Vector(16, i16)),
+            : [a] "v" (s0),
+              [b] "v" (cb0),
+        ));
+    } else (@as(@Vector(16, u16), @bitCast(ca0)) *% @as(@Vector(16, u16), @bitCast(cb0))) >> @splat(8);
+    const p1: @Vector(16, u16) = if (comptime rounded) blk: {
+        const s1: @Vector(16, i16) = ca1 << @as(@Vector(16, u4), @splat(7));
+        break :blk @bitCast(asm ("vpmulhrsw %[b], %[a], %[out]"
+            : [out] "=v" (-> @Vector(16, i16)),
+            : [a] "v" (s1),
+              [b] "v" (cb1),
+        ));
+    } else (@as(@Vector(16, u16), @bitCast(ca1)) *% @as(@Vector(16, u16), @bitCast(cb1))) >> @splat(8);
+    // AT&T: `vpackuswb src2(p1), src1(p0), dst` -> [p0[0..7], p1[0..7], p0[8..15], p1[8..15]].
+    return asm ("vpackuswb %[p1], %[p0], %[out]"
+        : [out] "=v" (-> @Vector(32, u8)),
+        : [p0] "v" (p0),
+          [p1] "v" (p1),
+    );
+}
+
+inline fn avx2Step64(comptime R: usize, comptime store_x: bool, comptime rounded: bool, acc_ptr: [*]const i16, i: usize, half: usize, qa16: @Vector(16, i16), ones: @Vector(16, i16), acc: *[R]@Vector(8, i32), p: *[*]const i8, o: *usize, x: if (store_x) *[MAX_HIDDEN]u8 else void) void {
+    const xlo = act32PackedImpl(rounded, acc_ptr, i, half, qa16);
+    const xhi = act32PackedImpl(rounded, acc_ptr, i + 32, half, qa16);
+    if (comptime store_x) {
+        x[o.*..][0..32].* = xlo;
+        x[o.* + 32 ..][0..32].* = xhi;
+    }
+    inline for (0..R) |r| {
+        const plo = asm (std.fmt.comptimePrint("vpmaddubsw {d}(%[p]), %[x], %[pairs]", .{r * L1_BLOCK_SPAN})
+            : [pairs] "=v" (-> @Vector(16, i16)),
+            : [p] "r" (p.*),
+              [x] "v" (xlo),
+        );
+        const phi = asm (std.fmt.comptimePrint("vpmaddubsw {d}(%[p]), %[x], %[pairs]", .{r * L1_BLOCK_SPAN + 32})
+            : [pairs] "=v" (-> @Vector(16, i16)),
+            : [p] "r" (p.*),
+              [x] "v" (xhi),
+        );
+        acc[r] += madd16(plo +% phi, ones);
+    }
+    p.* += R * L1_BLOCK_SPAN;
+    if (comptime store_x) o.* += 64;
 }
 
 /// AVX2 fused l1, rows 0 to R-1 (R = 4 or 8): for each 64-byte step of the l1
 /// input (stm side, then ntm side) the two activation chunks are formed in
-/// registers (act32), stored to `x` for the second pass, and fed to
-/// l1DotsGroupRows's per-row grouped multiply (two vpmaddubsw, i16 lane add,
-/// one vpmaddwd) on the fused copy's first row group. The copy's residual
-/// groups are zero, so every lane group is within the grouped bound (no
-/// saturation, no i16 overflow): each lane is exact (lanes >= R are 0).
-inline fn l1FusedAvx2Pass1(comptime R: usize, wb: [*]const i8, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, half: usize, qa: i32, x: *[MAX_HIDDEN]u8) @Vector(8, i32) {
-    const qa16: @Vector(32, i16) = @splat(@intCast(qa));
+/// registers (`act32Packed`), optionally stored to `x` for pass 2 / residual
+/// groups (`store_x`), and fed to l1DotsGroupRows's per-row grouped multiply
+/// (two vpmaddubsw, i16 lane add, one vpmaddwd) on the fused copy's first row
+/// group. The copy's residual groups are zero, so every lane group is within
+/// the grouped bound (no saturation, no i16 overflow): each lane is exact.
+inline fn l1FusedAvx2Pass1(comptime R: usize, comptime store_x: bool, wb: [*]const i8, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, half: usize, qa: i32, x: if (store_x) *[MAX_HIDDEN]u8 else void) @Vector(8, i32) {
+    return l1FusedAvx2Pass1Impl(R, store_x, false, false, wb, us, them, half * 2, half * 2, qa, x);
+}
+
+inline fn l1FusedAvx2Pass1Impl(comptime R: usize, comptime store_x: bool, comptime rounded: bool, comptime split_ft: bool, wb: [*]const i8, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, ft_a: usize, h: usize, qa: i32, x: if (store_x) *[MAX_HIDDEN]u8 else void) @Vector(8, i32) {
+    const qa16: @Vector(16, i16) = @splat(@intCast(qa));
     var acc: [R]@Vector(8, i32) = @splat(@splat(0));
     const ones: @Vector(16, i16) = @splat(1);
     var p = wb;
     var o: usize = 0;
-    inline for (0..2) |side| {
-        const acc_half = if (side == 0) us else them;
-        var i: usize = 0;
-        while (i < half) : (i += 64) {
-            const xlo = act32(acc_half, i, half, qa16);
-            const xhi = act32(acc_half, i + 32, half, qa16);
-            x[o..][0..32].* = xlo;
-            x[o + 32 ..][0..32].* = xhi;
-            inline for (0..R) |r| {
-                const plo = asm (std.fmt.comptimePrint("vpmaddubsw {d}(%[p]), %[x], %[pairs]", .{r * L1_BLOCK_SPAN})
-                    : [pairs] "=v" (-> @Vector(16, i16)),
-                    : [p] "r" (p),
-                      [x] "v" (xlo),
-                );
-                const phi = asm (std.fmt.comptimePrint("vpmaddubsw {d}(%[p]), %[x], %[pairs]", .{r * L1_BLOCK_SPAN + 32})
-                    : [pairs] "=v" (-> @Vector(16, i16)),
-                    : [p] "r" (p),
-                      [x] "v" (xhi),
-                );
-                acc[r] += madd16(plo +% phi, ones);
+    const sides = [2][*]const i16{ us, them };
+    for (sides) |acc_half| {
+        if (comptime !split_ft) {
+            const half = h / 2;
+            var i: usize = 0;
+            while (i < half) : (i += 64) {
+                avx2Step64(R, store_x, rounded, acc_half, i, half, qa16, ones, &acc, &p, &o, x);
             }
-            p += R * L1_BLOCK_SPAN;
-            o += 64;
+        } else {
+            const half_a = ft_a / 2;
+            const half_b = (h - ft_a) / 2;
+            var i: usize = 0;
+            while (i < half_a) : (i += 64) {
+                avx2Step64(R, store_x, rounded, acc_half, i, half_a, qa16, ones, &acc, &p, &o, x);
+            }
+            const acc_b = acc_half + ft_a;
+            i = 0;
+            while (i < half_b) : (i += 64) {
+                avx2Step64(R, store_x, rounded, acc_b, i, half_b, qa16, ones, &acc, &p, &o, x);
+            }
         }
     }
     return reduceRowsUpTo8(R, acc);
@@ -4334,38 +8558,65 @@ inline fn l1FusedAvx2Pass1(comptime R: usize, wb: [*]const i8, us: *const [MAX_H
 
 /// AVX-VNNI (VEX) `vpdpbusd` on ymm: acc += u8(x) . i8(w) per 4-byte lane, exact
 /// i32 accumulation without saturation; weights from memory at displacement `disp`.
+/// Uses `"x"` (ymm0-15) instead of `"v"` (ymm0-31) because `{vex}` cannot encode ymm16-31
+/// when compiling for AVX-512 targets without AVX-512VNNI (e.g. `-Dcpu=x86_64_v4`).
 inline fn vpdpbusdYmm(acc: @Vector(8, i32), p: [*]const i8, x: @Vector(32, u8), comptime disp: usize) @Vector(8, i32) {
     return asm (std.fmt.comptimePrint("{{vex}} vpdpbusd {d}(%[p]), %[x], %[acc]", .{disp})
-        : [acc] "=v" (-> @Vector(8, i32)),
+        : [acc] "=x" (-> @Vector(8, i32)),
         : [p] "r" (p),
-          [x] "v" (x),
+          [x] "x" (x),
           [accin] "0" (acc),
     );
 }
 
-/// l1FusedAvx2Pass1 on an AVX-VNNI CPU: the same activation chunks (stored for
-/// pass 2) and the same fused copy, multiplied with two vpdpbusd per row and
-/// step. vpdpbusd neither saturates nor narrows, so each lane is the exact sum
-/// of the same u8*i8 products as the grouped kernel's.
-inline fn l1FusedAvxVnniPass1(comptime R: usize, wb: [*]const i8, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, half: usize, qa: i32, x: *[MAX_HIDDEN]u8) @Vector(8, i32) {
-    const qa16: @Vector(32, i16) = @splat(@intCast(qa));
+inline fn avxVnniStep64(comptime R: usize, comptime store_x: bool, comptime rounded: bool, acc_ptr: [*]const i16, i: usize, half: usize, qa16: @Vector(16, i16), acc: *[R]@Vector(8, i32), p: *[*]const i8, o: *usize, x: if (store_x) *[MAX_HIDDEN]u8 else void) void {
+    const xlo = act32PackedImpl(rounded, acc_ptr, i, half, qa16);
+    const xhi = act32PackedImpl(rounded, acc_ptr, i + 32, half, qa16);
+    if (comptime store_x) {
+        x[o.*..][0..32].* = xlo;
+        x[o.* + 32 ..][0..32].* = xhi;
+    }
+    inline for (0..R) |r| {
+        acc[r] = vpdpbusdYmm(acc[r], p.*, xlo, r * L1_BLOCK_SPAN);
+        acc[r] = vpdpbusdYmm(acc[r], p.*, xhi, r * L1_BLOCK_SPAN + 32);
+    }
+    p.* += R * L1_BLOCK_SPAN;
+    if (comptime store_x) o.* += 64;
+}
+
+/// l1FusedAvx2Pass1 on an AVX-VNNI CPU: the same activation chunks (optionally
+/// stored for pass 2 / residual groups) and the same fused copy, multiplied
+/// with two vpdpbusd per row and step. vpdpbusd neither saturates nor narrows,
+/// so each lane is the exact sum of the same u8*i8 products as the grouped kernel's.
+inline fn l1FusedAvxVnniPass1(comptime R: usize, comptime store_x: bool, wb: [*]const i8, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, half: usize, qa: i32, x: if (store_x) *[MAX_HIDDEN]u8 else void) @Vector(8, i32) {
+    return l1FusedAvxVnniPass1Impl(R, store_x, false, false, wb, us, them, half * 2, half * 2, qa, x);
+}
+
+inline fn l1FusedAvxVnniPass1Impl(comptime R: usize, comptime store_x: bool, comptime rounded: bool, comptime split_ft: bool, wb: [*]const i8, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, ft_a: usize, h: usize, qa: i32, x: if (store_x) *[MAX_HIDDEN]u8 else void) @Vector(8, i32) {
+    const qa16: @Vector(16, i16) = @splat(@intCast(qa));
     var acc: [R]@Vector(8, i32) = @splat(@splat(0));
     var p = wb;
     var o: usize = 0;
-    inline for (0..2) |side| {
-        const acc_half = if (side == 0) us else them;
-        var i: usize = 0;
-        while (i < half) : (i += 64) {
-            const xlo = act32(acc_half, i, half, qa16);
-            const xhi = act32(acc_half, i + 32, half, qa16);
-            x[o..][0..32].* = xlo;
-            x[o + 32 ..][0..32].* = xhi;
-            inline for (0..R) |r| {
-                acc[r] = vpdpbusdYmm(acc[r], p, xlo, r * L1_BLOCK_SPAN);
-                acc[r] = vpdpbusdYmm(acc[r], p, xhi, r * L1_BLOCK_SPAN + 32);
+    const sides = [2][*]const i16{ us, them };
+    for (sides) |acc_half| {
+        if (comptime !split_ft) {
+            const half = h / 2;
+            var i: usize = 0;
+            while (i < half) : (i += 64) {
+                avxVnniStep64(R, store_x, rounded, acc_half, i, half, qa16, &acc, &p, &o, x);
             }
-            p += R * L1_BLOCK_SPAN;
-            o += 64;
+        } else {
+            const half_a = ft_a / 2;
+            const half_b = (h - ft_a) / 2;
+            var i: usize = 0;
+            while (i < half_a) : (i += 64) {
+                avxVnniStep64(R, store_x, rounded, acc_half, i, half_a, qa16, &acc, &p, &o, x);
+            }
+            const acc_b = acc_half + ft_a;
+            i = 0;
+            while (i < half_b) : (i += 64) {
+                avxVnniStep64(R, store_x, rounded, acc_b, i, half_b, qa16, &acc, &p, &o, x);
+            }
         }
     }
     return reduceRowsUpTo8(R, acc);
@@ -4408,19 +8659,485 @@ inline fn l1ResidualRows(info: *const L1Residual, rw: [*]const i16, x: *const [M
     return acc;
 }
 
+/// Load two adjacent u8 activations `[x[off], x[off+1]]` and broadcast them as
+/// 8 pairs of i16 `[a, b, a, b, ...]` for `vpmaddwd`. Uses 2 vector ops
+/// (`vpbroadcastw` + `vpmovzxbw`) on AVX2 — zero scalar byte shifts and zero
+/// GPR->XMM cross-domain latency. 100% bit-exact.
+inline fn loadPairBroadcast16(x: [*]const u8, off: usize) @Vector(16, i16) {
+    if (comptime has_avx2 and builtin.zig_backend == .stage2_llvm) {
+        const b16 = asm ("vpbroadcastw (%[xp], %[o], 1), %[tmp]"
+            : [tmp] "=x" (-> @Vector(16, u8)),
+            : [xp] "r" (x),
+              [o] "r" (off),
+        );
+        return asm ("vpmovzxbw %[tmp], %[out]"
+            : [out] "=v" (-> @Vector(16, i16)),
+            : [tmp] "x" (b16),
+        );
+    }
+    const pair: u32 = @as(u32, x[off]) | (@as(u32, x[off + 1]) << 16);
+    return @bitCast(@as(@Vector(8, u32), @splat(pair)));
+}
+
+inline fn l1ResidualRowsDualN(comptime l1n: usize, info: *const DualL1Residual, rw: [*]const i16, x: *const [MAX_HIDDEN]u8, comptime part: usize) @Vector(8, i32) {
+    var acc: @Vector(8, i32) = @splat(0);
+    for (0..info.count) |k| {
+        inline for (0..2) |pr| {
+            const off: usize = info.off[2 * k + pr];
+            const xb = loadPairBroadcast16(x, off);
+            const wv: @Vector(16, i16) = rw[((k * 2 + pr) * l1n + part * 8) * 2 ..][0..16].*;
+            acc += madd16(wv, xb);
+        }
+    }
+    return acc;
+}
+
+/// Minimal split-half single-pair residual accumulation for Dual16 (`rows == 8`):
+/// all active residual pairs live in Section 1 (`n_both == 0`, `n_p1 == 0`),
+/// 2-way unrolled with `vpbroadcastw + vpmovzxbw`.
+inline fn l1ResidualRowsDual16Half0(info: *const DualL1Residual, rw: [*]const i16, x: *const [MAX_HIDDEN]u8) @Vector(8, i32) {
+    var a0: @Vector(8, i32) = @splat(0);
+    var a1: @Vector(8, i32) = @splat(0);
+    const n: usize = info.n_p0;
+    var k: usize = 0;
+    var w = rw;
+    while (k + 2 <= n) : (k += 2) {
+        const xb0 = loadPairBroadcast16(x, info.off[k]);
+        const xb1 = loadPairBroadcast16(x, info.off[k + 1]);
+        a0 +%= madd16Mem(w, 0, xb0);
+        a1 +%= madd16Mem(w, 32, xb1);
+        w += 32;
+    }
+    if (k < n) {
+        const xb = loadPairBroadcast16(x, info.off[k]);
+        a0 +%= madd16Mem(w, 0, xb);
+    }
+    return a0 +% a1;
+}
+
+/// Minimal split-half single-pair residual accumulation for Dual16 (`rows > 8`):
+/// runs three tight contiguous sections (`both` -> 2 `vpmaddwd`, `p0_only` -> 1
+/// `vpmaddwd`, `p1_only` -> 1 `vpmaddwd`) with `vpbroadcastw + vpmovzxbw` and
+/// 2-way unrolled accumulators (cutting residual `vpmaddwd` ops by 3.1-4.0x
+/// across all buckets vs 4-byte all-row extraction). 100% bit-exact.
+inline fn l1ResidualRowsDual16(info: *const DualL1Residual, rw: [*]const i16, x: *const [MAX_HIDDEN]u8, d0: *@Vector(8, i32), d1: *@Vector(8, i32)) void {
+    var a0: @Vector(8, i32) = @splat(0);
+    var a1: @Vector(8, i32) = @splat(0);
+    var w = rw;
+    const nb: usize = info.n_both;
+    const np0: usize = info.n_p0;
+    const np1: usize = info.n_p1;
+    for (0..nb) |k| {
+        const xb = loadPairBroadcast16(x, info.off[k]);
+        a0 +%= madd16Mem(w, 0, xb);
+        a1 +%= madd16Mem(w, 32, xb);
+        w += 32;
+    }
+    const p0_off = info.off[nb..];
+    var a0_b: @Vector(8, i32) = @splat(0);
+    var k0: usize = 0;
+    while (k0 + 2 <= np0) : (k0 += 2) {
+        const xb0 = loadPairBroadcast16(x, p0_off[k0]);
+        const xb1 = loadPairBroadcast16(x, p0_off[k0 + 1]);
+        a0 +%= madd16Mem(w, 0, xb0);
+        a0_b +%= madd16Mem(w, 32, xb1);
+        w += 32;
+    }
+    if (k0 < np0) {
+        const xb = loadPairBroadcast16(x, p0_off[k0]);
+        a0 +%= madd16Mem(w, 0, xb);
+        w += 16;
+    }
+    const p1_off = info.off[nb + np0 ..];
+    var a1_b: @Vector(8, i32) = @splat(0);
+    var k1: usize = 0;
+    while (k1 + 2 <= np1) : (k1 += 2) {
+        const xb0 = loadPairBroadcast16(x, p1_off[k1]);
+        const xb1 = loadPairBroadcast16(x, p1_off[k1 + 1]);
+        a1 +%= madd16Mem(w, 0, xb0);
+        a1_b +%= madd16Mem(w, 32, xb1);
+        w += 32;
+    }
+    if (k1 < np1) {
+        const xb = loadPairBroadcast16(x, p1_off[k1]);
+        a1 +%= madd16Mem(w, 0, xb);
+    }
+    d0.* +%= a0 +% a0_b;
+    d1.* +%= a1 +% a1_b;
+}
+
+/// Out-of-line cold Dual16 residual helpers: after load-time FT column-pair
+/// permutation, `info.count == 0` on 7/8 buckets (and <=1 on the remaining one),
+/// so keeping residual loops out-of-line saves ~1.7 KB of L1I across the 3 hot
+/// `FusedAvx2Dual16V3Entry` instantiations with zero hot call overhead.
+noinline fn applyDual16ResidualsHalf0Cold(
+    info: *const DualL1Residual,
+    rw: [*]const i16,
+    x: *const [MAX_HIDDEN]u8,
+) callconv(kernel_cc) @Vector(8, i32) {
+    @branchHint(.cold);
+    return l1ResidualRowsDual16Half0(info, rw, x);
+}
+
+noinline fn applyDual16ResidualsCold(
+    info: *const DualL1Residual,
+    rw: [*]const i16,
+    x: *const [MAX_HIDDEN]u8,
+) callconv(kernel_cc) @Vector(16, i32) {
+    @branchHint(.cold);
+    var r0: @Vector(8, i32) = @splat(0);
+    var r1: @Vector(8, i32) = @splat(0);
+    l1ResidualRowsDual16(info, rw, x, &r0, &r1);
+    return std.simd.join(r0, r1);
+}
+
 /// The fused AVX2 evaluation (activation + l1 + l2 + l3 + output) for the hot
-/// shape on buckets whose fused copy is valid; null otherwise (then the caller
-/// runs the activation pass and finishMultiActivated: identical result).
+/// shape on buckets whose fused copy is valid (ZQBA L1=16, ZQBB L1=8/16/32); null otherwise.
 inline fn evalFusedAvx2(net: *const Net, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, piece_count: usize, psqt: i64, scale_percent: u16) ?i32 {
     if (comptime !L1_FUSED_AVX2) return null;
     if (net.l1_fused.len == 0) return null;
     const bucket = net.bucketOf(piece_count);
+    if (net.rounded_pairwise or net.threat_hidden < net.hidden) {
+        if (!(net.dual_head and net.posskip_head and net.rounded_pairwise and net.l2_size == DUAL16_L1 and net.l3_size == DUAL_L2)) return null;
+        const info = &net.l1_dual_residual[bucket];
+        if (!info.ok) return null;
+        if (net.l1_avxvnni) {
+            return switch (info.rows) {
+                inline 8, 12, 14 => |r| FusedAvxVnniDual16V3Entry(r).finish(net, bucket, us, them, psqt, scale_percent),
+                else => FusedAvxVnniDual16V3Entry(DUAL16_L1).finish(net, bucket, us, them, psqt, scale_percent),
+            };
+        }
+        return switch (info.rows) {
+            inline 8, 12, 14 => |r| FusedAvx2Dual16V3Entry(r).finish(net, bucket, us, them, psqt, scale_percent),
+            else => FusedAvx2Dual16V3Entry(DUAL16_L1).finish(net, bucket, us, them, psqt, scale_percent),
+        };
+    }
+    if (net.dual_head) {
+        const info = &net.l1_dual_residual[bucket];
+        if (!info.ok) return null;
+        if (net.l2_size == DUAL8_L1 and !net.bipolar_head and !net.posskip_head) {
+            return finishFusedAvx2Dual8(net, bucket, us, them, psqt, scale_percent);
+        }
+        if (net.l2_size == DUAL16_L1) {
+            if (net.l3_size == DUAL_L2) {
+                if (net.l1_avxvnni) {
+                    if (net.posskip_head) {
+                        return switch (info.rows) {
+                            inline 8, 12, 14 => |r| FusedAvxVnniDual16Entry(r, DUAL_L2, .posskip).finish(net, bucket, us, them, psqt, scale_percent),
+                            else => FusedAvxVnniDual16Entry(DUAL16_L1, DUAL_L2, .posskip).finish(net, bucket, us, them, psqt, scale_percent),
+                        };
+                    }
+                    if (net.bipolar_head) {
+                        return switch (info.rows) {
+                            inline 8, 12, 14 => |r| FusedAvxVnniDual16Entry(r, DUAL_L2, .bipolar).finish(net, bucket, us, them, psqt, scale_percent),
+                            else => FusedAvxVnniDual16Entry(DUAL16_L1, DUAL_L2, .bipolar).finish(net, bucket, us, them, psqt, scale_percent),
+                        };
+                    }
+                    return switch (info.rows) {
+                        inline 8, 12, 14 => |r| FusedAvxVnniDual16Entry(r, DUAL_L2, .sym).finish(net, bucket, us, them, psqt, scale_percent),
+                        else => FusedAvxVnniDual16Entry(DUAL16_L1, DUAL_L2, .sym).finish(net, bucket, us, them, psqt, scale_percent),
+                    };
+                }
+                if (net.posskip_head) {
+                    return switch (info.rows) {
+                        inline 8, 12, 14 => |r| FusedAvx2Dual16Entry(r, DUAL_L2, .posskip).finish(net, bucket, us, them, psqt, scale_percent),
+                        else => FusedAvx2Dual16Entry(DUAL16_L1, DUAL_L2, .posskip).finish(net, bucket, us, them, psqt, scale_percent),
+                    };
+                }
+                if (net.bipolar_head) {
+                    return switch (info.rows) {
+                        inline 8, 12, 14 => |r| FusedAvx2Dual16Entry(r, DUAL_L2, .bipolar).finish(net, bucket, us, them, psqt, scale_percent),
+                        else => FusedAvx2Dual16Entry(DUAL16_L1, DUAL_L2, .bipolar).finish(net, bucket, us, them, psqt, scale_percent),
+                    };
+                }
+                return switch (info.rows) {
+                    inline 8, 12, 14 => |r| FusedAvx2Dual16Entry(r, DUAL_L2, .sym).finish(net, bucket, us, them, psqt, scale_percent),
+                    else => FusedAvx2Dual16Entry(DUAL16_L1, DUAL_L2, .sym).finish(net, bucket, us, them, psqt, scale_percent),
+                };
+            }
+            if (net.l3_size == DUAL_L2_64) {
+                if (net.l1_avxvnni) {
+                    if (net.posskip_head) {
+                        return switch (info.rows) {
+                            inline 8, 12, 14 => |r| FusedAvxVnniDual16Entry(r, DUAL_L2_64, .posskip).finish(net, bucket, us, them, psqt, scale_percent),
+                            else => FusedAvxVnniDual16Entry(DUAL16_L1, DUAL_L2_64, .posskip).finish(net, bucket, us, them, psqt, scale_percent),
+                        };
+                    }
+                    if (net.bipolar_head) {
+                        return switch (info.rows) {
+                            inline 8, 12, 14 => |r| FusedAvxVnniDual16Entry(r, DUAL_L2_64, .bipolar).finish(net, bucket, us, them, psqt, scale_percent),
+                            else => FusedAvxVnniDual16Entry(DUAL16_L1, DUAL_L2_64, .bipolar).finish(net, bucket, us, them, psqt, scale_percent),
+                        };
+                    }
+                    return switch (info.rows) {
+                        inline 8, 12, 14 => |r| FusedAvxVnniDual16Entry(r, DUAL_L2_64, .sym).finish(net, bucket, us, them, psqt, scale_percent),
+                        else => FusedAvxVnniDual16Entry(DUAL16_L1, DUAL_L2_64, .sym).finish(net, bucket, us, them, psqt, scale_percent),
+                    };
+                }
+                if (net.posskip_head) {
+                    return switch (info.rows) {
+                        inline 8, 12, 14 => |r| FusedAvx2Dual16Entry(r, DUAL_L2_64, .posskip).finish(net, bucket, us, them, psqt, scale_percent),
+                        else => FusedAvx2Dual16Entry(DUAL16_L1, DUAL_L2_64, .posskip).finish(net, bucket, us, them, psqt, scale_percent),
+                    };
+                }
+                if (net.bipolar_head) {
+                    return switch (info.rows) {
+                        inline 8, 12, 14 => |r| FusedAvx2Dual16Entry(r, DUAL_L2_64, .bipolar).finish(net, bucket, us, them, psqt, scale_percent),
+                        else => FusedAvx2Dual16Entry(DUAL16_L1, DUAL_L2_64, .bipolar).finish(net, bucket, us, them, psqt, scale_percent),
+                    };
+                }
+                return switch (info.rows) {
+                    inline 8, 12, 14 => |r| FusedAvx2Dual16Entry(r, DUAL_L2_64, .sym).finish(net, bucket, us, them, psqt, scale_percent),
+                    else => FusedAvx2Dual16Entry(DUAL16_L1, DUAL_L2_64, .sym).finish(net, bucket, us, them, psqt, scale_percent),
+                };
+            }
+            return null;
+        }
+        if (net.bipolar_head or net.posskip_head) return null;
+        return finishFusedAvx2Dual32(net, bucket, us, them, psqt, scale_percent);
+    }
     const info = &net.l1_residual[bucket];
     if (!info.ok) return null;
+    if (net.l1_avxvnni) {
+        return switch (info.rows) {
+            inline 4, 8, 12 => |r| FusedAvxVnniEntry(r).finish(net, bucket, us, them, psqt, scale_percent),
+            else => FusedAvxVnniEntry(HOT_L2).finish(net, bucket, us, them, psqt, scale_percent),
+        };
+    }
     return switch (info.rows) {
         inline 4, 8, 12 => |r| FusedAvx2Entry(r).finish(net, bucket, us, them, psqt, scale_percent),
         else => FusedAvx2Entry(HOT_L2).finish(net, bucket, us, them, psqt, scale_percent),
     };
+}
+
+/// Out-of-line AVX-VNNI kernel_cc entry, kept separate from `FusedAvx2Entry` so
+/// AVX2-only CPUs do not carry duplicate VNNI loops in L1I.
+fn FusedAvxVnniEntry(comptime rows: usize) type {
+    return struct {
+        noinline fn finish(net: *const Net, bucket: usize, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+            return finishFusedImpl(rows, true, true, net, bucket, us, them, psqt, scale_percent);
+        }
+    };
+}
+
+/// Out-of-line AVX2 residual entry for `rows <= 8` buckets with residual groups
+/// (`info.count != 0`): keeps the 2 KB `x` stack buffer and store-x pass out of
+/// the zero-residual `FusedAvx2Entry(4/8)` fast path.
+fn FusedAvx2ResidualEntry(comptime rows: usize) type {
+    return struct {
+        noinline fn finish(net: *const Net, bucket: usize, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+            return finishFusedImpl(rows, false, true, net, bucket, us, them, psqt, scale_percent);
+        }
+    };
+}
+
+/// Out-of-line AVX2 no-residual entry for `rows == 4` when `info.count == 0`
+/// (bucket 7 in ZQBA has `res_count > 0`, so `FusedAvx2Entry(4)` keeps the
+/// residual path inline while `FusedAvx2Entry(8)` keeps the zero-residual path
+/// inline).
+fn FusedAvx2NoResEntry(comptime rows: usize) type {
+    return struct {
+        noinline fn finish(net: *const Net, bucket: usize, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+            return finishFusedImpl(rows, false, false, net, bucket, us, them, psqt, scale_percent);
+        }
+    };
+}
+
+/// Out-of-line AVX-VNNI Dual16 kernel_cc entry (hoisted out of AVX2 entry for L1I).
+fn FusedAvxVnniDual16Entry(comptime rows: usize, comptime l2_w: usize, comptime mode: DualAct) type {
+    return struct {
+        noinline fn finish(net: *const Net, bucket: usize, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+            return finishFusedDual16Impl(rows, l2_w, mode, true, true, false, false, net, bucket, us, them, psqt, scale_percent);
+        }
+    };
+}
+
+/// Out-of-line AVX-VNNI Dual16 V3 entry (ZQBC split-FT + rounded pairwise + PosSkip).
+fn FusedAvxVnniDual16V3Entry(comptime rows: usize) type {
+    return struct {
+        noinline fn finish(net: *const Net, bucket: usize, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+            if (comptime rows == 8) {
+                if (net.l1_dual_residual[bucket].count != 0)
+                    return finishFusedDual16Impl(8, DUAL_L2, .posskip, true, true, true, true, net, bucket, us, them, psqt, scale_percent);
+                return finishFusedDual16Impl(8, DUAL_L2, .posskip, true, false, true, true, net, bucket, us, them, psqt, scale_percent);
+            }
+            return finishFusedDual16Impl(rows, DUAL_L2, .posskip, true, true, true, true, net, bucket, us, them, psqt, scale_percent);
+        }
+    };
+}
+
+/// Out-of-line AVX2 Dual16 residual entry for `rows == 8` with `info.count != 0`,
+/// keeping the `x` stack buffer out of the zero-residual 8-row fast path.
+fn FusedAvx2Dual16ResidualEntry(comptime l2_w: usize, comptime mode: DualAct) type {
+    return struct {
+        noinline fn finish(net: *const Net, bucket: usize, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+            return finishFusedDual16Impl(8, l2_w, mode, false, true, false, false, net, bucket, us, them, psqt, scale_percent);
+        }
+    };
+}
+
+fn FusedAvx2Dual16Entry(comptime rows: usize, comptime l2_w: usize, comptime mode: DualAct) type {
+    return struct {
+        fn finish(net: *const Net, bucket: usize, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+            if (comptime rows == 8) {
+                if (net.l1_dual_residual[bucket].count != 0)
+                    return FusedAvx2Dual16ResidualEntry(l2_w, mode).finish(net, bucket, us, them, psqt, scale_percent);
+                return finishFusedDual16Impl(rows, l2_w, mode, false, false, false, false, net, bucket, us, them, psqt, scale_percent);
+            }
+            return finishFusedDual16Impl(rows, l2_w, mode, false, true, false, false, net, bucket, us, them, psqt, scale_percent);
+        }
+    };
+}
+
+/// Out-of-line AVX2 Dual16 V3 entry (ZQBC split-FT + rounded pairwise + PosSkip,
+/// supporting up to DUAL_RES_MAX=384 residual groups for QB=128 on non-VNNI CPUs).
+fn FusedAvx2Dual16V3ResidualEntry() type {
+    return struct {
+        noinline fn finish(net: *const Net, bucket: usize, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+            return finishFusedDual16Impl(8, DUAL_L2, .posskip, false, true, true, true, net, bucket, us, them, psqt, scale_percent);
+        }
+    };
+}
+
+fn FusedAvx2Dual16V3Entry(comptime rows: usize) type {
+    return struct {
+        noinline fn finish(net: *const Net, bucket: usize, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+            if (comptime rows == 8) {
+                if (net.l1_dual_residual[bucket].count != 0)
+                    return FusedAvx2Dual16V3ResidualEntry().finish(net, bucket, us, them, psqt, scale_percent);
+                return finishFusedDual16Impl(8, DUAL_L2, .posskip, false, false, true, true, net, bucket, us, them, psqt, scale_percent);
+            }
+            return finishFusedDual16Impl(rows, DUAL_L2, .posskip, false, true, true, true, net, bucket, us, them, psqt, scale_percent);
+        }
+    };
+}
+
+/// Adaptive-tier fused AVX2/AVX-VNNI dual-head finisher (L1=16 with per-bucket
+/// `rows` in {8, 12, 16}, L2 in {32, 64}, <= 16 KB L1 + <= 8 KB L2 = strictly
+/// L1D-resident). Uses zero-`vpermq` `act32Packed`; when `rows == 8` and
+/// `!need_x` (`info.count == 0`), runs in ONE pass with zero `x[0..MAX_HIDDEN]`
+/// stack buffer.
+inline fn finishFusedDual16Impl(comptime rows: usize, comptime l2_w: usize, comptime mode: DualAct, comptime use_vnni: bool, comptime need_x: bool, comptime rounded: bool, comptime split_ft: bool, net: *const Net, bucket: usize, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, psqt: i64, scale_percent: u16) i32 {
+    @setEvalBranchQuota(100_000);
+    comptime std.debug.assert(rows == 8 or rows == 12 or rows == 14 or rows == DUAL16_L1);
+    comptime std.debug.assert(l2_w == DUAL_L2 or l2_w == DUAL_L2_64);
+    const h = net.hidden;
+    const ft_a = net.threat_hidden;
+    const wb = net.l1_fused[bucket * DUAL16_L1 * h ..].ptr;
+    const info = &net.l1_dual_residual[bucket];
+    const l1b = &info.l1_bias_ord;
+    const deq: @Vector(8, f32) = @splat(l1Dequant(net));
+    var z1: [DUAL16_L1]f32 align(64) = [_]f32{0.0} ** DUAL16_L1;
+    if (comptime rows == 8) {
+        var d0: @Vector(8, i32) = undefined;
+        if (comptime !need_x) {
+            d0 = if (comptime use_vnni)
+                l1FusedAvxVnniPass1Impl(8, false, rounded, split_ft, wb, us, them, ft_a, h, net.qa, {})
+            else
+                l1FusedAvx2Pass1Impl(8, false, rounded, split_ft, wb, us, them, ft_a, h, net.qa, {});
+        } else {
+            var x: [MAX_HIDDEN]u8 align(64) = undefined;
+            d0 = if (comptime use_vnni)
+                l1FusedAvxVnniPass1Impl(8, true, rounded, split_ft, wb, us, them, ft_a, h, net.qa, &x)
+            else
+                l1FusedAvx2Pass1Impl(8, true, rounded, split_ft, wb, us, them, ft_a, h, net.qa, &x);
+            if (info.count != 0) {
+                @branchHint(.cold);
+                d0 +%= applyDual16ResidualsHalf0Cold(info, net.l1_res_w.ptr + info.res_off, &x);
+            }
+        }
+        z1[0..8].* = @as(@Vector(8, f32), @floatFromInt(d0)) * deq + @as(@Vector(8, f32), l1b[0..8].*);
+    } else {
+        var x: [MAX_HIDDEN]u8 align(64) = undefined;
+        const d0 = if (comptime use_vnni)
+            l1FusedAvxVnniPass1Impl(8, true, rounded, split_ft, wb, us, them, ft_a, h, net.qa, &x)
+        else
+            l1FusedAvx2Pass1Impl(8, true, rounded, split_ft, wb, us, them, ft_a, h, net.qa, &x);
+        var d0_acc = d0;
+        var d1 = if (comptime use_vnni)
+            l1DotsAvxVnniRows(rows - 8, wb + 8 * h, x[0..h])
+        else
+            l1DotsGroupRows(rows - 8, wb + 8 * h, x[0..h]);
+        if (info.count != 0) {
+            @branchHint(.cold);
+            const res_both = applyDual16ResidualsCold(info, net.l1_res_w.ptr + info.res_off, &x);
+            const r_arr: [16]i32 = res_both;
+            d0_acc +%= r_arr[0..8].*;
+            d1 +%= r_arr[8..16].*;
+        }
+        z1[0..8].* = @as(@Vector(8, f32), @floatFromInt(d0_acc)) * deq + @as(@Vector(8, f32), l1b[0..8].*);
+        z1[8..16].* = @as(@Vector(8, f32), @floatFromInt(d1)) * deq + @as(@Vector(8, f32), l1b[8..16].*);
+    }
+    const l2_in = 2 * DUAL16_L1;
+    const l3_in = if (mode == .posskip) l2_w + DUAL16_L1 else 2 * l2_w + DUAL16_L1;
+    const l2wt_ord: ?*const [2 * DUAL16_L1 * l2_w]f32 = if (net.l2_weights_ord.len != 0)
+        net.l2_weights_ord[bucket * l2_w * l2_in ..][0 .. l2_in * l2_w]
+    else
+        null;
+    const z3 = dualTail16Z3(l2_w, rows, mode, &z1, net.l2_weights_t[bucket * l2_w * l2_in ..][0 .. l2_in * l2_w], l2wt_ord, net.l2_bias[bucket * l2_w ..][0..l2_w], net.l3_weights[bucket * l3_in ..][0..l3_in], net.l3_bias[bucket], info);
+    return combineOutput(net, z3, psqt, scale_percent);
+}
+
+/// Single-pass fused AVX2 dual-head finisher (L1=8, L2=32, 10 KB total weights):
+/// zero second pass, zero `vpermq` via `act32Packed`, and zero `x[0..1024]` stack
+/// spill when `info.count == 0`.
+fn finishFusedAvx2Dual8(net: *const Net, bucket: usize, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+    @setEvalBranchQuota(100_000);
+    const h = net.hidden;
+    const wb = net.l1_fused[bucket * DUAL8_L1 * h ..].ptr;
+    const l1b = net.l1_bias[bucket * DUAL8_L1 ..][0..DUAL8_L1];
+    const info = &net.l1_dual_residual[bucket];
+    const deq: @Vector(8, f32) = @splat(l1Dequant(net));
+    var d: @Vector(8, i32) = undefined;
+    if (info.count == 0) {
+        d = if (net.l1_avxvnni)
+            l1FusedAvxVnniPass1(8, false, wb, us, them, h / 2, net.qa, {})
+        else
+            l1FusedAvx2Pass1(8, false, wb, us, them, h / 2, net.qa, {});
+    } else {
+        var x: [MAX_HIDDEN]u8 align(64) = undefined;
+        d = if (net.l1_avxvnni)
+            l1FusedAvxVnniPass1(8, true, wb, us, them, h / 2, net.qa, &x)
+        else
+            l1FusedAvx2Pass1(8, true, wb, us, them, h / 2, net.qa, &x);
+        const rw = net.l1_res_w[bucket * DUAL_RES_MAX * 2 * DUAL8_L1 * 2 ..].ptr;
+        d +%= l1ResidualRowsDualN(DUAL8_L1, info, rw, &x, 0);
+    }
+    const z1: [DUAL8_L1]f32 = @as(@Vector(8, f32), @floatFromInt(d)) * deq + @as(@Vector(8, f32), l1b.*);
+    const l2_in = 2 * DUAL8_L1;
+    const l3_in = 2 * DUAL_L2 + DUAL8_L1;
+    const z3 = dualTail8Z3(&z1, net.l2_weights_t[bucket * DUAL_L2 * l2_in ..][0 .. l2_in * DUAL_L2], net.l2_bias[bucket * DUAL_L2 ..][0..DUAL_L2], net.l3_weights[bucket * l3_in ..][0..l3_in], net.l3_bias[bucket]);
+    return combineOutput(net, z3, psqt, scale_percent);
+}
+
+fn finishFusedAvx2Dual32(net: *const Net, bucket: usize, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 {
+    @setEvalBranchQuota(100_000);
+    const h = net.hidden;
+    const wb = net.l1_fused[bucket * DUAL_L1 * h ..].ptr;
+    const l1b = net.l1_bias[bucket * DUAL_L1 ..][0..DUAL_L1];
+    const info = &net.l1_dual_residual[bucket];
+    const rw = net.l1_res_w[bucket * DUAL_RES_MAX * 2 * DUAL_L1 * 2 ..].ptr;
+    const deq: @Vector(8, f32) = @splat(l1Dequant(net));
+    var x: [MAX_HIDDEN]u8 align(64) = undefined;
+    var d: [4]@Vector(8, i32) = undefined;
+    if (net.l1_avxvnni) {
+        d[0] = l1FusedAvxVnniPass1(8, true, wb, us, them, h / 2, net.qa, &x);
+        for (1..4) |part| d[part] = l1DotsAvxVnniRows(8, wb + part * 8 * h, x[0..h]);
+    } else {
+        d[0] = l1FusedAvx2Pass1(8, true, wb, us, them, h / 2, net.qa, &x);
+        for (1..4) |part| d[part] = l1DotsGroupRows(8, wb + part * 8 * h, x[0..h]);
+    }
+    if (info.count != 0) {
+        inline for (0..4) |part| d[part] +%= l1ResidualRowsDualN(DUAL_L1, info, rw, &x, part);
+    }
+    var z1: [DUAL_L1]f32 align(64) = undefined;
+    inline for (0..4) |part| {
+        z1[part * 8 ..][0..8].* = @as(@Vector(8, f32), @floatFromInt(d[part])) * deq + @as(@Vector(8, f32), l1b[part * 8 ..][0..8].*);
+    }
+    const l2_in = 2 * DUAL_L1;
+    const l3_in = 2 * DUAL_L2 + DUAL_L1;
+    const z3 = dualTailZ3(&z1, net.l2_weights_t[bucket * DUAL_L2 * l2_in ..][0 .. l2_in * DUAL_L2], net.l2_bias[bucket * DUAL_L2 ..][0..DUAL_L2], net.l3_weights[bucket * l3_in ..][0..l3_in], net.l3_bias[bucket]);
+    return combineOutput(net, z3, psqt, scale_percent);
 }
 
 /// The out-of-line kernel_cc entry of finishFusedAvx2 for one row count
@@ -4428,7 +9145,17 @@ inline fn evalFusedAvx2(net: *const Net, us: *const [MAX_HIDDEN]i16, them: *cons
 fn FusedAvx2Entry(comptime rows: usize) type {
     return struct {
         fn finish(net: *const Net, bucket: usize, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, psqt: i64, scale_percent: u16) align(64) callconv(kernel_cc) i32 { // align(64): pins hot entry placement (layout stability, not call speed)
-            return finishFusedAvx2(rows, net, bucket, us, them, psqt, scale_percent);
+            if (comptime rows == 4) {
+                if (net.l1_residual[bucket].count == 0)
+                    return FusedAvx2NoResEntry(rows).finish(net, bucket, us, them, psqt, scale_percent);
+                return finishFusedImpl(rows, false, true, net, bucket, us, them, psqt, scale_percent);
+            }
+            if (comptime rows == 8) {
+                if (net.l1_residual[bucket].count != 0)
+                    return FusedAvx2ResidualEntry(rows).finish(net, bucket, us, them, psqt, scale_percent);
+                return finishFusedImpl(rows, false, false, net, bucket, us, them, psqt, scale_percent);
+            }
+            return finishFusedImpl(rows, false, true, net, bucket, us, them, psqt, scale_percent);
         }
     };
 }
@@ -4458,12 +9185,22 @@ inline fn l1RowOrder(comptime rows: usize, lo: @Vector(8, i32), hi: @Vector(8, i
     return out;
 }
 
-/// The fused AVX2 finisher for a bucket whose fused copy has `rows` leading
-/// rows (L1Residual): the kernels multiply only those rows, every later row's
-/// dot is exactly 0 (all-zero weights, residual pairs included), and the dots
-/// return to l1 row order before the unchanged dequant/screlu/l2/l3 tail, so
-/// every l1 dot, and hence the result, equals the 16-row computation.
-inline fn finishFusedAvx2(comptime rows: usize, net: *const Net, bucket: usize, us: *const [MAX_HIDDEN]i16, them: *const [MAX_HIDDEN]i16, psqt: i64, scale_percent: u16) i32 {
+/// The fused AVX2/AVX-VNNI finisher for a bucket whose fused copy has `rows`
+/// leading rows (L1Residual): the kernels multiply only those rows, every later
+/// row's dot is exactly 0 (all-zero weights, residual pairs included), and the
+/// dots return to l1 row order before the unchanged dequant/screlu/l2/l3 tail,
+/// so every l1 dot, and hence the result, equals the 16-row computation.
+inline fn finishFusedImpl(
+    comptime rows: usize,
+    comptime use_vnni: bool,
+    comptime need_x: bool,
+    net: *const Net,
+    bucket: usize,
+    us: *const [MAX_HIDDEN]i16,
+    them: *const [MAX_HIDDEN]i16,
+    psqt: i64,
+    scale_percent: u16,
+) i32 {
     comptime std.debug.assert(rows == 4 or rows == 8 or rows == 12 or rows == HOT_L2);
     const first = if (rows == 4) 4 else 8;
     const h = net.hidden;
@@ -4472,14 +9209,22 @@ inline fn finishFusedAvx2(comptime rows: usize, net: *const Net, bucket: usize, 
     const info = &net.l1_residual[bucket];
     const rw = net.l1_res_w[bucket * L1_RES_MAX * 2 * HOT_L2 * 2 ..].ptr;
     const l1_dequant = l1Dequant(net);
-    var x: [MAX_HIDDEN]u8 align(64) = undefined;
     var lo: @Vector(8, i32) = undefined;
     var hi: @Vector(8, i32) = @splat(0);
-    if (net.l1_avxvnni) {
-        lo = l1FusedAvxVnniPass1(first, wb, us, them, h / 2, net.qa, &x) +% l1ResidualRows(info, rw, &x, 0);
-        if (rows > 8) hi = l1DotsAvxVnniRows(rows - 8, wb + 8 * h, x[0..h]) +% l1ResidualRows(info, rw, &x, 1);
+    if (comptime !need_x) {
+        // rows <= 8 and info.count == 0: no stack `x` buffer, no residual pass.
+        lo = l1FusedAvx2Pass1(first, false, wb, us, them, h / 2, net.qa, {});
+    } else if (comptime use_vnni) {
+        if (rows <= 8 and info.count == 0) {
+            lo = l1FusedAvxVnniPass1(first, false, wb, us, them, h / 2, net.qa, {});
+        } else {
+            var x: [MAX_HIDDEN]u8 align(64) = undefined;
+            lo = l1FusedAvxVnniPass1(first, true, wb, us, them, h / 2, net.qa, &x) +% l1ResidualRows(info, rw, &x, 0);
+            if (rows > 8) hi = l1DotsAvxVnniRows(rows - 8, wb + 8 * h, x[0..h]) +% l1ResidualRows(info, rw, &x, 1);
+        }
     } else {
-        lo = l1FusedAvx2Pass1(first, wb, us, them, h / 2, net.qa, &x) +% l1ResidualRows(info, rw, &x, 0);
+        var x: [MAX_HIDDEN]u8 align(64) = undefined;
+        lo = l1FusedAvx2Pass1(first, true, wb, us, them, h / 2, net.qa, &x) +% l1ResidualRows(info, rw, &x, 0);
         if (rows > 8) hi = l1DotsGroupRows(rows - 8, wb + 8 * h, x[0..h]) +% l1ResidualRows(info, rw, &x, 1);
     }
     if (rows < HOT_L2) {
@@ -4580,6 +9325,16 @@ inline fn reduceRows16(a: [16]@Vector(16, i32)) @Vector(16, i32) {
         }
     }.f);
     return @shuffle(i32, s, undefined, order);
+}
+
+/// reduceRows16 for R <= 16 row accumulators: lane k < R = total of row k,
+/// lanes >= R = 0 (missing rows reduce as zero accumulators).
+inline fn reduceRowsUpTo16(comptime R: usize, a: [R]@Vector(16, i32)) @Vector(16, i32) {
+    comptime std.debug.assert(R >= 1 and R <= 16);
+    if (R == 16) return reduceRows16(a);
+    var full: [16]@Vector(16, i32) = @splat(@splat(0));
+    inline for (0..R) |r| full[r] = a[r];
+    return reduceRows16(full);
 }
 
 /// 8 row accumulators (8 i32 lanes each) -> lane k = total of row k:
@@ -4838,6 +9593,14 @@ inline fn quantPsqt(x: f32) i32 {
     return @intFromFloat(@round(@as(f64, x) * @as(f64, @floatFromInt(@as(i64, 1) << PSQT_Q))));
 }
 
+inline fn quantPsqtI16(x: f32, q: u6) i16 {
+    return @intFromFloat(@round(@as(f64, x) * @as(f64, @floatFromInt(@as(i64, 1) << q))));
+}
+
+inline fn quantPsqtI64(x: f32, q: u6) i64 {
+    return @intFromFloat(@round(@as(f64, x) * @as(f64, @floatFromInt(@as(i64, 1) << q))));
+}
+
 fn readF32(bytes: []const u8, idx: *usize) f32 {
     const v: f32 = @bitCast(std.mem.readInt(u32, bytes[idx.*..][0..4], .little));
     idx.* += 4;
@@ -4888,13 +9651,15 @@ const MAX_SCALE_PERCENT_FACTOR: f64 = 4.0;
 /// pair (each piece attacks at most 8 others), with room to spare.
 const MAX_ACTIVE_PSQT_ROWS: f64 = 32 + 32 * 8 * 2;
 
-/// The activations feeding l3 are screlu outputs in [0, 1], so for each bucket
-/// |z3| <= |l3_bias| + sum|l3_weights|, and the score is z3 * scale.
+/// The activations feeding l3 lie in [0, 1] (SCReLU) or [-1, 1] (ZQBB dual-act
+/// + skip), so for each bucket |z3| <= |l3_bias| + sum|l3_weights|, and the
+/// score is z3 * scale.
 fn layerstackScoreFits(net: *const Net) bool {
     const scale: f64 = @floatFromInt(@abs(@as(i64, net.scale)));
+    const l3_in: usize = if (net.posskip_head) net.l3_size + net.l2_size else if (net.dual_head) 2 * net.l3_size + net.l2_size else net.l3_size;
     for (0..net.buckets) |bucket| {
         var bound: f64 = @abs(@as(f64, net.l3_bias[bucket]));
-        for (net.l3_weights[bucket * net.l3_size ..][0..net.l3_size]) |w| bound += @abs(@as(f64, w));
+        for (net.l3_weights[bucket * l3_in ..][0..l3_in]) |w| bound += @abs(@as(f64, w));
         if (!(bound * scale * MAX_SCALE_PERCENT_FACTOR < SCORE_TERM_LIMIT)) return false;
     }
     return true;
@@ -4928,22 +9693,61 @@ fn psqtScoreFits(net: *const Net, rows: usize) bool {
 fn pawnDeadRowsZero(net: *const Net) bool {
     if (net.pawn_inputs == 0) return true;
     const h = net.hidden;
+    const pb = net.psqt_buckets;
     const base = net.king_buckets * INPUTS + net.threat_inputs;
     for (0..net.pawn_inputs) |p| {
         if (pawnpairs_mod.LIVE[p]) continue;
-        if (net.psqtw[base + p] != 0) return false;
+        if (net.pawn_psqt_bucketed) {
+            const hk_n = net.king_buckets * INPUTS;
+            for (0..pb) |b| if (net.psqtw16[(hk_n + p) * pb + b] != 0) return false;
+        } else if (net.threat_psqt_shared) {
+            if (net.psqtw[net.threat_inputs + p] != 0) return false;
+        } else if (net.psqtw16.len != 0) {
+            for (0..pb) |b| if (net.psqtw16[(base + p) * pb + b] != 0) return false;
+        } else {
+            for (0..pb) |b| if (net.psqtw[(base + p) * pb + b] != 0) return false;
+        }
         for (net.pawn_w8[p * h ..][0..h]) |w| if (w != 0) return false;
     }
     return true;
 }
 
 fn psqtScoreFitsActive(net: *const Net, rows: usize, active_rows: f64) bool {
-    var largest: u64 = 0;
-    for (net.psqtw[0..rows]) |w| largest = @max(largest, @abs(@as(i64, w)));
     var largest_bias: u64 = 0;
     for (net.psqtb) |b| largest_bias = @max(largest_bias, @abs(b));
-    const unit: f64 = @floatFromInt(@as(i64, 1) << PSQT_Q);
     const scale: f64 = @floatFromInt(@abs(@as(i64, net.scale)));
+    if (net.pawn_psqt_bucketed) {
+        var max_hp: u64 = 0;
+        for (net.psqtw16[0 .. (net.king_buckets * INPUTS + net.pawn_inputs) * net.psqt_buckets]) |w| {
+            max_hp = @max(max_hp, @abs(@as(i64, w)));
+        }
+        var max_th: u64 = 0;
+        for (net.psqtw[0..net.threat_inputs]) |w| max_th = @max(max_th, @abs(@as(i64, w)));
+        const unit_hp: f64 = @floatFromInt(@as(i64, 1) << net.psqt_q);
+        const unit_th: f64 = @floatFromInt(@as(i64, 1) << PSQT_Q);
+        const hp_active: f64 = 32.0 + @as(f64, @floatFromInt(pawnpairs_mod.MAX_ACTIVE));
+        const bound = (@as(f64, @floatFromInt(max_hp)) * hp_active) / unit_hp +
+            (@as(f64, @floatFromInt(max_th)) * MAX_ACTIVE_PSQT_ROWS + @as(f64, @floatFromInt(largest_bias))) / unit_th;
+        return bound * scale * MAX_SCALE_PERCENT_FACTOR < SCORE_TERM_LIMIT;
+    }
+    if (net.threat_psqt_shared) {
+        var max_h: u64 = 0;
+        for (net.psqtw16[0 .. net.king_buckets * INPUTS * net.psqt_buckets]) |w| max_h = @max(max_h, @abs(@as(i64, w)));
+        var max_tp: u64 = 0;
+        for (net.psqtw[0 .. net.threat_inputs + net.pawn_inputs]) |w| max_tp = @max(max_tp, @abs(@as(i64, w)));
+        const unit_h: f64 = @floatFromInt(@as(i64, 1) << net.psqt_q);
+        const unit_tp: f64 = @floatFromInt(@as(i64, 1) << PSQT_Q);
+        const bound = (@as(f64, @floatFromInt(max_h)) * 32.0) / unit_h +
+            (@as(f64, @floatFromInt(max_tp)) * active_rows + @as(f64, @floatFromInt(largest_bias))) / unit_tp;
+        return bound * scale * MAX_SCALE_PERCENT_FACTOR < SCORE_TERM_LIMIT;
+    }
+    var largest: u64 = 0;
+    if (net.psqtw16.len != 0) {
+        for (net.psqtw16[0..rows]) |w| largest = @max(largest, @abs(@as(i64, w)));
+    } else {
+        for (net.psqtw[0..rows]) |w| largest = @max(largest, @abs(@as(i64, w)));
+    }
+    const unit: f64 = @floatFromInt(@as(i64, 1) << net.psqt_q);
     const bound = (@as(f64, @floatFromInt(largest)) * active_rows + @as(f64, @floatFromInt(largest_bias))) / unit;
     return bound * scale * MAX_SCALE_PERCENT_FACTOR < SCORE_TERM_LIMIT;
 }
@@ -4956,18 +9760,26 @@ test "nnue768 evaluates a material imbalance from the side to move" {
     // Build a tiny synthetic net: validate the load round-trip + that evaluate
     // runs and is sign-correct on a constructed net.
     const net = try allocator.create(Net);
+    net.feature_weights_i8 = &.{};
+    net.halfka_row_stride = 0;
+    net.halfka_out_packed = &.{};
     net.l1_byte_weights = &.{};
     net.l1_permutations = [_]pair_permutation.Permutation{.{}} ** MAX_BUCKETS;
     net.l1_blocked = &.{};
     net.l1_fused = &.{};
     net.l1_res_w = &.{};
+    net.l2_weights_ord = &.{};
     net.l1_residual = [_]L1Residual{.{}} ** MAX_BUCKETS;
+    net.l1_dual_residual = [_]DualL1Residual{.{}} ** MAX_BUCKETS;
     net.l1_avxvnni = false;
+    net.eval_v3_fn = [_]?EvalV3Fn{null} ** MAX_BUCKETS;
     defer net.destroy(allocator);
     net.scale = 400;
     net.qa = 255;
     net.qb = 64;
+    net.l1_dequant = computeL1Dequant(net.qa, net.qb);
     net.hidden = H;
+    net.threat_hidden = H;
     net.buckets = 1;
     net.initBucketTable();
     net.king_buckets = 1;
@@ -4979,6 +9791,17 @@ test "nnue768 evaluates a material imbalance from the side to move" {
     net.threats = false;
     net.full_threats = false;
     net.multilayer = false;
+    net.dual_head = false;
+    net.bipolar_head = false;
+    net.posskip_head = false;
+    net.rounded_pairwise = false;
+    net.psqtw = &.{};
+    net.psqtw16 = &.{};
+    net.psqtb = &.{};
+    net.psqt_buckets = 1;
+    net.psqt_q = PSQT_Q;
+    net.threat_psqt_shared = false;
+    net.pawn_psqt_bucketed = false;
     net.tail_flushed = 0;
     net.threat_w8 = &.{};
     net.pawn_inputs = 0;
@@ -5065,7 +9888,7 @@ test "the embedded net's layers after the first hold no vanished value" {
 const TreeVerifier = struct {
     net: *const Net,
     finny: *FinnyTable,
-    fn walk(self: TreeVerifier, pos: *position.Position, acc: *const Accumulator, depth: u8) !void {
+    fn walk(self: TreeVerifier, pos: *position.Position, acc: *const Accumulator, depth: u8, ply: usize) !void {
         const legal = @import("../movegen/legal.zig");
         // The maintained accumulator (incremental + finny king-refresh, plus the
         // ZQB5 threat bitsets / PSQT scalars for threats nets) must evaluate
@@ -5085,8 +9908,13 @@ const TreeVerifier = struct {
             var child: Accumulator = undefined;
             var chg: [MAX_MOVE_CHANGES]Change = undefined;
             const nchg = decodeMoveChanges(mv, &state, &chg);
-            child.applyMove(acc, self.net, mv, &state, pos, self.finny, chg[0..nchg]);
-            try self.walk(pos, &child, depth - 1);
+            if (self.net.threats and !self.net.full_threats) {
+                const aux = self.finny.lean_aux.?;
+                child.applyMoveWithLean(acc, self.net, mv, &state, pos, self.finny, &aux.accs[ply + 1], &aux.accs[ply], chg[0..nchg]);
+            } else {
+                child.applyMove(acc, self.net, mv, &state, pos, self.finny, chg[0..nchg]);
+            }
+            try self.walk(pos, &child, depth - 1, ply + 1);
             make_unmake.unmakeMove(pos, mv, &state);
         }
     }
@@ -5162,6 +9990,10 @@ test "nnue768 ZQB7 bucketed-psqt incremental matches refresh over a game tree" {
 
     const finny = try allocator.create(FinnyTable);
     defer allocator.destroy(finny);
+    const lean_aux = try allocator.create(LeanThreatAux);
+    defer allocator.destroy(lean_aux);
+    lean_aux.* = .{};
+    finny.* = .{ .lean_aux = lean_aux };
     const cases = [_]struct { f: []const u8, d: u8 }{
         .{ .f = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", .d = 2 },
         .{ .f = "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", .d = 2 }, // captures + castling (bucket crossings)
@@ -5172,9 +10004,9 @@ test "nnue768 ZQB7 bucketed-psqt incremental matches refresh over a game tree" {
     for (cases) |c| {
         var pos = try fen.parse(c.f);
         var root_acc: Accumulator = undefined;
-        root_acc.refresh(net, &pos);
+        root_acc.refreshWithLean(net, &pos, &lean_aux.accs[0]);
         finny.reset();
-        try (TreeVerifier{ .net = net, .finny = finny }).walk(&pos, &root_acc, c.d);
+        try (TreeVerifier{ .net = net, .finny = finny }).walk(&pos, &root_acc, c.d, 0);
     }
 }
 
@@ -5264,6 +10096,10 @@ test "nnue768 ZQB8 layerstack incremental matches refresh over a game tree" {
 
     const finny = try allocator.create(FinnyTable);
     defer allocator.destroy(finny);
+    const lean_aux = try allocator.create(LeanThreatAux);
+    defer allocator.destroy(lean_aux);
+    lean_aux.* = .{};
+    finny.* = .{ .lean_aux = lean_aux };
     const cases = [_]struct { f: []const u8, d: u8 }{
         .{ .f = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", .d = 2 },
         .{ .f = "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", .d = 2 }, // captures + castling
@@ -5274,9 +10110,9 @@ test "nnue768 ZQB8 layerstack incremental matches refresh over a game tree" {
     for (cases) |c| {
         var pos = try fen.parse(c.f);
         var root_acc: Accumulator = undefined;
-        root_acc.refresh(net, &pos);
+        root_acc.refreshWithLean(net, &pos, &lean_aux.accs[0]);
         finny.reset();
-        try (TreeVerifier{ .net = net, .finny = finny }).walk(&pos, &root_acc, c.d);
+        try (TreeVerifier{ .net = net, .finny = finny }).walk(&pos, &root_acc, c.d, 0);
     }
 }
 
@@ -5882,6 +10718,13 @@ test "nnue768 incremental accumulator matches full refresh over a game tree" {
     if (net.full_threats) return error.SkipZigTest;
     const finny = try allocator.create(FinnyTable);
     defer allocator.destroy(finny);
+    const lean_aux: ?*LeanThreatAux = if (net.threats) blk: {
+        const aux = try allocator.create(LeanThreatAux);
+        aux.* = .{};
+        break :blk aux;
+    } else null;
+    defer if (lean_aux) |aux| allocator.destroy(aux);
+    finny.* = .{ .lean_aux = lean_aux };
     const cases = [_]struct { f: []const u8, d: u8 }{
         .{ .f = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", .d = 3 },
         .{ .f = "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", .d = 2 }, // captures + castling
@@ -5891,9 +10734,9 @@ test "nnue768 incremental accumulator matches full refresh over a game tree" {
     for (cases) |c| {
         var pos = try fen.parse(c.f);
         var root_acc: Accumulator = undefined;
-        root_acc.refresh(net, &pos);
+        root_acc.refreshWithLean(net, &pos, if (lean_aux) |aux| &aux.accs[0] else null);
         finny.reset();
-        try (TreeVerifier{ .net = net, .finny = finny }).walk(&pos, &root_acc, c.d);
+        try (TreeVerifier{ .net = net, .finny = finny }).walk(&pos, &root_acc, c.d, 0);
     }
 }
 
@@ -5913,18 +10756,26 @@ fn expandMirrorTable(layout: [32]u8) [64]u8 {
 fn buildTestNet(allocator: std.mem.Allocator, hidden: usize, king_buckets: usize, mirror: bool, table: [64]u8) !*Net {
     const inputs = INPUTS * king_buckets;
     const net = try allocator.create(Net);
+    net.feature_weights_i8 = &.{};
+    net.halfka_row_stride = 0;
+    net.halfka_out_packed = &.{};
     net.l1_byte_weights = &.{};
     net.l1_permutations = [_]pair_permutation.Permutation{.{}} ** MAX_BUCKETS;
     net.l1_blocked = &.{};
     net.l1_fused = &.{};
     net.l1_res_w = &.{};
+    net.l2_weights_ord = &.{};
     net.l1_residual = [_]L1Residual{.{}} ** MAX_BUCKETS;
+    net.l1_dual_residual = [_]DualL1Residual{.{}} ** MAX_BUCKETS;
     net.l1_avxvnni = false;
+    net.eval_v3_fn = [_]?EvalV3Fn{null} ** MAX_BUCKETS;
     errdefer allocator.destroy(net);
     net.scale = 400;
     net.qa = 255;
     net.qb = 64;
+    net.l1_dequant = computeL1Dequant(net.qa, net.qb);
     net.hidden = hidden;
+    net.threat_hidden = hidden;
     net.buckets = 1;
     net.initBucketTable();
     net.king_buckets = king_buckets;
@@ -5936,6 +10787,17 @@ fn buildTestNet(allocator: std.mem.Allocator, hidden: usize, king_buckets: usize
     net.threats = false;
     net.full_threats = false;
     net.multilayer = false;
+    net.dual_head = false;
+    net.bipolar_head = false;
+    net.posskip_head = false;
+    net.rounded_pairwise = false;
+    net.psqtw = &.{};
+    net.psqtw16 = &.{};
+    net.psqtb = &.{};
+    net.psqt_buckets = 1;
+    net.psqt_q = PSQT_Q;
+    net.threat_psqt_shared = false;
+    net.pawn_psqt_bucketed = false;
     net.tail_flushed = 0;
     net.threat_w8 = &.{};
     net.pawn_inputs = 0;
@@ -5965,6 +10827,7 @@ test "nnue768 HalfKA incremental accumulator matches full refresh (king buckets 
     defer net.destroy(allocator);
     const finny = try allocator.create(FinnyTable);
     defer allocator.destroy(finny);
+    finny.* = .{};
     const cases = [_]struct { f: []const u8, d: u8 }{
         .{ .f = "8/8/8/3k4/3K4/8/8/8 w - - 0 1", .d = 4 }, // king walk: repeated bucket/flip changes -> finny warm-diff
         .{ .f = "4k3/8/8/4r3/4K3/8/8/8 w - - 0 1", .d = 2 }, // king capture (Kxe5)
@@ -5977,7 +10840,7 @@ test "nnue768 HalfKA incremental accumulator matches full refresh (king buckets 
         var root_acc: Accumulator = undefined;
         root_acc.refresh(net, &pos);
         finny.reset();
-        try (TreeVerifier{ .net = net, .finny = finny }).walk(&pos, &root_acc, c.d);
+        try (TreeVerifier{ .net = net, .finny = finny }).walk(&pos, &root_acc, c.d, 0);
     }
 }
 
@@ -6093,7 +10956,7 @@ test "nnue768 HalfKA feature mapping matches the bullet reference (king-relative
 
 test "grouped AVX2 byte dots equal the scalar dot at activation extremes" {
     if (comptime !has_avx2 or has_avx512vnni or builtin.zig_backend != .stage2_llvm) return;
-    for ([_]usize{ 64, 128, 1024, 2048 }) |n| {
+    for ([_]usize{ 64, 128, 1024, 1600 }) |n| {
         var original: [4 * MAX_HIDDEN]i8 = undefined;
         for (0..4) |row| {
             for (0..n) |i| original[row * n + i] = @intCast(@as(i32, @intCast((i * 17 + row * 7) % 11)) - 5);
@@ -6133,7 +10996,7 @@ test "grouped AVX2 byte dots equal the scalar dot at activation extremes" {
 
 test "permuted AVX2 byte dots preserve full-range activations and scalar tails" {
     if (comptime !has_avx2 or has_avx512vnni or builtin.zig_backend != .stage2_llvm) return;
-    for ([_]usize{ 32, 64, 66, 1024, 1536, 2048 }) |n| {
+    for ([_]usize{ 32, 64, 66, 1024, 1536, 1600 }) |n| {
         var original: [4 * MAX_HIDDEN]i8 = undefined;
         for (0..4) |row| {
             for (0..n) |i| original[row * n + i] = @intCast(@as(i32, @intCast((i * 17 + row * 7) % 31)) - 15);
@@ -6190,7 +11053,7 @@ test "blocked l1 dots equal the scalar dot and the row-major kernels" {
     if (comptime L1_BLOCK_ROWS == 0) return error.SkipZigTest;
     const R = L1_BLOCK_ROWS;
     var rng: u32 = 0x9E3779B9;
-    for ([_]usize{ 64, 128, 256, 1024, 2048 }) |n| {
+    for ([_]usize{ 64, 128, 256, 1024, 1600 }) |n| {
         // Two blocked groups, weights with the grouped kernel's outlier shapes
         // (AVX2 must first pass the four-byte lane proof, exactly as at load).
         const rows = 2 * R;
@@ -6250,6 +11113,7 @@ test "blocked l1 forward matches the row-major forward bit-for-bit on the embedd
     const allocator = std.testing.allocator;
     const net = try loadDefault(allocator);
     defer net.destroy(allocator);
+    if (net.dual_head and (!has_avx512vnni or net.l2_size == DUAL16_L1)) return error.SkipZigTest;
     // The shipped net's shape is covered, so load built the blocked copy.
     try std.testing.expect(net.l1_blocked.len == net.l1_weights.len);
     const h = net.hidden;
@@ -6292,6 +11156,7 @@ test "register-resident hot finisher equals the general finisher bit-for-bit on 
     const allocator = std.testing.allocator;
     const net = try loadDefault(allocator);
     defer net.destroy(allocator);
+    if (net.dual_head) return error.SkipZigTest;
     const h = net.hidden;
     var rng: u32 = 0x5EED1234;
     var hot_buckets: usize = 0;
@@ -6339,8 +11204,8 @@ test "fused VNNI activation+l1 evaluation equals the activation pass + finisher 
         const sp: u16 = if (trial % 5 == 0) 44 else 100;
         const fused = evalFusedVnni(net, &halves[0], &halves[1], pc, psqt, sp) orelse return error.TestUnexpectedResult;
         var p_u8: [MAX_HIDDEN]u8 align(64) = undefined;
-        fillPairwiseU8(p_u8[0 .. h / 2], halves[0][0..h], net.qa);
-        fillPairwiseU8(p_u8[h / 2 .. h], halves[1][0..h], net.qa);
+        fillPairwiseNet(net, p_u8[0 .. h / 2], halves[0][0..h]);
+        fillPairwiseNet(net, p_u8[h / 2 .. h], halves[1][0..h]);
         try std.testing.expectEqual(finishMultiActivated(net, &p_u8, pc, psqt, sp), fused);
     }
 }
@@ -6354,10 +11219,15 @@ test "fused AVX2 activation+l1 evaluation equals the activation pass + finisher 
     // The embedded net's buckets all fit the residual budget, and some need residual groups.
     var residual_groups: usize = 0;
     for (0..net.buckets) |b| {
-        try std.testing.expect(net.l1_residual[b].ok);
-        residual_groups += net.l1_residual[b].count;
+        if (net.dual_head) {
+            try std.testing.expect(net.l1_dual_residual[b].ok);
+            residual_groups += net.l1_dual_residual[b].count;
+        } else {
+            try std.testing.expect(net.l1_residual[b].ok);
+            residual_groups += net.l1_residual[b].count;
+        }
     }
-    try std.testing.expect(residual_groups > 0);
+    if (!net.l1_avxvnni) try std.testing.expect(residual_groups > 0);
     var rng: u32 = 0xA5A5F00D;
     var halves: [2][MAX_HIDDEN]i16 align(64) = undefined;
     const edge = [_]i16{ -32768, -1, 0, 1, 127, 128, 254, 255, 256, 32767 };
@@ -6376,18 +11246,21 @@ test "fused AVX2 activation+l1 evaluation equals the activation pass + finisher 
         const sp: u16 = if (trial % 5 == 0) 44 else 100;
         const fused = evalFusedAvx2(net, &halves[0], &halves[1], pc, psqt, sp) orelse return error.TestUnexpectedResult;
         var p_u8: [MAX_HIDDEN]u8 align(64) = undefined;
-        fillPairwiseU8(p_u8[0 .. h / 2], halves[0][0..h], net.qa);
-        fillPairwiseU8(p_u8[h / 2 .. h], halves[1][0..h], net.qa);
+        fillPairwiseNet(net, p_u8[0 .. h / 2], halves[0][0..h]);
+        fillPairwiseNet(net, p_u8[h / 2 .. h], halves[1][0..h]);
         const want = finishMultiActivated(net, &p_u8, pc, psqt, sp);
         try std.testing.expectEqual(want, fused);
         // Both multiply kernels of the fused path: the vpmaddubsw one always, the
         // AVX-VNNI one where this CPU has it (a shallow copy of the net differs
-        // only in the kernel flag).
-        var other = net.*;
-        other.l1_avxvnni = !net.l1_avxvnni;
-        if (!other.l1_avxvnni or cpuHasAvxVnni()) {
-            const alt = evalFusedAvx2(&other, &halves[0], &halves[1], pc, psqt, sp) orelse return error.TestUnexpectedResult;
-            try std.testing.expectEqual(want, alt);
+        // only in the kernel flag). Skip toggling off AVX-VNNI on QB>64 nets
+        // whose load skipped vpmaddubsw residual extraction.
+        if (!(net.l1_avxvnni and net.qb > 64)) {
+            var other = net.*;
+            other.l1_avxvnni = !net.l1_avxvnni;
+            if (!other.l1_avxvnni or cpuHasAvxVnni()) {
+                const alt = evalFusedAvx2(&other, &halves[0], &halves[1], pc, psqt, sp) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(want, alt);
+            }
         }
     }
 }
@@ -6395,6 +11268,7 @@ test "fused AVX2 activation+l1 evaluation equals the activation pass + finisher 
 test "fused AVX2 l1 with all-zero rows skipped equals the activation pass + finisher bit-for-bit" {
     if (comptime !L1_FUSED_AVX2) return error.SkipZigTest;
     const allocator = std.testing.allocator;
+    if (std.mem.eql(u8, default_net_bytes[0..4], MAGIC_B) or std.mem.eql(u8, default_net_bytes[0..4], MAGIC_C)) return error.SkipZigTest;
     var rng: u32 = 0x0D15EA5E;
     var seen = [_]bool{false} ** (HOT_L2 + 1);
     for (0..6) |variant| {
@@ -6485,7 +11359,7 @@ test "VEC16-wide accumulator and activation kernels equal their scalar definitio
     // widths with super-chunk, vector and scalar tails, wrapping sums and
     // clamp-edge activations.
     var rng: u32 = 0xC0FFEE11;
-    const widths = [_]usize{ 1024, 2048, 768, 544, 96, 40, 2 };
+    const widths = [_]usize{ 1024, 1600, 768, 544, 96, 40, 2 };
     for (widths) |h| {
         for (0..6) |trial| {
             var src: [MAX_HIDDEN]i16 align(64) = undefined;
@@ -6574,5 +11448,1798 @@ test "VEC16-wide accumulator and activation kernels equal their scalar definitio
                 }
             }
         }
+    }
+}
+
+/// Synthetic ZQBB test blob: 16 king buckets, hidden=128, 8 output buckets,
+/// L1=32, L2=32 (dual-act + L1->L3 skip), 60,144 full threats, 1,488 PP1 pawn
+/// pairs (dead rows exact zero), and 8 PSQT buckets with distinct per-bucket values.
+pub fn buildZqbbTestBlob(allocator: std.mem.Allocator) ![]u8 {
+    const kb: usize = 16;
+    const h: usize = 128;
+    const nb: usize = 8;
+    const pb: usize = 8;
+    const l2n: usize = 32;
+    const l3n: usize = 32;
+    const l2_in: usize = 2 * l2n;
+    const l3_in: usize = 2 * l3n + l2n;
+    const inputs: usize = INPUTS * kb;
+    const threats_n: usize = MAX_FULL_THREAT_INPUTS;
+    const pawns_n: usize = MAX_PAWN_INPUTS;
+    const psqt_rows: usize = inputs + threats_n + pawns_n;
+
+    const body = (inputs * h + h) * @sizeOf(i16) +
+        nb * (l2n * h) +
+        nb * (l2n + l3n * l2_in + l3n + l3_in + 1) * @sizeOf(f32) +
+        (threats_n + pawns_n) * h +
+        (psqt_rows * pb + pb) * @sizeOf(f32);
+    const buf = try allocator.alloc(u8, headerB_bytes + body);
+    var idx: usize = 0;
+
+    const putU32 = struct {
+        fn f(b: []u8, p: *usize, v: u32) void {
+            std.mem.writeInt(u32, b[p.*..][0..4], v, .little);
+            p.* += 4;
+        }
+    }.f;
+    const putI32 = struct {
+        fn f(b: []u8, p: *usize, v: i32) void {
+            std.mem.writeInt(i32, b[p.*..][0..4], v, .little);
+            p.* += 4;
+        }
+    }.f;
+    const putI16 = struct {
+        fn f(b: []u8, p: *usize, v: i16) void {
+            std.mem.writeInt(i16, b[p.*..][0..2], v, .little);
+            p.* += 2;
+        }
+    }.f;
+    const putF32 = struct {
+        fn f(b: []u8, p: *usize, v: f32) void {
+            std.mem.writeInt(u32, b[p.*..][0..4], @bitCast(v), .little);
+            p.* += 4;
+        }
+    }.f;
+
+    @memcpy(buf[0..4], MAGIC_B);
+    idx += 4;
+    for ([_]u32{
+        @intCast(inputs),
+        @intCast(h),
+        @intCast(nb),
+        @intCast(kb),
+        1,
+        @intCast(l2n),
+        @intCast(l3n),
+        @intCast(threats_n),
+        @intCast(pawns_n),
+        pawnpairs_mod.LAYOUT_ID,
+        @intCast(pb),
+    }) |v| putU32(buf, &idx, v);
+    for ([_]i32{ 400, 255, 64 }) |v| putI32(buf, &idx, v);
+    const layout = [32]u8{
+        0,  1,  2,  3,  4,  5,  6,  7,
+        8,  8,  9,  9,  10, 10, 11, 11,
+        12, 12, 13, 13, 12, 12, 13, 13,
+        14, 14, 15, 15, 14, 14, 15, 15,
+    };
+    const tbl = expandMirrorTable(layout);
+    @memcpy(buf[idx .. idx + 64], &tbl);
+    idx += 64;
+    std.debug.assert(idx == headerB_bytes);
+
+    var rng: u64 = 0x29bb_7357_5eed;
+    const nextU = struct {
+        fn f(s: *u64) u64 {
+            s.* = s.* *% 6364136223846793005 +% 1442695040888963407;
+            return s.* >> 33;
+        }
+    }.f;
+    const nextF = struct {
+        fn f(s: *u64, amp: f32) f32 {
+            s.* = s.* *% 6364136223846793005 +% 1442695040888963407;
+            const u: i32 = @as(i32, @intCast((s.* >> 48) & 1023)) - 512;
+            return (@as(f32, @floatFromInt(u)) / 512.0) * amp;
+        }
+    }.f;
+
+    // l0w (small i16 so sums never overflow) & l0b
+    for (0..inputs * h) |_| putI16(buf, &idx, @as(i16, @intCast(nextU(&rng) % 21)) - 10);
+    for (0..h) |_| putI16(buf, &idx, @as(i16, @intCast(nextU(&rng) % 120)) + 20);
+    // l1w (i8 in [-32, 31]), l1b, l2w, l2b, l3w, l3b
+    for (0..nb * l2n * h) |_| {
+        buf[idx] = @bitCast(@as(i8, @intCast(nextU(&rng) % 64)) - 32);
+        idx += 1;
+    }
+    for (0..nb * l2n) |_| putF32(buf, &idx, nextF(&rng, 0.5));
+    for (0..nb * l3n * l2_in) |_| putF32(buf, &idx, nextF(&rng, 0.25));
+    for (0..nb * l3n) |_| putF32(buf, &idx, nextF(&rng, 0.4));
+    for (0..nb * l3_in) |_| putF32(buf, &idx, nextF(&rng, 0.2));
+    for (0..nb) |_| putF32(buf, &idx, nextF(&rng, 0.3));
+    // threat_w8 & pawn_w8 (dead PP1 rows exact 0)
+    for (0..threats_n * h) |_| {
+        buf[idx] = @bitCast(@as(i8, @intCast(nextU(&rng) % 11)) - 5);
+        idx += 1;
+    }
+    for (0..pawns_n) |p| {
+        const live = pawnpairs_mod.LIVE[p];
+        for (0..h) |_| {
+            buf[idx] = if (live) @bitCast(@as(i8, @intCast(nextU(&rng) % 11)) - 5) else 0;
+            idx += 1;
+        }
+    }
+    // psqtw [psqt_rows * pb] (dead PP1 rows exact 0) & psqtb [pb]
+    for (0..psqt_rows) |r| {
+        const is_dead_pawn = (r >= inputs + threats_n) and !pawnpairs_mod.LIVE[r - (inputs + threats_n)];
+        for (0..pb) |_| {
+            putF32(buf, &idx, if (is_dead_pawn) 0.0 else nextF(&rng, 0.3));
+        }
+    }
+    for (0..pb) |_| putF32(buf, &idx, nextF(&rng, 0.2));
+    std.debug.assert(idx == buf.len);
+    return buf;
+}
+
+test "nnue768 ZQBB dual-activation + skip head + PSQT8 matches independent scalar reference" {
+    const fen = @import("../core/fen.zig");
+    const allocator = std.testing.allocator;
+    const blob = try buildZqbbTestBlob(allocator);
+    defer allocator.free(blob);
+    const net = try loadFromBytes(allocator, blob);
+    defer net.destroy(allocator);
+
+    try std.testing.expect(net.dual_head);
+    try std.testing.expect(net.full_threats);
+    try std.testing.expectEqual(@as(usize, 8), net.psqt_buckets);
+    try std.testing.expectEqual(@as(u6, 12), net.psqt_q);
+    try std.testing.expect(net.psqtw16.len != 0);
+    try std.testing.expectEqual(@as(usize, 32), net.l2_size);
+    try std.testing.expectEqual(@as(usize, 32), net.l3_size);
+
+    for (zqba_test_fens) |f| {
+        const pos = try fen.parse(f);
+        var acc: Accumulator = undefined;
+        acc.refresh(net, &pos);
+        const pc: usize = @popCount(pos.occupancy());
+        const bkt = net.bucketIndex(pc);
+        const stm = pos.side_to_move;
+
+        // Independent scalar reference for ZQBB head + PSQT8
+        const h = net.hidden;
+        const half = h / 2;
+        var x: [MAX_HIDDEN]u8 = undefined;
+        const us = if (stm == .white) &acc.white else &acc.black;
+        const them = if (stm == .white) &acc.black else &acc.white;
+        for (0..half) |i| {
+            const ua: i32 = std.math.clamp(@as(i32, us[i]), 0, net.qa);
+            const ub: i32 = std.math.clamp(@as(i32, us[i + half]), 0, net.qa);
+            x[i] = @intCast((ua * ub) >> 8);
+            const ta: i32 = std.math.clamp(@as(i32, them[i]), 0, net.qa);
+            const tb: i32 = std.math.clamp(@as(i32, them[i + half]), 0, net.qa);
+            x[half + i] = @intCast((ta * tb) >> 8);
+        }
+        const deq: f32 = 256.0 / (@as(f32, @floatFromInt(net.qb)) * @as(f32, @floatFromInt(net.qa)) * @as(f32, @floatFromInt(net.qa)));
+        const l2n = net.l2_size;
+        const l3n = net.l3_size;
+        const l2_in = 2 * l2n;
+        const l3_in = 2 * l3n + l2n;
+        var a1: [64]f32 = undefined;
+        for (0..l2n) |r| {
+            var dot: i32 = 0;
+            const row = net.l1_weights[(bkt * l2n + r) * h ..][0..h];
+            for (0..h) |c| dot += @as(i32, row[c]) * @as(i32, x[c]);
+            const z1 = @as(f32, @floatFromInt(dot)) * deq + net.l1_bias[bkt * l2n + r];
+            const t = std.math.clamp(z1, -1.0, 1.0);
+            a1[r] = t;
+            a1[l2n + r] = t * t;
+        }
+        var a2: [96]f32 = undefined;
+        for (0..l3n) |r| {
+            var z2: f32 = net.l2_bias[bkt * l3n + r];
+            const row = net.l2_weights[(bkt * l3n + r) * l2_in ..][0..l2_in];
+            for (0..l2_in) |c| z2 += a1[c] * row[c];
+            const u = std.math.clamp(z2, -1.0, 1.0);
+            a2[r] = u;
+            a2[l3n + r] = u * u;
+        }
+        @memcpy(a2[2 * l3n ..][0..l2n], a1[0..l2n]);
+        const z3 = net.l3_bias[bkt] + dotF(net.l3_weights[bkt * l3_in ..][0..l3_in], a2[0..l3_in]);
+        const psqt = net.psqtb[bkt] + (if (stm == .white) acc.psqt_hw[bkt] + acc.psqt_tw[bkt] else acc.psqt_hb[bkt] + acc.psqt_tb[bkt]);
+        const want = combineOutput(net, z3, psqt, 44);
+        const got_ref = evaluate(net, &pos, 44);
+        const got_inc = evaluateFull9Incremental(net, &acc, &pos, 44);
+        try std.testing.expectEqual(got_ref, got_inc);
+        try std.testing.expect(@abs(want - got_inc) <= 1);
+    }
+}
+
+/// Synthetic ZQBB hybrid-PSQT test blob (`hdr[11] = 0x100 | 8`): HalfKA PSQT8
+/// (Q12 packed) + shared 1-bucket Threat+Pawn PSQT1 (Q20), L1=`l1n`, L2=32 dual-head.
+pub fn buildZqbbHybridTestBlobL1(allocator: std.mem.Allocator, comptime l1n: usize) ![]u8 {
+    const kb: usize = 16;
+    const h: usize = 128;
+    const nb: usize = 8;
+    const pb: usize = 8;
+    const l2n: usize = l1n;
+    const l3n: usize = 32;
+    const l2_in: usize = 2 * l2n;
+    const l3_in: usize = 2 * l3n + l2n;
+    const inputs: usize = INPUTS * kb;
+    const threats_n: usize = MAX_FULL_THREAT_INPUTS;
+    const pawns_n: usize = MAX_PAWN_INPUTS;
+    const tp_rows: usize = threats_n + pawns_n;
+
+    const body = (inputs * h + h) * @sizeOf(i16) +
+        nb * (l2n * h) +
+        nb * (l2n + l3n * l2_in + l3n + l3_in + 1) * @sizeOf(f32) +
+        tp_rows * h +
+        (inputs * pb + tp_rows + pb) * @sizeOf(f32);
+    const buf = try allocator.alloc(u8, headerB_bytes + body);
+    var idx: usize = 0;
+
+    const putU32 = struct {
+        fn f(b: []u8, p: *usize, v: u32) void {
+            std.mem.writeInt(u32, b[p.*..][0..4], v, .little);
+            p.* += 4;
+        }
+    }.f;
+    const putI32 = struct {
+        fn f(b: []u8, p: *usize, v: i32) void {
+            std.mem.writeInt(i32, b[p.*..][0..4], v, .little);
+            p.* += 4;
+        }
+    }.f;
+    const putI16 = struct {
+        fn f(b: []u8, p: *usize, v: i16) void {
+            std.mem.writeInt(i16, b[p.*..][0..2], v, .little);
+            p.* += 2;
+        }
+    }.f;
+    const putF32 = struct {
+        fn f(b: []u8, p: *usize, v: f32) void {
+            std.mem.writeInt(u32, b[p.*..][0..4], @bitCast(v), .little);
+            p.* += 4;
+        }
+    }.f;
+
+    @memcpy(buf[0..4], MAGIC_B);
+    idx += 4;
+    for ([_]u32{
+        @intCast(inputs),
+        @intCast(h),
+        @intCast(nb),
+        @intCast(kb),
+        1,
+        @intCast(l2n),
+        @intCast(l3n),
+        @intCast(threats_n),
+        @intCast(pawns_n),
+        pawnpairs_mod.LAYOUT_ID,
+        @intCast(0x100 | pb),
+    }) |v| putU32(buf, &idx, v);
+    for ([_]i32{ 400, 255, 64 }) |v| putI32(buf, &idx, v);
+    const layout = [32]u8{
+        0,  1,  2,  3,  4,  5,  6,  7,
+        8,  8,  9,  9,  10, 10, 11, 11,
+        12, 12, 13, 13, 12, 12, 13, 13,
+        14, 14, 15, 15, 14, 14, 15, 15,
+    };
+    const tbl = expandMirrorTable(layout);
+    @memcpy(buf[idx .. idx + 64], &tbl);
+    idx += 64;
+    std.debug.assert(idx == headerB_bytes);
+
+    var rng: u64 = 0x29bb_670b_5eed;
+    const nextU = struct {
+        fn f(s: *u64) u64 {
+            s.* = s.* *% 6364136223846793005 +% 1442695040888963407;
+            return s.* >> 33;
+        }
+    }.f;
+    const nextF = struct {
+        fn f(s: *u64, amp: f32) f32 {
+            s.* = s.* *% 6364136223846793005 +% 1442695040888963407;
+            const u: i32 = @as(i32, @intCast((s.* >> 48) & 1023)) - 512;
+            return (@as(f32, @floatFromInt(u)) / 512.0) * amp;
+        }
+    }.f;
+
+    for (0..inputs * h) |_| putI16(buf, &idx, @as(i16, @intCast(nextU(&rng) % 21)) - 10);
+    for (0..h) |_| putI16(buf, &idx, @as(i16, @intCast(nextU(&rng) % 120)) + 20);
+    for (0..nb * l2n * h) |_| {
+        buf[idx] = @bitCast(@as(i8, @intCast(nextU(&rng) % 64)) - 32);
+        idx += 1;
+    }
+    for (0..nb * l2n) |_| putF32(buf, &idx, nextF(&rng, 0.5));
+    for (0..nb * l3n * l2_in) |_| putF32(buf, &idx, nextF(&rng, 0.25));
+    for (0..nb * l3n) |_| putF32(buf, &idx, nextF(&rng, 0.4));
+    for (0..nb * l3_in) |_| putF32(buf, &idx, nextF(&rng, 0.2));
+    for (0..nb) |_| putF32(buf, &idx, nextF(&rng, 0.3));
+    for (0..threats_n * h) |_| {
+        buf[idx] = @bitCast(@as(i8, @intCast(nextU(&rng) % 11)) - 5);
+        idx += 1;
+    }
+    for (0..pawns_n) |p| {
+        const live = pawnpairs_mod.LIVE[p];
+        for (0..h) |_| {
+            buf[idx] = if (live) @bitCast(@as(i8, @intCast(nextU(&rng) % 11)) - 5) else 0;
+            idx += 1;
+        }
+    }
+    // HalfKA PSQT8 [inputs * 8], then Threat+Pawn PSQT1 [threats_n + pawns_n] (dead PP1 exact 0), then psqtb [8].
+    for (0..inputs * pb) |_| putF32(buf, &idx, nextF(&rng, 0.8));
+    for (0..tp_rows) |r| {
+        const is_dead_pawn = (r >= threats_n) and !pawnpairs_mod.LIVE[r - threats_n];
+        putF32(buf, &idx, if (is_dead_pawn) 0.0 else nextF(&rng, 0.3));
+    }
+    for (0..pb) |_| putF32(buf, &idx, nextF(&rng, 0.2));
+    std.debug.assert(idx == buf.len);
+    return buf;
+}
+
+pub fn buildZqbbHybridTestBlob(allocator: std.mem.Allocator) ![]u8 {
+    return buildZqbbHybridTestBlobL1(allocator, 32);
+}
+
+pub fn buildZqbbDual8TestBlob(allocator: std.mem.Allocator) ![]u8 {
+    return buildZqbbHybridTestBlobL1(allocator, 8);
+}
+
+/// Synthetic adaptive-tier ZQBB dual-head test blob (`hdr[11] = 0x108`, L1=16,
+/// L2 in {32, 64}) with per-bucket active row tiers (`rows = [16,16,16,16,16,12,12,8]`
+/// for L2=64 or `[12,16,16,12,12,8,8,8]` for L2=32) and deliberate residual-group
+/// triggers in the first 4 columns so both the grouped and residual AVX2 paths run.
+pub fn buildZqbbDual16AdaptiveTestBlob(allocator: std.mem.Allocator, comptime l2_w: usize) ![]u8 {
+    return buildZqbbDual16AdaptiveTestBlobFlags(allocator, l2_w, 0x108);
+}
+
+pub fn buildZqbbDual16BipolarTestBlob(allocator: std.mem.Allocator, comptime l2_w: usize) ![]u8 {
+    return buildZqbbDual16AdaptiveTestBlobFlags(allocator, l2_w, 0x508);
+}
+
+pub fn buildZqbbPosSkipTestBlob(allocator: std.mem.Allocator, comptime l2_w: usize) ![]u8 {
+    return buildZqbbDual16AdaptiveTestBlobFlags(allocator, l2_w, 0x708);
+}
+
+fn buildZqbbDual16AdaptiveTestBlobFlags(allocator: std.mem.Allocator, comptime l2_w: usize, comptime hdr11: u32) ![]u8 {
+    const kb: usize = 16;
+    const h: usize = 128;
+    const nb: usize = 8;
+    const pb: usize = 8;
+    const l2n: usize = 16;
+    const l3n: usize = l2_w;
+    const l2_in: usize = 2 * l2n;
+    const is_posskip = (hdr11 & 0x600) == 0x600;
+    const l3_in: usize = if (is_posskip) l3n + l2n else 2 * l3n + l2n;
+    const inputs: usize = INPUTS * kb;
+    const threats_n: usize = MAX_FULL_THREAT_INPUTS;
+    const pawns_n: usize = MAX_PAWN_INPUTS;
+    const tp_rows: usize = threats_n + pawns_n;
+    const budget = if (l2_w == 64)
+        [8]usize{ 16, 16, 16, 16, 16, 12, 12, 8 }
+    else
+        [8]usize{ 12, 16, 16, 12, 12, 8, 8, 8 };
+
+    const body = (inputs * h + h) * @sizeOf(i16) +
+        nb * (l2n * h) +
+        nb * (l2n + l3n * l2_in + l3n + l3_in + 1) * @sizeOf(f32) +
+        tp_rows * h +
+        (inputs * pb + tp_rows + pb) * @sizeOf(f32);
+    const buf = try allocator.alloc(u8, headerB_bytes + body);
+    var idx: usize = 0;
+
+    const putU32 = struct {
+        fn f(b: []u8, p: *usize, v: u32) void {
+            std.mem.writeInt(u32, b[p.*..][0..4], v, .little);
+            p.* += 4;
+        }
+    }.f;
+    const putI32 = struct {
+        fn f(b: []u8, p: *usize, v: i32) void {
+            std.mem.writeInt(i32, b[p.*..][0..4], v, .little);
+            p.* += 4;
+        }
+    }.f;
+    const putI16 = struct {
+        fn f(b: []u8, p: *usize, v: i16) void {
+            std.mem.writeInt(i16, b[p.*..][0..2], v, .little);
+            p.* += 2;
+        }
+    }.f;
+    const putF32 = struct {
+        fn f(b: []u8, p: *usize, v: f32) void {
+            std.mem.writeInt(u32, b[p.*..][0..4], @bitCast(v), .little);
+            p.* += 4;
+        }
+    }.f;
+
+    @memcpy(buf[0..4], MAGIC_B);
+    idx += 4;
+    for ([_]u32{
+        @intCast(inputs), @intCast(h),   @intCast(nb),        @intCast(kb),      1,
+        @intCast(l2n),    @intCast(l3n), @intCast(threats_n), @intCast(pawns_n), pawnpairs_mod.LAYOUT_ID,
+        hdr11,
+    }) |v| putU32(buf, &idx, v);
+    for ([_]i32{ 400, 255, 64 }) |v| putI32(buf, &idx, v);
+    const layout = [32]u8{
+        0,  1,  2,  3,  4,  5,  6,  7,  8,  8,  9,  9,  10, 10, 11, 11,
+        12, 12, 13, 13, 12, 12, 13, 13, 14, 14, 15, 15, 14, 14, 15, 15,
+    };
+    const tbl = expandMirrorTable(layout);
+    @memcpy(buf[idx .. idx + 64], &tbl);
+    idx += 64;
+    std.debug.assert(idx == headerB_bytes);
+
+    var rng: u64 = if (l2_w == 64) 0x29bb_1664_5eed else 0x29bb_1632_5eed;
+    const nextU = struct {
+        fn f(s: *u64) u64 {
+            s.* = s.* *% 6364136223846793005 +% 1442695040888963407;
+            return s.* >> 33;
+        }
+    }.f;
+    const nextF = struct {
+        fn f(s: *u64, amp: f32) f32 {
+            s.* = s.* *% 6364136223846793005 +% 1442695040888963407;
+            const u: i32 = @as(i32, @intCast((s.* >> 48) & 1023)) - 512;
+            return (@as(f32, @floatFromInt(u)) / 512.0) * amp;
+        }
+    }.f;
+
+    for (0..inputs * h) |_| putI16(buf, &idx, @as(i16, @intCast(nextU(&rng) % 21)) - 10);
+    for (0..h) |_| putI16(buf, &idx, @as(i16, @intCast(nextU(&rng) % 120)) + 20);
+    for (0..nb) |b| {
+        const live_rows = budget[b];
+        for (0..l2n) |r| {
+            for (0..h) |c| {
+                // Force one exact residual lane group on even buckets (b%2==0, row 0,
+                // lane 4 -> cols 8,9,40,41) while leaving odd buckets at count==0 so
+                // both count==0 and count>0 branches of rows==8/12/16 are tested!
+                var q: i8 = 0;
+                if (r < live_rows) {
+                    if ((b & 1) == 0 and r == 0 and (c == 8 or c == 9 or c == 40 or c == 41)) {
+                        q = 70;
+                    } else {
+                        q = @as(i8, @intCast(nextU(&rng) % 48)) - 24;
+                    }
+                }
+                buf[idx] = @bitCast(q);
+                idx += 1;
+            }
+        }
+    }
+    for (0..nb) |b| {
+        for (0..l2n) |r| putF32(buf, &idx, if (r < budget[b]) nextF(&rng, 0.5) else 0.0);
+    }
+    for (0..nb * l3n * l2_in) |_| putF32(buf, &idx, nextF(&rng, 0.25));
+    for (0..nb * l3n) |_| putF32(buf, &idx, nextF(&rng, 0.4));
+    for (0..nb * l3_in) |_| putF32(buf, &idx, nextF(&rng, 0.2));
+    for (0..nb) |_| putF32(buf, &idx, nextF(&rng, 0.3));
+    for (0..threats_n * h) |_| {
+        buf[idx] = @bitCast(@as(i8, @intCast(nextU(&rng) % 11)) - 5);
+        idx += 1;
+    }
+    for (0..pawns_n) |p| {
+        const live = pawnpairs_mod.LIVE[p];
+        for (0..h) |_| {
+            buf[idx] = if (live) @bitCast(@as(i8, @intCast(nextU(&rng) % 11)) - 5) else 0;
+            idx += 1;
+        }
+    }
+    for (0..inputs * pb) |_| putF32(buf, &idx, nextF(&rng, 0.8));
+    for (0..tp_rows) |r| {
+        const is_dead_pawn = (r >= threats_n) and !pawnpairs_mod.LIVE[r - threats_n];
+        putF32(buf, &idx, if (is_dead_pawn) 0.0 else nextF(&rng, 0.3));
+    }
+    for (0..pb) |_| putF32(buf, &idx, nextF(&rng, 0.2));
+    std.debug.assert(idx == buf.len);
+    return buf;
+}
+
+/// Synthetic ZQBB SCReLU-head + Hybrid-PSQT test blob (`hdr[11] = 0x308`):
+/// exact ZQBA SCReLU head (L1=16, L2=32) + HalfKA PSQT8 (Q12) + Threat/Pawn PSQT1 (Q20).
+pub fn buildZqbbScreluHybridTestBlob(allocator: std.mem.Allocator) ![]u8 {
+    const kb: usize = 16;
+    const h: usize = 128;
+    const nb: usize = 8;
+    const pb: usize = 8;
+    const l2n: usize = 16;
+    const l3n: usize = 32;
+    const inputs: usize = INPUTS * kb;
+    const threats_n: usize = MAX_FULL_THREAT_INPUTS;
+    const pawns_n: usize = MAX_PAWN_INPUTS;
+    const tp_rows: usize = threats_n + pawns_n;
+
+    const body = (inputs * h + h) * @sizeOf(i16) +
+        nb * (l2n * h) +
+        nb * (l2n + l3n * l2n + l3n + l3n + 1) * @sizeOf(f32) +
+        tp_rows * h +
+        (inputs * pb + tp_rows + pb) * @sizeOf(f32);
+    const buf = try allocator.alloc(u8, headerB_bytes + body);
+    var idx: usize = 0;
+
+    const putU32 = struct {
+        fn f(b: []u8, p: *usize, v: u32) void {
+            std.mem.writeInt(u32, b[p.*..][0..4], v, .little);
+            p.* += 4;
+        }
+    }.f;
+    const putI32 = struct {
+        fn f(b: []u8, p: *usize, v: i32) void {
+            std.mem.writeInt(i32, b[p.*..][0..4], v, .little);
+            p.* += 4;
+        }
+    }.f;
+    const putI16 = struct {
+        fn f(b: []u8, p: *usize, v: i16) void {
+            std.mem.writeInt(i16, b[p.*..][0..2], v, .little);
+            p.* += 2;
+        }
+    }.f;
+    const putF32 = struct {
+        fn f(b: []u8, p: *usize, v: f32) void {
+            std.mem.writeInt(u32, b[p.*..][0..4], @bitCast(v), .little);
+            p.* += 4;
+        }
+    }.f;
+
+    @memcpy(buf[0..4], MAGIC_B);
+    idx += 4;
+    for ([_]u32{
+        @intCast(inputs),             @intCast(h),   @intCast(nb),        @intCast(kb),      1,
+        @intCast(l2n),                @intCast(l3n), @intCast(threats_n), @intCast(pawns_n), pawnpairs_mod.LAYOUT_ID,
+        @intCast(0x200 | 0x100 | pb),
+    }) |v| putU32(buf, &idx, v);
+    for ([_]i32{ 400, 255, 64 }) |v| putI32(buf, &idx, v);
+    const layout = [32]u8{
+        0,  1,  2,  3,  4,  5,  6,  7,  8,  8,  9,  9,  10, 10, 11, 11,
+        12, 12, 13, 13, 12, 12, 13, 13, 14, 14, 15, 15, 14, 14, 15, 15,
+    };
+    const tbl = expandMirrorTable(layout);
+    @memcpy(buf[idx .. idx + 64], &tbl);
+    idx += 64;
+    std.debug.assert(idx == headerB_bytes);
+
+    var rng: u64 = 0x29bb_0308_5eed;
+    const nextU = struct {
+        fn f(s: *u64) u64 {
+            s.* = s.* *% 6364136223846793005 +% 1442695040888963407;
+            return s.* >> 33;
+        }
+    }.f;
+    const nextF = struct {
+        fn f(s: *u64, amp: f32) f32 {
+            s.* = s.* *% 6364136223846793005 +% 1442695040888963407;
+            const u: i32 = @as(i32, @intCast((s.* >> 48) & 1023)) - 512;
+            return (@as(f32, @floatFromInt(u)) / 512.0) * amp;
+        }
+    }.f;
+
+    for (0..inputs * h) |_| putI16(buf, &idx, @as(i16, @intCast(nextU(&rng) % 21)) - 10);
+    for (0..h) |_| putI16(buf, &idx, @as(i16, @intCast(nextU(&rng) % 120)) + 20);
+    for (0..nb) |b| {
+        const live_rows: usize = if (b >= 5) 8 else 12;
+        for (0..l2n) |r| {
+            for (0..h) |_| {
+                buf[idx] = if (r < live_rows) @bitCast(@as(i8, @intCast(nextU(&rng) % 64)) - 32) else 0;
+                idx += 1;
+            }
+        }
+    }
+    for (0..nb * l2n) |_| putF32(buf, &idx, nextF(&rng, 0.5));
+    for (0..nb * l3n * l2n) |_| putF32(buf, &idx, nextF(&rng, 0.25));
+    for (0..nb * l3n) |_| putF32(buf, &idx, nextF(&rng, 0.4));
+    for (0..nb * l3n) |_| putF32(buf, &idx, nextF(&rng, 0.2));
+    for (0..nb) |_| putF32(buf, &idx, nextF(&rng, 0.3));
+    for (0..threats_n * h) |_| {
+        buf[idx] = @bitCast(@as(i8, @intCast(nextU(&rng) % 11)) - 5);
+        idx += 1;
+    }
+    for (0..pawns_n) |p| {
+        const live = pawnpairs_mod.LIVE[p];
+        for (0..h) |_| {
+            buf[idx] = if (live) @bitCast(@as(i8, @intCast(nextU(&rng) % 11)) - 5) else 0;
+            idx += 1;
+        }
+    }
+    for (0..inputs * pb) |_| putF32(buf, &idx, nextF(&rng, 0.8));
+    for (0..tp_rows) |r| {
+        const is_dead_pawn = (r >= threats_n) and !pawnpairs_mod.LIVE[r - threats_n];
+        putF32(buf, &idx, if (is_dead_pawn) 0.0 else nextF(&rng, 0.3));
+    }
+    for (0..pb) |_| putF32(buf, &idx, nextF(&rng, 0.2));
+    std.debug.assert(idx == buf.len);
+    return buf;
+}
+
+test "nnue768 ZQBB hybrid PSQT (HalfKA PSQT8 + Threat/Pawn PSQT1) matches independent scalar reference" {
+    const fen = @import("../core/fen.zig");
+    const allocator = std.testing.allocator;
+    const blob = try buildZqbbHybridTestBlob(allocator);
+    defer allocator.free(blob);
+    const net = try loadFromBytes(allocator, blob);
+    defer net.destroy(allocator);
+
+    try std.testing.expect(net.dual_head);
+    try std.testing.expect(net.full_threats);
+    try std.testing.expect(net.threat_psqt_shared);
+    try std.testing.expectEqual(@as(usize, 8), net.psqt_buckets);
+    try std.testing.expectEqual(@as(u6, 12), net.psqt_q);
+    try std.testing.expectEqual(INPUTS * 16 * 8 + MAX_BUCKETS, net.psqtw16.len);
+    try std.testing.expectEqual(MAX_FULL_THREAT_INPUTS + MAX_PAWN_INPUTS + MAX_BUCKETS, net.psqtw.len);
+
+    for (zqba_test_fens) |f| {
+        const pos = try fen.parse(f);
+        var acc: Accumulator = undefined;
+        acc.refresh(net, &pos);
+        const pc: usize = @popCount(pos.occupancy());
+        const bkt = net.bucketIndex(pc);
+        const stm = pos.side_to_move;
+
+        const h = net.hidden;
+        const half = h / 2;
+        var x: [MAX_HIDDEN]u8 = undefined;
+        const us = if (stm == .white) &acc.white else &acc.black;
+        const them = if (stm == .white) &acc.black else &acc.white;
+        for (0..half) |i| {
+            const ua: i32 = std.math.clamp(@as(i32, us[i]), 0, net.qa);
+            const ub: i32 = std.math.clamp(@as(i32, us[i + half]), 0, net.qa);
+            x[i] = @intCast((ua * ub) >> 8);
+            const ta: i32 = std.math.clamp(@as(i32, them[i]), 0, net.qa);
+            const tb: i32 = std.math.clamp(@as(i32, them[i + half]), 0, net.qa);
+            x[half + i] = @intCast((ta * tb) >> 8);
+        }
+        const deq: f32 = 256.0 / (@as(f32, @floatFromInt(net.qb)) * @as(f32, @floatFromInt(net.qa)) * @as(f32, @floatFromInt(net.qa)));
+        const l2n = net.l2_size;
+        const l3n = net.l3_size;
+        const l2_in = 2 * l2n;
+        const l3_in = 2 * l3n + l2n;
+        var a1: [64]f32 = undefined;
+        for (0..l2n) |r| {
+            var dot: i32 = 0;
+            const row = net.l1_weights[(bkt * l2n + r) * h ..][0..h];
+            for (0..h) |c| dot += @as(i32, row[c]) * @as(i32, x[c]);
+            const z1 = @as(f32, @floatFromInt(dot)) * deq + net.l1_bias[bkt * l2n + r];
+            const t = std.math.clamp(z1, -1.0, 1.0);
+            a1[r] = t;
+            a1[l2n + r] = t * t;
+        }
+        var a2: [96]f32 = undefined;
+        for (0..l3n) |r| {
+            var z2: f32 = net.l2_bias[bkt * l3n + r];
+            const row = net.l2_weights[(bkt * l3n + r) * l2_in ..][0..l2_in];
+            for (0..l2_in) |c| z2 += a1[c] * row[c];
+            const u = std.math.clamp(z2, -1.0, 1.0);
+            a2[r] = u;
+            a2[l3n + r] = u * u;
+        }
+        @memcpy(a2[2 * l3n ..][0..l2n], a1[0..l2n]);
+        const z3 = net.l3_bias[bkt] + dotF(net.l3_weights[bkt * l3_in ..][0..l3_in], a2[0..l3_in]);
+        const h_sum = if (stm == .white) acc.psqt_hw[bkt] else acc.psqt_hb[bkt];
+        const t_sum = if (stm == .white) acc.psqt_tw[0] else acc.psqt_tb[0];
+        const psqt = net.psqtb[bkt] + (h_sum << (PSQT_Q - net.psqt_q)) + t_sum;
+        const want = combineOutput(net, z3, psqt, 44);
+        const got_ref = evaluate(net, &pos, 44);
+        const got_inc = evaluateFull9Incremental(net, &acc, &pos, 44);
+        try std.testing.expectEqual(got_ref, got_inc);
+        try std.testing.expect(@abs(want - got_inc) <= 1);
+    }
+}
+
+test "nnue768 ZQBB single-pass L1=8 dual-head + hybrid PSQT matches independent scalar reference" {
+    const fen = @import("../core/fen.zig");
+    const allocator = std.testing.allocator;
+    const blob = try buildZqbbDual8TestBlob(allocator);
+    defer allocator.free(blob);
+    const net = try loadFromBytes(allocator, blob);
+    defer net.destroy(allocator);
+
+    try std.testing.expect(net.dual_head);
+    try std.testing.expect(net.full_threats);
+    try std.testing.expect(net.threat_psqt_shared);
+    try std.testing.expectEqual(@as(usize, 8), net.l2_size);
+    try std.testing.expectEqual(@as(usize, 32), net.l3_size);
+    try std.testing.expectEqual(@as(usize, 8), net.psqt_buckets);
+    if (comptime L1_FUSED_AVX2) {
+        try std.testing.expectEqual(net.buckets * 8 * net.hidden, net.l1_fused.len);
+        for (0..net.buckets) |b| try std.testing.expect(net.l1_dual_residual[b].ok);
+    }
+
+    for (zqba_test_fens) |f| {
+        const pos = try fen.parse(f);
+        var acc: Accumulator = undefined;
+        acc.refresh(net, &pos);
+        const pc: usize = @popCount(pos.occupancy());
+        const bkt = net.bucketIndex(pc);
+        const stm = pos.side_to_move;
+
+        const h = net.hidden;
+        const half = h / 2;
+        var x: [MAX_HIDDEN]u8 = undefined;
+        const us = if (stm == .white) &acc.white else &acc.black;
+        const them = if (stm == .white) &acc.black else &acc.white;
+        for (0..half) |i| {
+            const ua: i32 = std.math.clamp(@as(i32, us[i]), 0, net.qa);
+            const ub: i32 = std.math.clamp(@as(i32, us[i + half]), 0, net.qa);
+            x[i] = @intCast((ua * ub) >> 8);
+            const ta: i32 = std.math.clamp(@as(i32, them[i]), 0, net.qa);
+            const tb: i32 = std.math.clamp(@as(i32, them[i + half]), 0, net.qa);
+            x[half + i] = @intCast((ta * tb) >> 8);
+        }
+        const deq: f32 = 256.0 / (@as(f32, @floatFromInt(net.qb)) * @as(f32, @floatFromInt(net.qa)) * @as(f32, @floatFromInt(net.qa)));
+        const l2n: usize = 8;
+        const l3n: usize = 32;
+        const l2_in: usize = 2 * l2n;
+        const l3_in: usize = 2 * l3n + l2n;
+        var a1: [16]f32 = undefined;
+        for (0..l2n) |r| {
+            var dot: i32 = 0;
+            const row = net.l1_weights[(bkt * l2n + r) * h ..][0..h];
+            for (0..h) |c| dot += @as(i32, row[c]) * @as(i32, x[c]);
+            const z1 = @as(f32, @floatFromInt(dot)) * deq + net.l1_bias[bkt * l2n + r];
+            const t = std.math.clamp(z1, -1.0, 1.0);
+            a1[r] = t;
+            a1[l2n + r] = t * t;
+        }
+        var a2: [72]f32 = undefined;
+        for (0..l3n) |r| {
+            var z2: f32 = net.l2_bias[bkt * l3n + r];
+            const row = net.l2_weights[(bkt * l3n + r) * l2_in ..][0..l2_in];
+            for (0..l2_in) |c| z2 += a1[c] * row[c];
+            const u = std.math.clamp(z2, -1.0, 1.0);
+            a2[r] = u;
+            a2[l3n + r] = u * u;
+        }
+        @memcpy(a2[2 * l3n ..][0..l2n], a1[0..l2n]);
+        const z3 = net.l3_bias[bkt] + dotF(net.l3_weights[bkt * l3_in ..][0..l3_in], a2[0..l3_in]);
+        const h_sum = if (stm == .white) acc.psqt_hw[bkt] else acc.psqt_hb[bkt];
+        const t_sum = if (stm == .white) acc.psqt_tw[0] else acc.psqt_tb[0];
+        const psqt = net.psqtb[bkt] + (h_sum << (PSQT_Q - net.psqt_q)) + t_sum;
+        const want = combineOutput(net, z3, psqt, 44);
+        const got_ref = evaluate(net, &pos, 44);
+        const got_inc = evaluateFull9Incremental(net, &acc, &pos, 44);
+        try std.testing.expectEqual(got_ref, got_inc);
+        try std.testing.expect(@abs(want - got_inc) <= 1);
+    }
+}
+
+test "nnue768 ZQBB adaptive Dual16 (L2=32 and L2=64, rows 8/12/16) matches independent scalar reference" {
+    const fen = @import("../core/fen.zig");
+    const allocator = std.testing.allocator;
+    inline for (.{ @as(usize, 32), @as(usize, 64) }) |l2_w| {
+        const blob = try buildZqbbDual16AdaptiveTestBlob(allocator, l2_w);
+        defer allocator.free(blob);
+        const net = try loadFromBytes(allocator, blob);
+        defer net.destroy(allocator);
+
+        try std.testing.expect(net.dual_head);
+        try std.testing.expect(net.full_threats);
+        try std.testing.expect(net.threat_psqt_shared);
+        try std.testing.expectEqual(@as(usize, 16), net.l2_size);
+        try std.testing.expectEqual(l2_w, net.l3_size);
+        const want_rows = if (l2_w == 64)
+            [8]u8{ 16, 16, 16, 16, 16, 12, 12, 8 }
+        else
+            [8]u8{ 12, 16, 16, 12, 12, 8, 8, 8 };
+        for (0..8) |b| try std.testing.expectEqual(want_rows[b], net.l1_dual_residual[b].rows);
+        if (comptime L1_FUSED_AVX2) {
+            try std.testing.expectEqual(net.buckets * 16 * net.hidden, net.l1_fused.len);
+            for (0..net.buckets) |b| {
+                try std.testing.expect(net.l1_dual_residual[b].ok);
+                if ((b & 1) == 0) try std.testing.expect(net.l1_dual_residual[b].count >= 1);
+            }
+        }
+
+        for (zqba_test_fens) |f| {
+            const pos = try fen.parse(f);
+            var acc: Accumulator = undefined;
+            acc.refresh(net, &pos);
+            const pc: usize = @popCount(pos.occupancy());
+            const bkt = net.bucketIndex(pc);
+            const stm = pos.side_to_move;
+
+            const h = net.hidden;
+            const half = h / 2;
+            var x: [MAX_HIDDEN]u8 = undefined;
+            const us = if (stm == .white) &acc.white else &acc.black;
+            const them = if (stm == .white) &acc.black else &acc.white;
+            for (0..half) |i| {
+                const ua: i32 = std.math.clamp(@as(i32, us[i]), 0, net.qa);
+                const ub: i32 = std.math.clamp(@as(i32, us[i + half]), 0, net.qa);
+                x[i] = @intCast((ua * ub) >> 8);
+                const ta: i32 = std.math.clamp(@as(i32, them[i]), 0, net.qa);
+                const tb: i32 = std.math.clamp(@as(i32, them[i + half]), 0, net.qa);
+                x[half + i] = @intCast((ta * tb) >> 8);
+            }
+            const deq: f32 = 256.0 / (@as(f32, @floatFromInt(net.qb)) * @as(f32, @floatFromInt(net.qa)) * @as(f32, @floatFromInt(net.qa)));
+            const l2n: usize = 16;
+            const l3n: usize = l2_w;
+            const l2_in: usize = 2 * l2n;
+            const l3_in: usize = 2 * l3n + l2n;
+            var a1: [32]f32 = undefined;
+            for (0..l2n) |r| {
+                var dot: i32 = 0;
+                const row = net.l1_weights[(bkt * l2n + r) * h ..][0..h];
+                for (0..h) |c| dot += @as(i32, row[c]) * @as(i32, x[c]);
+                const z1 = @as(f32, @floatFromInt(dot)) * deq + net.l1_bias[bkt * l2n + r];
+                const t = std.math.clamp(z1, -1.0, 1.0);
+                a1[r] = t;
+                a1[l2n + r] = t * t;
+            }
+            var a2: [2 * 64 + 16]f32 = undefined;
+            for (0..l3n) |r| {
+                var z2: f32 = net.l2_bias[bkt * l3n + r];
+                const row = net.l2_weights[(bkt * l3n + r) * l2_in ..][0..l2_in];
+                for (0..l2_in) |c| z2 += a1[c] * row[c];
+                const u = std.math.clamp(z2, -1.0, 1.0);
+                a2[r] = u;
+                a2[l3n + r] = u * u;
+            }
+            @memcpy(a2[2 * l3n ..][0..l2n], a1[0..l2n]);
+            const z3 = net.l3_bias[bkt] + dotF(net.l3_weights[bkt * l3_in ..][0..l3_in], a2[0..l3_in]);
+            const h_sum = if (stm == .white) acc.psqt_hw[bkt] else acc.psqt_hb[bkt];
+            const t_sum = if (stm == .white) acc.psqt_tw[0] else acc.psqt_tb[0];
+            const psqt = net.psqtb[bkt] + (h_sum << (PSQT_Q - net.psqt_q)) + t_sum;
+            const want = combineOutput(net, z3, psqt, 44);
+            const got_ref = evaluate(net, &pos, 44);
+            const got_inc = evaluateFull9Incremental(net, &acc, &pos, 44);
+            try std.testing.expectEqual(got_ref, got_inc);
+            try std.testing.expect(@abs(want - got_inc) <= 1);
+        }
+    }
+}
+
+test "nnue768 ZQBB adaptive Dual16 Bipolar SCReLU (0x508, L2=32 and L2=64) matches scalar reference" {
+    const fen = @import("../core/fen.zig");
+    const allocator = std.testing.allocator;
+    inline for (.{ @as(usize, 32), @as(usize, 64) }) |l2_w| {
+        const blob = try buildZqbbDual16BipolarTestBlob(allocator, l2_w);
+        defer allocator.free(blob);
+        const net = try loadFromBytes(allocator, blob);
+        defer net.destroy(allocator);
+
+        try std.testing.expect(net.dual_head);
+        try std.testing.expect(net.bipolar_head);
+        try std.testing.expect(net.full_threats);
+        try std.testing.expect(net.threat_psqt_shared);
+        try std.testing.expectEqual(@as(usize, 16), net.l2_size);
+        try std.testing.expectEqual(l2_w, net.l3_size);
+        if (comptime L1_FUSED_AVX2) {
+            try std.testing.expectEqual(net.buckets * 16 * net.hidden, net.l1_fused.len);
+            for (0..net.buckets) |b| try std.testing.expect(net.l1_dual_residual[b].ok);
+        }
+
+        for (zqba_test_fens) |f| {
+            const pos = try fen.parse(f);
+            var acc: Accumulator = undefined;
+            acc.refresh(net, &pos);
+            const pc: usize = @popCount(pos.occupancy());
+            const bkt = net.bucketIndex(pc);
+            const stm = pos.side_to_move;
+
+            const h = net.hidden;
+            const half = h / 2;
+            var x: [MAX_HIDDEN]u8 = undefined;
+            const us = if (stm == .white) &acc.white else &acc.black;
+            const them = if (stm == .white) &acc.black else &acc.white;
+            for (0..half) |i| {
+                const ua: i32 = std.math.clamp(@as(i32, us[i]), 0, net.qa);
+                const ub: i32 = std.math.clamp(@as(i32, us[i + half]), 0, net.qa);
+                x[i] = @intCast((ua * ub) >> 8);
+                const ta: i32 = std.math.clamp(@as(i32, them[i]), 0, net.qa);
+                const tb: i32 = std.math.clamp(@as(i32, them[i + half]), 0, net.qa);
+                x[half + i] = @intCast((ta * tb) >> 8);
+            }
+            const deq: f32 = 256.0 / (@as(f32, @floatFromInt(net.qb)) * @as(f32, @floatFromInt(net.qa)) * @as(f32, @floatFromInt(net.qa)));
+            const l2n: usize = 16;
+            const l3n: usize = l2_w;
+            const l2_in: usize = 2 * l2n;
+            const l3_in: usize = 2 * l3n + l2n;
+            var t_skip: [16]f32 = undefined;
+            var a1: [32]f32 = undefined;
+            for (0..l2n) |r| {
+                var dot: i32 = 0;
+                const row = net.l1_weights[(bkt * l2n + r) * h ..][0..h];
+                for (0..h) |c| dot += @as(i32, row[c]) * @as(i32, x[c]);
+                const z1 = @as(f32, @floatFromInt(dot)) * deq + net.l1_bias[bkt * l2n + r];
+                const t = std.math.clamp(z1, -1.0, 1.0);
+                t_skip[r] = t;
+                const p = @max(t, 0.0);
+                const n = @min(t, 0.0);
+                a1[r] = p * p;
+                a1[l2n + r] = n * n;
+            }
+            var a2: [2 * 64 + 16]f32 = undefined;
+            for (0..l3n) |r| {
+                var z2: f32 = net.l2_bias[bkt * l3n + r];
+                const row = net.l2_weights[(bkt * l3n + r) * l2_in ..][0..l2_in];
+                for (0..l2_in) |c| z2 += a1[c] * row[c];
+                const u = std.math.clamp(z2, -1.0, 1.0);
+                const p = @max(u, 0.0);
+                const n = @min(u, 0.0);
+                a2[r] = p * p;
+                a2[l3n + r] = n * n;
+            }
+            @memcpy(a2[2 * l3n ..][0..l2n], t_skip[0..l2n]);
+            const z3 = net.l3_bias[bkt] + dotF(net.l3_weights[bkt * l3_in ..][0..l3_in], a2[0..l3_in]);
+            const h_sum = if (stm == .white) acc.psqt_hw[bkt] else acc.psqt_hb[bkt];
+            const t_sum = if (stm == .white) acc.psqt_tw[0] else acc.psqt_tb[0];
+            const psqt = net.psqtb[bkt] + (h_sum << (PSQT_Q - net.psqt_q)) + t_sum;
+            const want = combineOutput(net, z3, psqt, 44);
+            const got_ref = evaluate(net, &pos, 44);
+            const got_inc = evaluateFull9Incremental(net, &acc, &pos, 44);
+            try std.testing.expectEqual(got_ref, got_inc);
+            try std.testing.expect(@abs(want - got_inc) <= 1);
+        }
+    }
+}
+
+test "nnue768 ZQBB PosSkip (0x708, L1=16, L2=32) matches scalar reference" {
+    const fen = @import("../core/fen.zig");
+    const allocator = std.testing.allocator;
+    const l2_w: usize = 32;
+    const blob = try buildZqbbPosSkipTestBlob(allocator, l2_w);
+    defer allocator.free(blob);
+    const net = try loadFromBytes(allocator, blob);
+    defer net.destroy(allocator);
+
+    try std.testing.expect(net.dual_head);
+    try std.testing.expect(!net.bipolar_head);
+    try std.testing.expect(net.posskip_head);
+    try std.testing.expect(net.full_threats);
+    try std.testing.expect(net.threat_psqt_shared);
+    try std.testing.expectEqual(@as(usize, 16), net.l2_size);
+    try std.testing.expectEqual(l2_w, net.l3_size);
+    if (comptime L1_FUSED_AVX2) {
+        try std.testing.expectEqual(net.buckets * 16 * net.hidden, net.l1_fused.len);
+        for (0..net.buckets) |b| try std.testing.expect(net.l1_dual_residual[b].ok);
+    }
+
+    for (zqba_test_fens) |f| {
+        const pos = try fen.parse(f);
+        var acc: Accumulator = undefined;
+        acc.refresh(net, &pos);
+        const pc: usize = @popCount(pos.occupancy());
+        const bkt = net.bucketIndex(pc);
+        const stm = pos.side_to_move;
+
+        const h = net.hidden;
+        const half = h / 2;
+        var x: [MAX_HIDDEN]u8 = undefined;
+        const us = if (stm == .white) &acc.white else &acc.black;
+        const them = if (stm == .white) &acc.black else &acc.white;
+        for (0..half) |i| {
+            const ua: i32 = std.math.clamp(@as(i32, us[i]), 0, net.qa);
+            const ub: i32 = std.math.clamp(@as(i32, us[i + half]), 0, net.qa);
+            x[i] = @intCast((ua * ub) >> 8);
+            const ta: i32 = std.math.clamp(@as(i32, them[i]), 0, net.qa);
+            const tb: i32 = std.math.clamp(@as(i32, them[i + half]), 0, net.qa);
+            x[half + i] = @intCast((ta * tb) >> 8);
+        }
+        const deq: f32 = 256.0 / (@as(f32, @floatFromInt(net.qb)) * @as(f32, @floatFromInt(net.qa)) * @as(f32, @floatFromInt(net.qa)));
+        const l2n: usize = 16;
+        const l3n: usize = l2_w;
+        const l2_in: usize = 2 * l2n;
+        const l3_in: usize = l3n + l2n;
+        var c1: [16]f32 = undefined;
+        var a1: [32]f32 = undefined;
+        for (0..l2n) |r| {
+            var dot: i32 = 0;
+            const row = net.l1_weights[(bkt * l2n + r) * h ..][0..h];
+            for (0..h) |c| dot += @as(i32, row[c]) * @as(i32, x[c]);
+            const z1 = @as(f32, @floatFromInt(dot)) * deq + net.l1_bias[bkt * l2n + r];
+            const c = std.math.clamp(z1, 0.0, 1.0);
+            c1[r] = c;
+            a1[r] = c;
+            a1[l2n + r] = c * c;
+        }
+        var a2: [32 + 16]f32 = undefined;
+        for (0..l3n) |r| {
+            var z2: f32 = net.l2_bias[bkt * l3n + r];
+            const row = net.l2_weights[(bkt * l3n + r) * l2_in ..][0..l2_in];
+            for (0..l2_in) |c| z2 += a1[c] * row[c];
+            const u = std.math.clamp(z2, 0.0, 1.0);
+            a2[r] = u * u;
+        }
+        @memcpy(a2[l3n..][0..l2n], c1[0..l2n]);
+        const z3 = net.l3_bias[bkt] + dotF(net.l3_weights[bkt * l3_in ..][0..l3_in], a2[0..l3_in]);
+        const h_sum = if (stm == .white) acc.psqt_hw[bkt] else acc.psqt_hb[bkt];
+        const t_sum = if (stm == .white) acc.psqt_tw[0] else acc.psqt_tb[0];
+        const psqt = net.psqtb[bkt] + (h_sum << (PSQT_Q - net.psqt_q)) + t_sum;
+        const want = combineOutput(net, z3, psqt, 44);
+        const got_ref = evaluate(net, &pos, 44);
+        const got_inc = evaluateFull9Incremental(net, &acc, &pos, 44);
+        try std.testing.expectEqual(got_ref, got_inc);
+        try std.testing.expect(@abs(want - got_inc) <= 1);
+    }
+}
+
+/// Synthetic ZQBC v3 test blob: split-width asymmetric FT (`ft_a=256, ft_b=128 -> h=384`),
+/// 32 king buckets, PosSkip head (`L1=16, L2=32`, `QB=128`), rounded pairwise (`0x800`),
+/// and hybrid PSQT (8-bucket HalfKA+PP1 Q12/Q11 + 1-bucket shared Threat Q20).
+/// Forces 80 overflowing 4-byte lane groups on B0 (exceeding old DUAL_RES_MAX=64),
+/// 2 on B6 (`rows=8, count>0`), and 0 on B7 (`rows=8, count=0`).
+pub fn buildZqbcTestBlob(allocator: std.mem.Allocator) ![]u8 {
+    const ft_a: usize = 256;
+    const ft_b: usize = 128;
+    const h: usize = ft_a + ft_b;
+    const kb: usize = 32;
+    const nb: usize = 8;
+    const pb: usize = 8;
+    const l2n: usize = 16;
+    const l3n: usize = 32;
+    const l2_in: usize = 2 * l2n;
+    const l3_in: usize = l3n + l2n;
+    const inputs: usize = INPUTS * kb;
+    const threats_n: usize = MAX_FULL_THREAT_INPUTS;
+    const pawns_n: usize = MAX_PAWN_INPUTS;
+    const hp_rows: usize = inputs + pawns_n;
+    const budget = [8]usize{ 16, 16, 12, 12, 16, 12, 8, 8 };
+
+    const body =
+        (inputs * h + h) * @sizeOf(i16) +
+        pawns_n * h +
+        threats_n * ft_a +
+        nb * l2n * h +
+        nb * (l2n + l3n * l2_in + l3n + l3_in + 1) * @sizeOf(f32) +
+        (hp_rows * pb + pb + threats_n) * @sizeOf(f32);
+    const buf = try allocator.alloc(u8, headerC_bytes + body);
+    var idx: usize = 0;
+
+    const putU32 = struct {
+        fn f(b: []u8, p: *usize, v: u32) void {
+            std.mem.writeInt(u32, b[p.*..][0..4], v, .little);
+            p.* += 4;
+        }
+    }.f;
+    const putI32 = struct {
+        fn f(b: []u8, p: *usize, v: i32) void {
+            std.mem.writeInt(i32, b[p.*..][0..4], v, .little);
+            p.* += 4;
+        }
+    }.f;
+    const putI16 = struct {
+        fn f(b: []u8, p: *usize, v: i16) void {
+            std.mem.writeInt(i16, b[p.*..][0..2], v, .little);
+            p.* += 2;
+        }
+    }.f;
+    const putF32 = struct {
+        fn f(b: []u8, p: *usize, v: f32) void {
+            std.mem.writeInt(u32, b[p.*..][0..4], @bitCast(v), .little);
+            p.* += 4;
+        }
+    }.f;
+
+    @memcpy(buf[0..4], MAGIC_C);
+    idx += 4;
+    for ([_]u32{
+        1,                   @intCast(ft_a),    @intCast(ft_b), @intCast(kb),
+        @intCast(threats_n), @intCast(pawns_n), @intCast(nb),   @intCast(l2n),
+        @intCast(l3n),       @intCast(pb),      0x0F08,
+    }) |v| putU32(buf, &idx, v);
+    for ([_]i32{ 400, 255, 128, 0 }) |v| putI32(buf, &idx, v);
+    for (0..32) |i| {
+        buf[idx] = @intCast(i);
+        idx += 1;
+    }
+    std.debug.assert(idx == headerC_bytes);
+
+    var rng: u64 = 0x29bc_0384_5eed;
+    const nextU = struct {
+        fn f(s: *u64) u64 {
+            s.* = s.* *% 6364136223846793005 +% 1442695040888963407;
+            return s.* >> 33;
+        }
+    }.f;
+    const nextF = struct {
+        fn f(s: *u64, amp: f32) f32 {
+            s.* = s.* *% 6364136223846793005 +% 1442695040888963407;
+            const u: i32 = @as(i32, @intCast((s.* >> 48) & 1023)) - 512;
+            return (@as(f32, @floatFromInt(u)) / 512.0) * amp;
+        }
+    }.f;
+
+    // hk_a, l0ab, hk_b, l0bb
+    for (0..inputs * ft_a) |_| putI16(buf, &idx, @as(i16, @intCast(nextU(&rng) % 21)) - 10);
+    for (0..ft_a) |_| putI16(buf, &idx, @as(i16, @intCast(nextU(&rng) % 120)) + 20);
+    for (0..inputs * ft_b) |_| putI16(buf, &idx, @as(i16, @intCast(nextU(&rng) % 21)) - 10);
+    for (0..ft_b) |_| putI16(buf, &idx, @as(i16, @intCast(nextU(&rng) % 120)) + 20);
+    // pawn_a, pawn_b (210 dead PP1 rows zeroed)
+    for (0..pawns_n) |p| {
+        const live = pawnpairs_mod.LIVE[p];
+        for (0..ft_a) |_| {
+            buf[idx] = if (live) @bitCast(@as(i8, @intCast(nextU(&rng) % 11)) - 5) else 0;
+            idx += 1;
+        }
+    }
+    for (0..pawns_n) |p| {
+        const live = pawnpairs_mod.LIVE[p];
+        for (0..ft_b) |_| {
+            buf[idx] = if (live) @bitCast(@as(i8, @intCast(nextU(&rng) % 11)) - 5) else 0;
+            idx += 1;
+        }
+    }
+    // l0thw (threat_inputs * ft_a ONLY)
+    for (0..threats_n * ft_a) |_| {
+        buf[idx] = @bitCast(@as(i8, @intCast(nextU(&rng) % 11)) - 5);
+        idx += 1;
+    }
+    // l1w (QB=128): B0 forces 80 overflowing 4-byte groups (> old cap 64); B6 forces 2; B7 forces 0.
+    for (0..nb) |b| {
+        const live_rows = budget[b];
+        for (0..l2n) |r| {
+            for (0..h) |c| {
+                var q: i8 = 0;
+                if (r < live_rows) {
+                    if (b == 0 and r == 0 and c < 320) {
+                        q = 70;
+                    } else if (b == 6 and r == 0 and (c == 0 or c == 1 or c == 32 or c == 33 or c == 2 or c == 3 or c == 34 or c == 35)) {
+                        q = 70;
+                    } else {
+                        q = @as(i8, @intCast(nextU(&rng) % 48)) - 24;
+                    }
+                }
+                buf[idx] = @bitCast(q);
+                idx += 1;
+            }
+        }
+    }
+    for (0..nb) |b| {
+        for (0..l2n) |r| putF32(buf, &idx, if (r < budget[b]) nextF(&rng, 0.5) else 0.0);
+    }
+    for (0..nb * l3n * l2_in) |_| putF32(buf, &idx, nextF(&rng, 0.25));
+    for (0..nb * l3n) |_| putF32(buf, &idx, nextF(&rng, 0.4));
+    for (0..nb * l3_in) |_| putF32(buf, &idx, nextF(&rng, 0.2));
+    for (0..nb) |_| putF32(buf, &idx, nextF(&rng, 0.3));
+    // psqt_hp (HalfKA + PP1, 8 buckets each; dead PP1 rows zeroed), psqt_hpb[8], psqt_thw[60144]
+    for (0..inputs * pb) |_| putF32(buf, &idx, nextF(&rng, 0.8));
+    for (0..pawns_n) |p| {
+        const live = pawnpairs_mod.LIVE[p];
+        for (0..pb) |_| putF32(buf, &idx, if (live) nextF(&rng, 0.4) else 0.0);
+    }
+    for (0..pb) |_| putF32(buf, &idx, nextF(&rng, 0.2));
+    for (0..threats_n) |_| putF32(buf, &idx, nextF(&rng, 0.3));
+    std.debug.assert(idx == buf.len);
+    return buf;
+}
+
+test "nnue768 rounded pairwise vpmulhrsw(a<<7, b) matches ((a*b)+128)>>8 for all 65,536 pairs" {
+    if (comptime !L1_FUSED_AVX2) return error.SkipZigTest;
+    const qa16: @Vector(16, i16) = @splat(255);
+    var acc: [MAX_HIDDEN]i16 align(64) = [_]i16{0} ** MAX_HIDDEN;
+    // Verify all 256 x 256 in-range pairs + out-of-range clamp boundaries.
+    var a_val: usize = 0;
+    while (a_val < 256) : (a_val += 1) {
+        var b_base: usize = 0;
+        while (b_base < 256) : (b_base += 32) {
+            for (0..32) |k| {
+                acc[k] = @intCast(a_val);
+                acc[32 + k] = @intCast(b_base + k);
+            }
+            const packed_v = act32PackedImpl(true, &acc, 0, 32, qa16);
+            const packed_arr: [32]u8 = packed_v;
+            for (0..32) |k| {
+                const want: u8 = @intCast((a_val * (b_base + k) + 128) >> 8);
+                try std.testing.expectEqual(want, packed_arr[perm32Offset(k)]);
+            }
+        }
+    }
+    // Clamp edges: negative -> 0, >255 -> 255.
+    const edge_a = [_]i16{ -32768, -1, 0, 1, 128, 255, 256, 32767 };
+    const edge_b = [_]i16{ 32767, 256, 255, 128, 1, 0, -1, -32768 };
+    for (0..32) |k| {
+        acc[k] = edge_a[k % edge_a.len];
+        acc[32 + k] = edge_b[k % edge_b.len];
+    }
+    const packed_edge: [32]u8 = act32PackedImpl(true, &acc, 0, 32, qa16);
+    for (0..32) |k| {
+        const ca: i32 = std.math.clamp(@as(i32, acc[k]), 0, 255);
+        const cb: i32 = std.math.clamp(@as(i32, acc[32 + k]), 0, 255);
+        const want: u8 = @intCast((ca * cb + 128) >> 8);
+        try std.testing.expectEqual(want, packed_edge[perm32Offset(k)]);
+    }
+}
+
+test "nnue768 ZQBC v3 split-FT (32-KB, PosSkip, QB=128, rounded pairwise, hybrid PSQT) matches scalar and AVX2/VNNI fused" {
+    const fen = @import("../core/fen.zig");
+    const allocator = std.testing.allocator;
+    const blob = try buildZqbcTestBlob(allocator);
+    defer allocator.free(blob);
+
+    // Reject malformed headers / payloads fail-closed.
+    {
+        var bad = try allocator.dupe(u8, blob);
+        defer allocator.free(bad);
+        bad[4] = 2; // version=2
+        try std.testing.expectError(error.UnsupportedShape, loadFromBytes(allocator, bad));
+        bad[4] = 1;
+        bad[44] = 0x00; // bad flags
+        try std.testing.expectError(error.UnsupportedShape, loadFromBytes(allocator, bad));
+        try std.testing.expectError(error.TruncatedFile, loadFromBytes(allocator, blob[0 .. blob.len - 1]));
+    }
+
+    const net = try loadFromBytes(allocator, blob);
+    defer net.destroy(allocator);
+
+    try std.testing.expectEqual(@as(usize, 32), net.king_buckets);
+    try std.testing.expectEqual(@as(usize, 384), net.hidden);
+    try std.testing.expectEqual(@as(usize, 256), net.threat_hidden);
+    try std.testing.expect(net.dual_head);
+    try std.testing.expect(!net.bipolar_head);
+    try std.testing.expect(net.posskip_head);
+    try std.testing.expect(net.rounded_pairwise);
+    try std.testing.expect(net.full_threats);
+    try std.testing.expect(net.threat_psqt_shared);
+    try std.testing.expect(net.pawn_psqt_bucketed);
+    try std.testing.expectEqual(@as(i32, 128), net.qb);
+
+    // Build a forced pure-AVX2 fused copy (use_vnni=false) to verify >64 residual
+    // groups on B0 (80 groups > old cap 64), 2 on B6, and 0 on B7 even on AVX-VNNI CPUs.
+    const net_avx2 = try loadFromBytesInner(allocator, blob);
+    defer net_avx2.destroy(allocator);
+    initL1FusedDualWithVnni(DUAL16_L1, net_avx2, allocator, false);
+
+    if (comptime L1_FUSED_AVX2) {
+        try std.testing.expectEqual(net.buckets * 16 * net.hidden, net.l1_fused.len);
+        for (0..net.buckets) |b| try std.testing.expect(net.l1_dual_residual[b].ok);
+        if (cpuHasAvxVnni()) {
+            try std.testing.expect(net.l1_avxvnni);
+            try std.testing.expectEqual(@as(usize, 0), net.l1_res_w.len);
+            for (0..net.buckets) |b| try std.testing.expectEqual(@as(u16, 0), net.l1_dual_residual[b].count);
+        }
+        try std.testing.expect(!net_avx2.l1_avxvnni);
+        try std.testing.expectEqual(net_avx2.buckets * 16 * net_avx2.hidden, net_avx2.l1_fused.len);
+        for (0..net_avx2.buckets) |b| try std.testing.expect(net_avx2.l1_dual_residual[b].ok);
+        try std.testing.expect(net_avx2.l1_dual_residual[0].count >= 80);
+        try std.testing.expect(net_avx2.l1_dual_residual[6].count >= 2);
+        try std.testing.expectEqual(@as(u16, 0), net_avx2.l1_dual_residual[7].count);
+    }
+
+    for (zqba_test_fens) |f| {
+        const pos = try fen.parse(f);
+        var acc: Accumulator = undefined;
+        acc.refresh(net, &pos);
+        const pc: usize = @popCount(pos.occupancy());
+        const bkt = net.bucketIndex(pc);
+        const stm = pos.side_to_move;
+
+        // Exact scalar reference for split-width + rounded pairwise + PosSkip + hybrid PSQT.
+        const h = net.hidden;
+        const ft_a = net.threat_hidden;
+        const ft_b = h - ft_a;
+        const ha = ft_a / 2;
+        const hb = ft_b / 2;
+        var x: [MAX_HIDDEN]u8 = undefined;
+        const us = if (stm == .white) &acc.white else &acc.black;
+        const them = if (stm == .white) &acc.black else &acc.white;
+        for (0..ha) |i| {
+            const ua: i32 = std.math.clamp(@as(i32, us[i]), 0, net.qa);
+            const ub: i32 = std.math.clamp(@as(i32, us[i + ha]), 0, net.qa);
+            x[i] = @intCast((ua * ub + 128) >> 8);
+            const ta: i32 = std.math.clamp(@as(i32, them[i]), 0, net.qa);
+            const tb: i32 = std.math.clamp(@as(i32, them[i + ha]), 0, net.qa);
+            x[ha + hb + i] = @intCast((ta * tb + 128) >> 8);
+        }
+        for (0..hb) |i| {
+            const ua: i32 = std.math.clamp(@as(i32, us[ft_a + i]), 0, net.qa);
+            const ub: i32 = std.math.clamp(@as(i32, us[ft_a + i + hb]), 0, net.qa);
+            x[ha + i] = @intCast((ua * ub + 128) >> 8);
+            const ta: i32 = std.math.clamp(@as(i32, them[ft_a + i]), 0, net.qa);
+            const tb: i32 = std.math.clamp(@as(i32, them[ft_a + i + hb]), 0, net.qa);
+            x[ha + hb + ha + i] = @intCast((ta * tb + 128) >> 8);
+        }
+        const deq: f32 = 256.0 / (@as(f32, @floatFromInt(net.qb)) * @as(f32, @floatFromInt(net.qa)) * @as(f32, @floatFromInt(net.qa)));
+        const l2n: usize = 16;
+        const l3n: usize = 32;
+        const l2_in: usize = 2 * l2n;
+        const l3_in: usize = l3n + l2n;
+        var c1: [16]f32 = undefined;
+        var a1: [32]f32 = undefined;
+        for (0..l2n) |r| {
+            var dot: i32 = 0;
+            const row = net.l1_weights[(bkt * l2n + r) * h ..][0..h];
+            for (0..h) |c| dot += @as(i32, row[c]) * @as(i32, x[c]);
+            const z1 = @as(f32, @floatFromInt(dot)) * deq + net.l1_bias[bkt * l2n + r];
+            const c = std.math.clamp(z1, 0.0, 1.0);
+            c1[r] = c;
+            a1[r] = c;
+            a1[l2n + r] = c * c;
+        }
+        var a2: [32 + 16]f32 = undefined;
+        for (0..l3n) |r| {
+            var z2: f32 = net.l2_bias[bkt * l3n + r];
+            const row = net.l2_weights[(bkt * l3n + r) * l2_in ..][0..l2_in];
+            for (0..l2_in) |c| z2 += a1[c] * row[c];
+            const u = std.math.clamp(z2, 0.0, 1.0);
+            a2[r] = u * u;
+        }
+        @memcpy(a2[l3n..][0..l2n], c1[0..l2n]);
+        const z3 = net.l3_bias[bkt] + dotF(net.l3_weights[bkt * l3_in ..][0..l3_in], a2[0..l3_in]);
+        const h_sum = if (stm == .white) acc.psqt_hw[bkt] else acc.psqt_hb[bkt];
+        const t_vec = if (stm == .white) &acc.psqt_tw else &acc.psqt_tb;
+        const psqt = net.psqtb[bkt] + ((h_sum + t_vec[bkt]) << (PSQT_Q - net.psqt_q)) + t_vec[8];
+        const want = combineOutput(net, z3, psqt, 44);
+        var acc_avx2: Accumulator = undefined;
+        acc_avx2.refresh(net_avx2, &pos);
+        const got_ref = evaluate(net, &pos, 44);
+        const got_inc = evaluateFull9Incremental(net, &acc, &pos, 44);
+        const got_avx2 = evaluateFull9Incremental(net_avx2, &acc_avx2, &pos, 44);
+        const got_unfused = evaluateFull9Unfused(net, &acc, stm, pc, psqt, 44);
+        try std.testing.expectEqual(got_ref, got_inc);
+        try std.testing.expectEqual(got_ref, got_avx2);
+        try std.testing.expectEqual(got_ref, got_unfused);
+        try std.testing.expect(@abs(want - got_inc) <= 1);
+    }
+}
+
+test "nnue768 AVX-512BW vnniAct64 rounded pairwise vpmulhrsw matches ((a*b)+128)>>8 for all 65,536 pairs" {
+    if (comptime !(has_avx512bw_512 and builtin.zig_backend == .stage2_llvm)) return error.SkipZigTest;
+    const qa16: @Vector(32, i16) = @splat(255);
+    const zero16: @Vector(32, i16) = @splat(0);
+    var acc: [MAX_HIDDEN]i16 align(64) = [_]i16{0} ** MAX_HIDDEN;
+    var a_val: usize = 0;
+    while (a_val < 256) : (a_val += 1) {
+        var b_base: usize = 0;
+        while (b_base < 256) : (b_base += 64) {
+            for (0..64) |k| {
+                acc[k] = @intCast(a_val);
+                acc[64 + k] = @intCast(b_base + k);
+            }
+            const out: [64]u8 = vnniAct64(true, &acc, 0, 64, qa16, zero16);
+            for (0..64) |k| {
+                const want: u8 = @intCast((a_val * (b_base + k) + 128) >> 8);
+                try std.testing.expectEqual(want, out[k]);
+            }
+        }
+    }
+    const edge_a = [_]i16{ -32768, -1, 0, 1, 128, 255, 256, 32767 };
+    const edge_b = [_]i16{ 32767, 256, 255, 128, 1, 0, -1, -32768 };
+    for (0..64) |k| {
+        acc[k] = edge_a[k % edge_a.len];
+        acc[64 + k] = edge_b[k % edge_b.len];
+    }
+    const out_edge: [64]u8 = vnniAct64(true, &acc, 0, 64, qa16, zero16);
+    for (0..64) |k| {
+        const ca: i32 = std.math.clamp(@as(i32, acc[k]), 0, 255);
+        const cb: i32 = std.math.clamp(@as(i32, acc[64 + k]), 0, 255);
+        const want: u8 = @intCast((ca * cb + 128) >> 8);
+        try std.testing.expectEqual(want, out_edge[k]);
+    }
+}
+
+test "nnue768 AVX2 act32PackedImpl rounded negative-clamp elimination matches reference across all i16 hi values" {
+    if (comptime !(has_avx2 and builtin.zig_backend == .stage2_llvm)) return error.SkipZigTest;
+    const qa16: @Vector(16, i16) = @splat(255);
+    var acc: [MAX_HIDDEN]i16 align(64) = [_]i16{0} ** MAX_HIDDEN;
+    // Unpermute vpackuswb lane order: [0..7, 16..23, 8..15, 24..31].
+    const inv_perm = [32]usize{
+        0,  1,  2,  3,  4,  5,  6,  7,
+        16, 17, 18, 19, 20, 21, 22, 23,
+        8,  9,  10, 11, 12, 13, 14, 15,
+        24, 25, 26, 27, 28, 29, 30, 31,
+    };
+    const critical_a = [_]i16{ -32768, -1, 0, 1, 2, 127, 128, 181, 254, 255, 256, 32767 };
+    for (critical_a) |a_val| {
+        var b_i32: i32 = -32768;
+        while (b_i32 <= 32767) : (b_i32 += 32) {
+            for (0..32) |k| {
+                acc[k] = a_val;
+                acc[32 + k] = @intCast(b_i32 + @as(i32, @intCast(k)));
+            }
+            const out: [32]u8 = act32PackedImpl(true, &acc, 0, 32, qa16);
+            for (0..32) |k| {
+                const ca: i32 = std.math.clamp(@as(i32, acc[k]), 0, 255);
+                const cb: i32 = std.math.clamp(@as(i32, acc[32 + k]), 0, 255);
+                const want: u8 = @intCast((ca * cb + 128) >> 8);
+                try std.testing.expectEqual(want, out[inv_perm[k]]);
+            }
+        }
+    }
+}
+
+test "nnue768 ZQBC v3 non-trailing dead L1 row compaction matches uncompacted reference bit-for-bit" {
+    const allocator = std.testing.allocator;
+    const blob = try buildZqbcTestBlob(allocator);
+    defer allocator.free(blob);
+
+    const setupNet = struct {
+        fn build(alloc: std.mem.Allocator, raw: []const u8, force_pure_avx2: bool) !*Net {
+            const net = try loadFromBytesInner(alloc, raw);
+            errdefer net.destroy(alloc);
+            const h = net.hidden;
+            var rng: u32 = 0x51C0_DEAF;
+            // Seed every bucket with 16 live rows first, then carve out non-trailing dead rows.
+            for (0..net.buckets) |b| {
+                for (0..DUAL16_L1) |r| {
+                    const row = net.l1_weights[(b * DUAL16_L1 + r) * h ..][0..h];
+                    if (std.mem.allEqual(i8, row, 0)) {
+                        for (row) |*v| v.* = @as(i8, @intCast(testRand(&rng) % 41)) - 20;
+                    }
+                    if (net.l1_bias[b * DUAL16_L1 + r] <= 0.0) net.l1_bias[b * DUAL16_L1 + r] = 0.15;
+                }
+            }
+            // B3: 2 non-trailing dead rows (w==0, negative Adam residual bias) -> live=14, rows=16, compacted=true
+            for ([_]usize{ 2, 4 }) |r| {
+                @memset(net.l1_weights[(3 * DUAL16_L1 + r) * h ..][0..h], 0);
+                net.l1_bias[3 * DUAL16_L1 + r] = -1.5e-18;
+            }
+            // B5: 4 non-trailing dead rows (matching real v3-sb675 B5; biases <0, -0.0, +0.0) -> live=12, rows=12, compacted=true
+            const b5_dead = [_]usize{ 0, 1, 9, 15 };
+            const b5_bias = [_]f32{ -1.0e-17, -0.0, 0.0, -5.0e-19 };
+            for (b5_dead, b5_bias) |r, bv| {
+                @memset(net.l1_weights[(5 * DUAL16_L1 + r) * h ..][0..h], 0);
+                net.l1_bias[5 * DUAL16_L1 + r] = bv;
+            }
+            // B6: 4 zero-weight rows, but row 3 has bias=+0.25 > 0.0 -> MUST stay live! (live=13, rows=16, compacted=true)
+            for ([_]usize{ 0, 3, 7, 11 }) |r| {
+                @memset(net.l1_weights[(6 * DUAL16_L1 + r) * h ..][0..h], 0);
+                net.l1_bias[6 * DUAL16_L1 + r] = if (r == 3) 0.25 else -2.0e-15;
+            }
+            // B7: 8 non-trailing dead rows (even indices) -> live=8, rows=8, compacted=true
+            for ([_]usize{ 0, 2, 4, 6, 8, 10, 12, 14 }) |r| {
+                @memset(net.l1_weights[(7 * DUAL16_L1 + r) * h ..][0..h], 0);
+                net.l1_bias[7 * DUAL16_L1 + r] = -1.0e-16;
+            }
+            initDual16RowCompaction(net, alloc);
+            initL1Blocked(net, alloc);
+            if (force_pure_avx2) {
+                initL1FusedDualWithVnni(DUAL16_L1, net, alloc, false);
+            } else {
+                initL1Fused(net, alloc);
+            }
+            return net;
+        }
+    }.build;
+
+    const net = try setupNet(allocator, blob, false);
+    defer net.destroy(allocator);
+    const net_avx2 = try setupNet(allocator, blob, true);
+    defer net_avx2.destroy(allocator);
+
+    // Verify exact live / rows / compacted classification across buckets.
+    try std.testing.expectEqual(@as(u8, 16), net.l1_dual_residual[0].live);
+    try std.testing.expectEqual(@as(u8, 16), net.l1_dual_residual[0].rows);
+    try std.testing.expect(!net.l1_dual_residual[0].compacted);
+
+    try std.testing.expectEqual(@as(u8, 14), net.l1_dual_residual[3].live);
+    try std.testing.expectEqual(@as(u8, 14), net.l1_dual_residual[3].rows);
+    try std.testing.expect(net.l1_dual_residual[3].compacted);
+
+    try std.testing.expectEqual(@as(u8, 12), net.l1_dual_residual[5].live);
+    try std.testing.expectEqual(@as(u8, 12), net.l1_dual_residual[5].rows);
+    try std.testing.expect(net.l1_dual_residual[5].compacted);
+
+    // B6 row 3 (w==0, bias=+0.25 > 0) MUST stay live -> 13 live, rows=14!
+    try std.testing.expectEqual(@as(u8, 13), net.l1_dual_residual[6].live);
+    try std.testing.expectEqual(@as(u8, 14), net.l1_dual_residual[6].rows);
+    try std.testing.expect(net.l1_dual_residual[6].compacted);
+    try std.testing.expect(net.l1_dual_residual[6].slot[3] < 13);
+
+    try std.testing.expectEqual(@as(u8, 8), net.l1_dual_residual[7].live);
+    try std.testing.expectEqual(@as(u8, 8), net.l1_dual_residual[7].rows);
+    try std.testing.expect(net.l1_dual_residual[7].compacted);
+
+    // Exhaustive bit-exact comparison across all 8 buckets and edge accumulator inputs.
+    const h = net.hidden;
+    var rng: u32 = 0xC0DE_5EED;
+    var acc: Accumulator = undefined;
+    const edge = [_]i16{ -32768, -1, 0, 1, 127, 128, 254, 255, 256, 32767 };
+    for (0..160) |trial| {
+        for ([_]*[MAX_HIDDEN]i16{ &acc.white, &acc.black }) |hv| {
+            for (hv[0..h]) |*v| {
+                const r = testRand(&rng);
+                v.* = if (r % 7 == 0) edge[(r >> 8) % edge.len] else @intCast(@as(i32, @intCast((r >> 8) % 600)) - 300);
+            }
+        }
+        const pc: usize = 2 + (trial % 8) * 4;
+        const stm: types.Color = if (trial % 2 == 0) .white else .black;
+        const psqt: i64 = @as(i64, @intCast(testRand(&rng) % 4_000_000)) - 2_000_000;
+        const sp: u16 = if (trial % 5 == 0) 44 else 100;
+        const want = evaluateFull9Unfused(net, &acc, stm, pc, psqt, sp);
+        if (comptime L1_FUSED_AVX2) {
+            const us = if (stm == .white) &acc.white else &acc.black;
+            const them = if (stm == .white) &acc.black else &acc.white;
+            const got_main = evalFusedAvx2(net, us, them, pc, psqt, sp) orelse return error.TestUnexpectedResult;
+            const got_avx2 = evalFusedAvx2(net_avx2, us, them, pc, psqt, sp) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(want, got_main);
+            try std.testing.expectEqual(want, got_avx2);
+        }
+        if (comptime L1_BLOCK_ROWS == 16 and builtin.zig_backend == .stage2_llvm and has_avx512bw_512) {
+            const us = if (stm == .white) &acc.white else &acc.black;
+            const them = if (stm == .white) &acc.black else &acc.white;
+            const got_v4 = evalFusedVnni(net, us, them, pc, psqt, sp) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(want, got_v4);
+        }
+    }
+}
+
+test "nnue768 AVX-512BW vnniAct64Packed and blockL1WeightsPerm64 match reference bit-for-bit" {
+    @setEvalBranchQuota(1_000_000);
+    if (comptime !(has_avx512bw_512 and builtin.zig_backend == .stage2_llvm)) return error.SkipZigTest;
+    const qa16: @Vector(32, i16) = @splat(255);
+    const zero16: @Vector(32, i16) = @splat(0);
+    var acc: [MAX_HIDDEN]i16 align(64) = [_]i16{0} ** MAX_HIDDEN;
+    // Map logical index k in [0..64) to its output byte in 512-bit vpackuswb:
+    // lane q = (k % 32) / 8, within lane: [0..8) for k < 32, [8..16) for k >= 32.
+    const perm64 = comptime blk: {
+        var p: [64]usize = undefined;
+        for (0..4) |q| {
+            for (0..8) |j| {
+                p[8 * q + j] = 16 * q + j;
+                p[32 + 8 * q + j] = 16 * q + 8 + j;
+            }
+        }
+        break :blk p;
+    };
+
+    // 1. Exhaustive all 256 x 256 in-range pairs (both rounded & unrounded).
+    var a_val: usize = 0;
+    while (a_val < 256) : (a_val += 1) {
+        var b_base: usize = 0;
+        while (b_base < 256) : (b_base += 64) {
+            for (0..64) |k| {
+                acc[k] = @intCast(a_val);
+                acc[64 + k] = @intCast(b_base + k);
+            }
+            inline for (.{ false, true }) |rounded| {
+                const out: [64]u8 = vnniAct64Packed(rounded, &acc, 0, 64, qa16, zero16);
+                for (0..64) |k| {
+                    const prod = a_val * (b_base + k);
+                    const want: u8 = @intCast(if (rounded) (prod + 128) >> 8 else prod >> 8);
+                    try std.testing.expectEqual(want, out[perm64[k]]);
+                }
+            }
+        }
+    }
+
+    // 2. Exhaustive all 65,536 i16 hi values across critical lo values (verifies P9-E1
+    // negative-clamp elimination on AVX-512 vpmulhrsw + vpackuswb).
+    const critical_a = [_]i16{ -32768, -1, 0, 1, 2, 127, 128, 181, 254, 255, 256, 32767 };
+    for (critical_a) |av| {
+        var b_i32: i32 = -32768;
+        while (b_i32 <= 32767) : (b_i32 += 64) {
+            for (0..64) |k| {
+                acc[k] = av;
+                acc[64 + k] = @intCast(b_i32 + @as(i32, @intCast(k)));
+            }
+            inline for (.{ false, true }) |rounded| {
+                const out: [64]u8 = vnniAct64Packed(rounded, &acc, 0, 64, qa16, zero16);
+                for (0..64) |k| {
+                    const ca: i32 = std.math.clamp(@as(i32, acc[k]), 0, 255);
+                    const cb: i32 = std.math.clamp(@as(i32, acc[64 + k]), 0, 255);
+                    const want: u8 = @intCast(if (rounded) (ca * cb + 128) >> 8 else (ca * cb) >> 8);
+                    try std.testing.expectEqual(want, out[perm64[k]]);
+                }
+            }
+        }
+    }
+
+    // 3. blockL1WeightsPerm64 + l1DotsFusedVnni16Impl(..., packed64=true) parity across all row tiers.
+    if (comptime has_avx512vnni) {
+        const allocator = std.testing.allocator;
+        const h: usize = 384;
+        const ft_a: usize = 256;
+        var rng: u32 = 0xE3A5_1264;
+        var w_flat: [16 * h]i8 align(64) = undefined;
+        for (&w_flat) |*v| v.* = @intCast(@as(i32, @intCast(testRand(&rng) % 255)) - 127);
+        var us: [MAX_HIDDEN]i16 align(64) = [_]i16{0} ** MAX_HIDDEN;
+        var them: [MAX_HIDDEN]i16 align(64) = [_]i16{0} ** MAX_HIDDEN;
+        const edge = [_]i16{ -32768, -1, 0, 1, 127, 128, 254, 255, 256, 32767 };
+        for (us[0..h]) |*v| {
+            const r = testRand(&rng);
+            v.* = if (r % 7 == 0) edge[(r >> 8) % edge.len] else @intCast(@as(i32, @intCast((r >> 8) % 600)) - 300);
+        }
+        for (them[0..h]) |*v| {
+            const r = testRand(&rng);
+            v.* = if (r % 7 == 0) edge[(r >> 8) % edge.len] else @intCast(@as(i32, @intCast((r >> 8) % 600)) - 300);
+        }
+        const blk_plain = try allocator.alignedAlloc(i8, .@"64", 16 * h);
+        defer allocator.free(blk_plain);
+        const blk_perm = try allocator.alignedAlloc(i8, .@"64", 16 * h);
+        defer allocator.free(blk_perm);
+
+        inline for (.{ 8, 12, 14, 16 }) |rows| {
+            blockL1Weights(rows, blk_plain[0 .. rows * h], w_flat[0 .. rows * h], rows, h);
+            blockL1WeightsPerm64(rows, blk_perm[0 .. rows * h], w_flat[0 .. rows * h], rows, h);
+            inline for (.{ false, true }) |rounded| {
+                inline for (.{ false, true }) |split_ft| {
+                    const want: [16]i32 = l1DotsFusedVnni16Impl(rows, rounded, split_ft, false, blk_plain.ptr, &us, &them, ft_a, h, 255);
+                    const got: [16]i32 = l1DotsFusedVnni16Impl(rows, rounded, split_ft, true, blk_perm.ptr, &us, &them, ft_a, h, 255);
+                    try std.testing.expectEqualSlices(i32, &want, &got);
+                }
+            }
+        }
+    }
+}
+
+test "nnue768 sp2_1 load-time FT col-pair permutation eliminates Zen 3 64B residuals and is 100% bit-exact" {
+    if (comptime !L1_FUSED_AVX2) return error.SkipZigTest;
+    if (!std.mem.eql(u8, default_net_bytes[0..4], MAGIC_C)) return error.SkipZigTest;
+    const fen = @import("../core/fen.zig");
+    const allocator = std.testing.allocator;
+
+    // Baseline unpermuted net forced to non-VNNI AVX2 (Zen 3 path).
+    const base_net = try loadFromBytesInner(allocator, default_net_bytes);
+    defer base_net.destroy(allocator);
+    initHalfkaI8(base_net, allocator);
+    initL1FusedDualWithVnni(DUAL16_L1, base_net, allocator, false);
+
+    // Permuted net forced to non-VNNI AVX2 (Zen 3 path).
+    const perm_net = try loadFromBytesInner(allocator, default_net_bytes);
+    defer perm_net.destroy(allocator);
+    permuteFtColumnsForAvx2L1(perm_net, allocator);
+    initHalfkaI8(perm_net, allocator);
+    initL1FusedDualWithVnni(DUAL16_L1, perm_net, allocator, false);
+
+    var base_ops: usize = 0;
+    var perm_ops: usize = 0;
+    for (0..base_net.buckets) |b| {
+        const bi = &base_net.l1_dual_residual[b];
+        const pi = &perm_net.l1_dual_residual[b];
+        try std.testing.expect(bi.ok and pi.ok);
+        try std.testing.expect(perm_net.eval_v3_fn[b] != null);
+        base_ops += 2 * @as(usize, bi.n_both) + bi.n_p0 + bi.n_p1;
+        perm_ops += 2 * @as(usize, pi.n_both) + pi.n_p0 + pi.n_p1;
+    }
+    try std.testing.expect(base_ops >= 400);
+    try std.testing.expect(perm_ops <= 2);
+
+    // Bit-exactness across all 8 buckets (B7..B0), castling, en passant, promotions, EG.
+    const test_fens = [_][]const u8{
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", // B7 (32)
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", // B7 (32)
+        "2r2rk1/pp2qppp/2n1pn2/3p4/3P4/1QN1PN2/PP3PPP/2R2RK1 w - - 0 15", // B6 (26)
+        "r3k2r/pppq1ppp/2n2n2/3p4/3P4/2N2N2/PPPQ1PPP/R3K2R b KQkq - 0 12", // B6 (26)
+        "2r2rk1/1p2qppp/p1n1p3/3p4/3P4/1Q2PN2/PP3PPP/2R2RK1 b - - 0 18", // B5 (24)
+        "2r3k1/pp3ppp/2n1p3/3pP3/3P4/2N2N2/PP3PPP/2R3K1 w - d6 0 20", // B4 (21)
+        "6k1/pp3ppp/4p3/3p4/3P4/4PN2/PP3PPP/3R2K1 w - - 0 25", // B4 (18)
+        "8/5k2/3p4/1p1Pp2p/pP2Pp1P/P4P1K/8/8 b - - 99 50", // B3 (14)
+        "6k1/p4ppp/4p3/8/8/4P3/P4PPP/4R1K1 b - - 0 30", // B2 (13)
+        "8/1P4k1/5p2/6p1/8/5P2/1p4K1/8 w - - 0 50", // B1 (7)
+        "8/2P3k1/8/8/8/8/5p2/4K3 w - - 0 60", // B0 (4)
+        "4k3/8/8/8/8/8/4P3/4K2Q w - - 0 70", // B0 (4)
+    };
+    var seen_buckets = [_]bool{false} ** 8;
+    for (test_fens) |f| {
+        const pos = try fen.parse(f);
+        const pc: usize = @popCount(pos.occupancy());
+        seen_buckets[base_net.bucketOf(pc)] = true;
+        var acc_b: Accumulator = undefined;
+        var acc_p: Accumulator = undefined;
+        acc_b.refresh(base_net, &pos);
+        acc_p.refresh(perm_net, &pos);
+        const want = evaluateFull9Incremental(base_net, &acc_b, &pos, 44);
+        const got_p = evaluateFull9Incremental(perm_net, &acc_p, &pos, 44);
+        const got_ref_p = evaluate(perm_net, &pos, 44);
+        const stm = pos.side_to_move;
+        const pbkt = perm_net.bucketOf(pc);
+        const h_sum = if (stm == .white) acc_p.psqt_hw[pbkt] else acc_p.psqt_hb[pbkt];
+        const t_vec = if (stm == .white) &acc_p.psqt_tw else &acc_p.psqt_tb;
+        const psqt = perm_net.psqtb[pbkt] + ((h_sum + t_vec[pbkt]) << (PSQT_Q - perm_net.psqt_q)) + t_vec[8];
+        const got_unfused_p = evaluateFull9Unfused(perm_net, &acc_p, stm, pc, psqt, 44);
+        try std.testing.expectEqual(want, got_p);
+        try std.testing.expectEqual(want, got_ref_p);
+        try std.testing.expectEqual(want, got_unfused_p);
+    }
+    for (seen_buckets) |s| try std.testing.expect(s);
+}
+
+test "nnue768 sp2_2 bit-31 tail[15] HalfKA outlier counts 0..25 and hoisted finnySyncI8 PSQT are 100% bit-exact" {
+    const allocator = std.testing.allocator;
+    const blob = try buildZqbcTestBlob(allocator);
+    defer allocator.free(blob);
+
+    // Build two identical ZQBC nets: keep `ref_net` with dense i16 feature_weights
+    // and inject exact outlier counts {0, 1, 6, 7, 8, 9, 14, 15, 16, 17, 25}
+    // into rows 0..10 before running `initHalfkaI8` on `i8_net`.
+    const ref_net = try loadFromBytesInner(allocator, blob);
+    defer ref_net.destroy(allocator);
+    const i8_net = try loadFromBytesInner(allocator, blob);
+    defer i8_net.destroy(allocator);
+
+    const h = ref_net.hidden;
+    const counts = [_]usize{ 0, 1, 6, 7, 8, 9, 14, 15, 16, 17, 25 };
+    for (counts, 0..) |cnt, f| {
+        const ref_row = ref_net.feature_weights[f * h ..][0..h];
+        const dst_row = i8_net.feature_weights[f * h ..][0..h];
+        for (0..h) |c| {
+            const base_v: i16 = @as(i16, @intCast((c * 7 + f * 13) % 200)) - 100;
+            ref_row[c] = base_v;
+            dst_row[c] = base_v;
+        }
+        for (0..cnt) |k| {
+            const col = (k * 13 + f * 3) % h;
+            const big: i16 = if ((k & 1) == 0)
+                @intCast(128 + @as(i32, @intCast(k * 97 + f * 11)))
+            else
+                -@as(i16, @intCast(129 + @as(i32, @intCast(k * 83 + f * 7))));
+            ref_row[col] = big;
+            dst_row[col] = big;
+        }
+    }
+
+    initHalfkaI8(i8_net, allocator);
+    try std.testing.expect(i8_net.feature_weights_i8.len != 0);
+    const stride = i8_net.halfka_row_stride;
+    const ovf_ptr = i8_net.halfka_out_packed.ptr;
+
+    for (counts, 0..) |cnt, f| {
+        const row8 = i8_net.feature_weights_i8.ptr + f * stride;
+        const tail: [*]const u32 = @ptrCast(@alignCast(row8 + h));
+        const desc = tail[HALFKA_INLINE_OUTLIERS];
+        if (cnt <= HALFKA_FAST_SLOTS) {
+            try std.testing.expectEqual(@as(u32, 0), desc);
+        } else if (cnt <= HALFKA_INLINE_OUTLIERS) {
+            try std.testing.expectEqual(HALFKA_HI_FLAG, desc);
+        } else {
+            try std.testing.expect((desc & HALFKA_HI_FLAG) != 0);
+            try std.testing.expectEqual(@as(u32, @intCast(cnt - HALFKA_INLINE_OUTLIERS)), (desc & ~HALFKA_HI_FLAG) & 0x3FF);
+        }
+
+        const ref_row = ref_net.feature_weights[f * h ..][0..h];
+        // Verify fast7, all15, tail, and pairTail (all 4 add/sub combos) against exact i16 row.
+        inline for (.{ true, false }) |add_a| {
+            var want_a: [MAX_HIDDEN]i16 align(64) = [_]i16{0} ** MAX_HIDDEN;
+            var got_fast7: [MAX_HIDDEN]i16 align(64) = [_]i16{0} ** MAX_HIDDEN;
+            var got_all15: [MAX_HIDDEN]i16 align(64) = [_]i16{0} ** MAX_HIDDEN;
+            var got_tail: [MAX_HIDDEN]i16 align(64) = [_]i16{0} ** MAX_HIDDEN;
+            for (0..h) |c| {
+                const seed: i16 = @as(i16, @intCast((c * 29 + f * 5) % 401)) - 200;
+                want_a[c] = if (add_a) seed +% ref_row[c] else seed -% ref_row[c];
+                const base_q = if (add_a) seed +% @as(i16, row8[c]) else seed -% @as(i16, row8[c]);
+                got_fast7[c] = base_q;
+                got_all15[c] = base_q;
+                got_tail[c] = base_q;
+            }
+            applyHalfkaOutliersFast7(&got_fast7, row8, h, ovf_ptr, add_a);
+            applyHalfkaOutliersAll15(&got_all15, row8, h, ovf_ptr, add_a);
+            applyHalfkaOutliersTail(&got_tail, row8, h, ovf_ptr, add_a);
+            try std.testing.expectEqualSlices(i16, want_a[0..h], got_fast7[0..h]);
+            try std.testing.expectEqualSlices(i16, want_a[0..h], got_all15[0..h]);
+            try std.testing.expectEqualSlices(i16, want_a[0..h], got_tail[0..h]);
+
+            inline for (.{ true, false }) |add_b| {
+                var want_b: [MAX_HIDDEN]i16 align(64) = [_]i16{0} ** MAX_HIDDEN;
+                var pair_a: [MAX_HIDDEN]i16 align(64) = [_]i16{0} ** MAX_HIDDEN;
+                var pair_b: [MAX_HIDDEN]i16 align(64) = [_]i16{0} ** MAX_HIDDEN;
+                for (0..h) |c| {
+                    const sa: i16 = @as(i16, @intCast((c * 29 + f * 5) % 401)) - 200;
+                    const sb: i16 = @as(i16, @intCast((c * 17 + f * 19) % 401)) - 200;
+                    want_b[c] = if (add_b) sb +% ref_row[c] else sb -% ref_row[c];
+                    pair_a[c] = if (add_a) sa +% @as(i16, row8[c]) else sa -% @as(i16, row8[c]);
+                    pair_b[c] = if (add_b) sb +% @as(i16, row8[c]) else sb -% @as(i16, row8[c]);
+                }
+                applyHalfkaOutliersPairTail(&pair_a, add_a, &pair_b, add_b, row8, h, ovf_ptr);
+                try std.testing.expectEqualSlices(i16, want_a[0..h], pair_a[0..h]);
+                try std.testing.expectEqualSlices(i16, want_b[0..h], pair_b[0..h]);
+            }
+        }
+    }
+
+    // Verify hoisted finnySyncI8 PSQT matches reference finnySync bit-for-bit across transitions.
+    const fen = @import("../core/fen.zig");
+    var finny_ref = try allocator.create(FinnyTable);
+    defer allocator.destroy(finny_ref);
+    var finny_i8 = try allocator.create(FinnyTable);
+    defer allocator.destroy(finny_i8);
+    finny_ref.reset();
+    finny_i8.reset();
+    const sync_fens = [_][]const u8{
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/1P4k1/5p2/6p1/8/5P2/1p4K1/8 w - - 0 50",
+    };
+    const ctx = PerspCtx{ .bucket = 0, .flip = 0 };
+    for (sync_fens) |f| {
+        const pos = try fen.parse(f);
+        var p16: PendingThreatRowsT(i16) = undefined;
+        var p8: PendingThreatRowsT(i8) = undefined;
+        p16.initEmpty();
+        p8.initEmpty();
+        const e_ref = finnySync(finny_ref, ref_net, .white, ctx, &pos.mailbox, &p16);
+        const e_i8 = finnySyncI8(finny_i8, i8_net, .white, ctx, &pos.mailbox, &p8);
+        try std.testing.expectEqual(p16.na, p8.na);
+        try std.testing.expectEqual(p16.ns, p8.ns);
+        try std.testing.expectEqualSlices(i64, e_ref.psqt_h[0..8], e_i8.psqt_h[0..8]);
     }
 }

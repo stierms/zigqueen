@@ -38,17 +38,6 @@ const default_basin_policy = basin.Params{};
 const CURRMOVE_MIN_DEPTH: u16 = 8;
 const CURRMOVE_MIN_NS: u64 = 3 * std.time.ns_per_s;
 
-/// True if `mv` is one of the node's killer moves (never pruned/SEE-skipped).
-fn isKillerMove(entry: anytype, mv: move_mod.Move) bool {
-    if (entry.killer_a) |killer| {
-        if (killer == mv) return true;
-    }
-    if (entry.killer_b) |killer| {
-        if (killer == mv) return true;
-    }
-    return false;
-}
-
 pub const RootMoveHint = struct {
     mv: move_mod.Move,
     score: types.Score,
@@ -221,6 +210,8 @@ pub fn searchDepthWindow(
     const entry = ctx.stack.entry(0);
     ctx.root_depth = depth;
     entry.ext_sum = 0;
+    entry.cutoff_cnt = 0;
+    shallow_arms.setParentLmrReduction(entry, 0);
     // The root has no predecessor; clear it so ply-1 children get no stale
     // continuation context from an earlier iteration/search.
     entry.prev_move = null;
@@ -253,7 +244,8 @@ pub fn searchDepthWindow(
     if (ctx.recordMoveOrder()) ctx.noteStagedMainMoveList(moves.count, root_move_counts.quiet, root_move_counts.tactical, containsMove(&moves, tt_move));
     const root_cont = history_mod.ContContext{}; // root has no predecessor moves
     const attacked = attacks.attackedSquares(pos, pos.side_to_move.other());
-    ordering.scoreMoves(pos, &moves, tt_move, .{}, null, resources.history, &root_cont, attacked, .{}, &scores, null);
+    _ = ordering.scoreMoves(pos, &moves, tt_move, .{}, null, resources.history, &root_cont, attacked, .{}, &scores, null);
+    applyLowPlyScores(resources.history, 0, &moves, if (tt_move) |m| @as(u16, @bitCast(m)) else (1 << 16), false, &scores);
     var previous_hint_bonuses: [move_mod.MAX_MOVES]i32 = [_]i32{0} ** move_mod.MAX_MOVES;
     applyRootHintBonuses(&moves, &scores, previous_root_hints, &previous_hint_bonuses);
     if (shallow_arms.rootNodeOrder()) applyRootNodeOrder(&moves, &scores, previous_root_hints, tt_move);
@@ -269,10 +261,15 @@ pub fn searchDepthWindow(
     var root_hints = RootMoveHints{};
     const child_entry = ctx.stack.entry(1);
     var root_searched_quiets: usize = 0;
+    var root_tried_quiets: [move_mod.MAX_MOVES]move_mod.Move = undefined;
+    var root_tried_quiet_count: usize = 0;
     var incumbent_completed = false;
     var traced_verdict: ?move_mod.Move = null;
 
+    var root_check_info: legal.CheckInfo = undefined;
+    root_check_info.ready = false;
     var root_picker = ordering.MovePicker.init(&moves, &scores, null);
+    child_entry.cutoff_cnt = 0;
     for (0..moves.count) |index| {
         const mv = root_picker.next(index);
         // UCI currmove progress: only at deeper iterations and after a delay, so
@@ -298,13 +295,15 @@ pub fn searchDepthWindow(
         const moving_piece = pos.pieceAt(mv.from);
         const cont_piece = moving_piece.pieceType();
         const moved_piece_type = if (is_quiet_root) cont_piece else null;
-        const root_history_score = if (is_quiet_root and index >= 2)
-            resources.history.score(pos.side_to_move, cont_piece, mv.to, history_mod.quietBucket(attacked, mv))
-        else
-            0;
+        const root_history_score = if (is_quiet_root and index >= 2) blk: {
+            const b = history_mod.quietBucket(attacked, mv);
+            const q: i16 = @intCast(resources.history.score(pos.side_to_move, cont_piece, mv.to, b));
+            break :blk history_mod.HistoryTable.combinedQuietScore(q, resources.history.butterflyPlane(pos.side_to_move), mv.from, mv.to, b);
+        } else 0;
+        const root_gives_check = nodeGivesCheck(&root_check_info, pos, mv, cont_piece);
         const child_key = make_unmake.makeMove(pos, mv, &entry.state);
         resources.tt.prefetch(child_key ^ ctx.tableKey(pos.halfmove_clock)); // overlap the child's TT miss with the work below
-        resources.eval_cache.prefetch(child_key); // and the eval-cache set (probed on a TT eval miss)
+        if (!root_gives_check) resources.eval_cache.prefetch(child_key); // and the eval-cache set (probed on a TT eval miss)
         const repeats_cycle = if (cycle_child_key) |key| child_key == key else false;
         ctx.repetition.push(child_key);
         child_entry.prev_move = mv;
@@ -318,7 +317,7 @@ pub fn searchDepthWindow(
 
         var score: types.Score = undefined;
         if (index == 0) {
-            score = -negamax(ctx, resources, pos, depth - 1, -beta, -alpha, 1, true, node_context.NodeContext.fromWindow(-beta, -alpha, false), null, null);
+            score = -negamax(ctx, resources, pos, depth - 1, -beta, -alpha, 1, true, node_context.NodeContext.fromWindow(-beta, -alpha, false), null, root_gives_check);
         } else {
             const reduction = rootLateMoveReduction(depth, index, mv, in_check, tt_move != null, root_history_score);
             if (reduction > 0) ctx.noteLmrReduction(reduction, index, true, false);
@@ -326,14 +325,14 @@ pub fn searchDepthWindow(
             const full_depth = depth - 1;
             const reduced_depth = if (reduction >= full_depth) 0 else full_depth - reduction;
             shallow_arms.setParentLmrReduction(child_entry, reduction);
-            score = -negamax(ctx, resources, pos, reduced_depth, -alpha - 1, -alpha, 1, true, node_context.NodeContext.fromWindow(-alpha - 1, -alpha, true), null, null);
+            score = -negamax(ctx, resources, pos, reduced_depth, -alpha - 1, -alpha, 1, true, node_context.NodeContext.fromWindow(-alpha - 1, -alpha, true), null, root_gives_check);
             // A reduced scout is only a cheap rejection attempt. As in the
             // interior PVS loop, verify every alpha raise at the full depth
             // before it can affect the root score, PV, or root-node hints.
             if (!ctx.stopped and reduction > 0 and score > alpha) {
                 ctx.noteLmrResearch(index, reduction, score, alpha, root_history_score, true, false);
-                shallow_arms.setParentLmrReduction(child_entry, reduction);
-                score = -negamax(ctx, resources, pos, full_depth, -alpha - 1, -alpha, 1, true, node_context.NodeContext.fromWindow(-alpha - 1, -alpha, true), null, null);
+                shallow_arms.setParentLmrReduction(child_entry, 0);
+                score = -negamax(ctx, resources, pos, full_depth, -alpha - 1, -alpha, 1, true, node_context.NodeContext.fromWindow(-alpha - 1, -alpha, true), null, root_gives_check);
                 if (!ctx.stopped) ctx.noteLmrVerificationOutcome(index, reduction, score, alpha, beta, root_history_score, true, false);
             }
             if (!ctx.stopped and score > alpha and score < beta) {
@@ -345,8 +344,8 @@ pub fn searchDepthWindow(
                     if (ctx.control.trace_verdicts) traceDisarm(ctx, depth, "scout");
                 }
                 ctx.notePvsResearch();
-                shallow_arms.setParentLmrReduction(child_entry, reduction);
-                score = -negamax(ctx, resources, pos, depth - 1, -beta, -alpha, 1, true, node_context.NodeContext.fromWindow(-beta, -alpha, false), null, null);
+                shallow_arms.setParentLmrReduction(child_entry, 0);
+                score = -negamax(ctx, resources, pos, depth - 1, -beta, -alpha, 1, true, node_context.NodeContext.fromWindow(-beta, -alpha, false), null, root_gives_check);
             }
         }
 
@@ -412,7 +411,24 @@ pub fn searchDepthWindow(
             traceVerdict(ctx, depth, best_move.?, best_score, best_move == incumbent);
         }
         if (score > alpha) alpha = score;
-        if (alpha >= beta) break;
+        if (alpha >= beta) {
+            if (is_quiet_root) {
+                updateRootLowPly(resources.history, if (comptime build_options.tuning) &ctx.basin_config.params else {}, mv, root_tried_quiets[0..root_tried_quiet_count], depth);
+            }
+            break;
+        }
+        if (is_quiet_root) {
+            root_tried_quiets[root_tried_quiet_count] = mv;
+            root_tried_quiet_count += 1;
+        }
+    }
+
+    if (!ctx.stopped and best_score > alpha_orig and best_score < beta) {
+        if (best_move) |bm| {
+            if (!bm.isCapture() and !bm.isPromotion()) {
+                updateRootLowPly(resources.history, if (comptime build_options.tuning) &ctx.basin_config.params else {}, bm, root_tried_quiets[0..root_tried_quiet_count], depth);
+            }
+        }
     }
 
     if (ctx.recordMoveOrder() and root_searched_quiets == 0) ctx.noteStagedMainNoQuietSearched(root_move_counts.quiet);
@@ -648,21 +664,30 @@ fn negamax(
     // Out-pointer probe: fields are written directly into this slot (narrow
     // stores) and read back narrowly — no whole-Result temp + wide copy. See
     // the probeInto doc comment for the store-forward-stall history.
+    // Excluded-move verification searches never probe TT: entries are keyed on
+    // the full move set and must neither cut off nor narrow the window.
     var probe: tt_probe.Result = undefined;
-    tt_probe.probeMainInto(
-        &probe,
-        ctx,
-        resources.tt,
-        pos.zobrist_key,
-        @intCast(depth),
-        alpha_in,
-        beta_in,
-        excluded_move,
-        node_ctx.pv_node,
-        node_ctx.cut_node,
-        pos.halfmove_clock,
-        ply,
-    );
+    if (excluded_move == null) {
+        tt_probe.probeMainInto(
+            &probe,
+            ctx,
+            resources.tt,
+            pos.zobrist_key,
+            @intCast(depth),
+            alpha_in,
+            beta_in,
+            null,
+            node_ctx.pv_node,
+            node_ctx.cut_node,
+            pos.halfmove_clock,
+            ply,
+        );
+    } else {
+        probe.entry = null;
+        probe.alpha = alpha_in;
+        probe.beta = beta_in;
+        probe.cutoff = null;
+    }
 
     // Syzygy WDL probe (no-op unless SyzygyPath is set): a table hit is ground
     // truth — return it. The inline scope gate (piece count, castling, fresh
@@ -695,17 +720,17 @@ fn negamax(
     // the child. The key is a prefetch hint only (prefetchKeyAfter).
     if (tt_move) |hash_move| {
         const hinted_key = make_unmake.prefetchKeyAfter(pos, hash_move);
-        resources.tt.prefetch(hinted_key ^ ctx.tableKey(progress.clockAfter(pos, hash_move)));
+        resources.tt.prefetch(hinted_key ^ ctx.tableKeyAfter(pos, hash_move));
         resources.eval_cache.prefetch(hinted_key);
     }
     var outcome_flags = context_mod.StaticSearchOutcomeFlags{};
 
     // Internal Iterative Reduction: drop one ply at PV and expected cut-nodes
-    // when the TT has no move to seed ordering. The first child's search then
-    // lands a useful TT move for subsequent iterations instead of this node
-    // running full width with blind ordering.
+    // when the TT has no move or only a shallow entry (at least 4 plies below
+    // this node's depth) to seed ordering.
     var search_depth = depth;
-    if (excluded_move == null and tt_move == null and search_depth >= 4 and (node_ctx.pv_node or node_ctx.cut_node)) {
+    const tt_too_shallow = if (tt_entry) |entry| entry.depth + 4 <= @as(i16, @intCast(search_depth)) else true;
+    if (excluded_move == null and (tt_move == null or tt_too_shallow) and search_depth >= 4 and (node_ctx.pv_node or node_ctx.cut_node)) {
         search_depth -= 1;
         ctx.noteIirReduction(node_ctx.pv_node, node_ctx.cut_node);
     }
@@ -731,10 +756,8 @@ fn negamax(
     // learned mean never applied, |c| measures class-specific error only.
     var complexity_cp: i32 = 0;
     var corr_cont = history_mod.CorrCont{};
-    // This node's correction-history class keys (computed with its static
-    // eval); the children's table entries are prefetched from them.
-    var corr_keys: ?history_mod.CorrKeys = null;
     var improving = false;
+    var opponent_worsening = false;
     if (!in_check) {
         ctx.noteMainStaticEval();
         // Lever 1: reuse the raw static eval cached in the TT entry (position-
@@ -756,7 +779,7 @@ fn negamax(
             }
             ctx.noteEvalCacheProbe(false);
             const fresh = resources.evaluator.evaluate(&ctx.stack, ply, pos, &ctx.finny, &ctx.ft);
-            if (std.math.cast(i16, fresh)) |memo| resources.eval_cache.store(pos.zobrist_key, memo);
+            if (std.math.cast(i16, fresh)) |memo| resources.eval_cache.storeNew(pos.zobrist_key, memo);
             break :blk fresh;
         };
         raw_static_eval = raw;
@@ -767,11 +790,10 @@ fn negamax(
         // on read; the update at the node's end measures against the RAW eval.
         const corr_params: *const basin.Params = if (comptime build_options.tuning) &basin_config.params else &basin.defaults;
         corr_cont = corrContFor(ctx, ply, pos.side_to_move);
-        if (resources.history.correction != null) corr_keys = history_mod.corrKeys(pos);
-        const corrected = if (corr_keys) |keys|
-            resources.history.correctedEvalKeyed(pos.side_to_move, keys, raw, corr_cont, corr_params)
+        const corrected = if (resources.history.correction != null)
+            resources.history.correctedEvalKeyed(pos.side_to_move, history_mod.corrKeys(pos), raw, corr_cont, corr_params)
         else
-            resources.history.correctedEval(pos, raw, corr_cont, corr_params);
+            raw;
         // With the progress term (progress.searchEval): every decision
         // below, the stack and `improving` use this value.
         const evaluated = progress.searchEval(corr_params, corrected, pos, ctx.root_color, ctx.progress_pressure);
@@ -779,7 +801,7 @@ fn negamax(
         static_eval = evaluated;
         if (tt_eval.anyMain()) table_eval = tt_eval.refined(tt_entry, evaluated, eval_cutoffs_trusted and excluded_move == null);
         complexity_cp = @intCast(@abs(corrected - raw));
-        if (shallow_arms.evalPolicyEnabled() and ply > 0) {
+        if (shallow_arms.evalPolicyEnabled() and excluded_move == null and ply > 0) {
             if (stack_entry.prev_piece_type) |previous_piece| {
                 if (stack_entry.prev_move) |previous_move| {
                     if (ctx.stack.entry(ply - 1).static_eval) |parent_eval| {
@@ -790,29 +812,40 @@ fn negamax(
                 }
             }
         }
-        if (shallow_arms.hindsightEnabled() and !node_ctx.pv_node and excluded_move == null and ply > 0) {
-            if (ctx.stack.entry(ply - 1).static_eval) |parent_eval| {
-                const adjustment = shallow_arms.hindsightAdjustmentWith(
-                    true,
-                    search_depth,
-                    shallow_arms.parentLmrReduction(stack_entry),
-                    parent_eval + evaluated,
-                    shallow_arms.hindsightMargin(),
-                );
-                if (adjustment > 0 and search_depth < std.math.maxInt(u16)) {
-                    search_depth += 1;
-                    ctx.noteHindsightDepthExtension();
-                } else if (adjustment < 0) {
-                    search_depth -= 1;
-                    ctx.noteHindsightDepthReduction();
+        const hindsight_mode = shallow_arms.hindsightMode();
+        if (hindsight_mode != 0 and !node_ctx.pv_node and excluded_move == null and ply > 0) {
+            const parent_red = shallow_arms.parentLmrReduction(stack_entry);
+            const min_red: u16 = if (hindsight_mode >= 2) 2 else 3;
+            if (parent_red >= min_red) {
+                // Consume once so a same-ply NMP verification cannot re-apply it.
+                shallow_arms.setParentLmrReduction(stack_entry, 0);
+                if (ctx.stack.entry(ply - 1).static_eval) |parent_eval| {
+                    const adjustment = shallow_arms.hindsightAdjustmentMode(
+                        hindsight_mode,
+                        search_depth,
+                        parent_red,
+                        parent_eval + evaluated,
+                        shallow_arms.hindsightMargin(),
+                    );
+                    if (adjustment > 0 and search_depth < std.math.maxInt(u16)) {
+                        search_depth += 1;
+                        ctx.noteHindsightDepthExtension();
+                    } else if (adjustment < 0) {
+                        search_depth -= 1;
+                        ctx.noteHindsightDepthReduction();
+                    }
                 }
             }
         }
         improving = isImproving(ctx, ply, evaluated);
+        opponent_worsening = ply >= 1 and if (ctx.stack.entry(ply - 1).static_eval) |prev_eval|
+            evaluated + prev_eval > 1
+        else
+            false;
         const basin_rfp_max_depth: u16 = if (comptime build_options.tuning) @intCast(basin_config.params.rfp_max_depth) else basin.RFP_MAX_DEPTH;
         const basin_rfp_margin = if (comptime build_options.tuning) basin_config.params.rfpMargin(search_depth, improving) else basin.rfpMargin(search_depth, improving);
         const rfp_eval = if (tt_eval.enabled(.rfp)) table_eval.? else evaluated;
-        const rfp_fires = if (basin.ENABLED)
+        const rfp_fires = excluded_move == null and if (basin.ENABLED)
             (eval_cutoffs_trusted and search_depth <= basin_rfp_max_depth and beta - alpha <= 1 and
                 !score_mod.isMateLike(alpha) and !score_mod.isMateLike(beta) and
                 rfp_eval - basin_rfp_margin - @divTrunc(complexity_cp * corr_params.unc_rfp, 16) >= beta)
@@ -842,9 +875,9 @@ fn negamax(
                         if (evaluated < beta and entry.bound == .lower and entry.score >= beta) st.tt_eval_lower_over_beta += 1;
                         if (evaluated >= beta and entry.bound != .lower and entry.score < beta) st.tt_eval_upper_under_beta += 1;
                     }
-                } else if (eval_cutoffs_trusted and search_depth <= basin_rfp_max_depth and beta - alpha <= 1 and !score_mod.isMateLike(alpha) and !score_mod.isMateLike(beta) and
+                } else if (excluded_move == null and eval_cutoffs_trusted and search_depth <= basin_rfp_max_depth and beta - alpha <= 1 and !score_mod.isMateLike(alpha) and !score_mod.isMateLike(beta) and
                     evaluated - basin_rfp_margin - @divTrunc(complexity_cp * corr_params.unc_rfp, 16) >= beta) st.tt_eval_rfp_static += 1;
-            } else if (eval_cutoffs_trusted and search_depth <= basin_rfp_max_depth and beta - alpha <= 1 and !score_mod.isMateLike(alpha) and !score_mod.isMateLike(beta) and
+            } else if (excluded_move == null and eval_cutoffs_trusted and search_depth <= basin_rfp_max_depth and beta - alpha <= 1 and !score_mod.isMateLike(alpha) and !score_mod.isMateLike(beta) and
                 evaluated - basin_rfp_margin - @divTrunc(complexity_cp * corr_params.unc_rfp, 16) >= beta) st.tt_eval_rfp_static += 1;
         }
         if (rfp_fires) {
@@ -854,7 +887,7 @@ fn negamax(
             const rfp_softness = if (comptime build_options.tuning) basin_config.params.rfp_softness else basin.defaults.rfp_softness;
             return fail_soft.evalCutoff(beta, if (tt_eval.rfpReturn()) rfp_eval else evaluated, rfp_softness);
         }
-        if (pruning.shouldRazor(search_depth, alpha, beta, in_check, if (tt_eval.enabled(.razor)) table_eval.? else evaluated)) {
+        if (excluded_move == null and pruning.shouldRazor(search_depth, alpha, beta, in_check, if (tt_eval.enabled(.razor)) table_eval.? else evaluated)) {
             const razor_score = qsearch.search(ctx, resources, pos, alpha, beta, ply, in_check);
             if (ctx.stopped) return 0;
             if (razor_score <= alpha) {
@@ -878,8 +911,9 @@ fn negamax(
     // pass that clears singular beta says nothing about the alternatives, and
     // its fail high would turn into a multicut the node's own null move refused.
     if (excluded_move == null and basin_null_ok and ply >= ctx.nmp_min_ply and pruning.shouldTryNullMove(allow_null, pos, search_depth, alpha, beta, in_check, null_eval)) {
+        const null_excess: i32 = @as(i32, null_eval.?) - @as(i32, beta);
         const reduction = if (basin.ENABLED)
-            (if (comptime build_options.tuning) basin_config.params.nmpReduction(search_depth) else basin.nmpReduction(search_depth))
+            (if (comptime build_options.tuning) basin_config.params.nmpReduction(search_depth, null_excess) else basin.nmpReduction(search_depth, null_excess))
         else
             reductions.nullMoveReduction(search_depth);
         ctx.noteNullTry();
@@ -950,7 +984,7 @@ fn negamax(
 
     // ProbCut (non-PV, not in check, not inside a singular-excluded search): a good
     // capture that beats beta+margin at reduced depth cuts the node now.
-    if (PROBCUT_ENABLED and !node_ctx.pv_node and !in_check and excluded_move == null) {
+    if (PROBCUT_ENABLED and search_depth >= PROBCUT_MIN_DEPTH and !node_ctx.pv_node and !in_check and excluded_move == null and !score_mod.isDecisive(beta)) {
         if (static_eval) |evaluated| {
             // The required gain reads the table's score where its switch is on (tt_eval.zig).
             const probcut_eval = if (tt_eval.enabled(.probcut)) table_eval.? else evaluated;
@@ -968,60 +1002,78 @@ fn negamax(
     const counter_after_capture = (if (comptime build_options.tuning) ctx.basin_config.params.counter_after_capture else basin.defaults.counter_after_capture) != 0;
     const countermove = previousQuietCountermove(resources.history, stack_entry, pos.side_to_move, counter_after_capture);
     const cont = continuationContext(ctx, ply, pos.side_to_move);
-    // Per-node conthist rows for the loop's LMR history evidence (same hoist
-    // as inside scoreMoves — value-identical, reads stay live).
+    // Per-node conthist & butterfly planes for the loop's LMR/pruning history
+    // evidence (same hoist as inside scoreMoves — value-identical, reads stay live).
     const cont_rows = resources.history.contRows(&cont);
+    const butterfly_rows = resources.history.butterflyPlane(pos.side_to_move);
+    const pawn_hist_rows = resources.history.pawnHistoryPlane(pos.side_to_move, pos.sub_keys[0]);
 
-    // HASH MOVE FIRST (perf r12, lane S). When the TT move is legal and no
-    // singular check needs the full list, it is searched BEFORE anything is
-    // generated: at the nodes where it fails high, generation, legality
-    // filtering, SEE scoring and picking never happen. Exact: the TT move is
-    // always the first pick anyway (score 1e6, unique), it gets the same
-    // capture_see_score (0 — scoreMoves returns before SEE for it) and the
-    // same first-move treatment; when it does not cut off, the list is
-    // generated and scored exactly as before and the picker's first pick is
-    // REPLAYED (the swap that moves the TT move to slot 0 also decides the tie
-    // order among the rest), then the loop resumes at slot 1. Legality comes
-    // from legal.isLegalMoveHinted, proven equal to list membership on every
-    // encoding (legal.zig tests), so an illegal/stale hash move takes the old
-    // path unchanged. Null-move/razor/probcut make+unmake in balanced pairs
-    // above, so `pos` is unchanged since `in_check` was computed — the hint
-    // is exact for both the legality test and generation.
+    // HASH MOVE FIRST (perf r12, lane S), extended to singular nodes when the
+    // weak-alternatives gate is off: verify TT move legality via
+    // `legal.isLegalMoveHinted`, run `trySingularPlan` before generating the
+    // parent's move list (multicut returns immediately without movegen, and a
+    // TT-move cutoff skips parent movegen/attacked/scoring), and only generate
+    // and score the full list if the TT move does not cut off.
+    const can_try_singular = (!in_check or sing_knobs.knob("sweep_sing_in_check") != 0) and
+        canTrySingular(search_depth, node_ctx, tt_entry, tt_move, excluded_move);
     const tt_first_move: ?move_mod.Move = blk: {
         const candidate = tt_move orelse break :blk null;
         if (excluded_move) |excluded| {
             if (candidate == excluded) break :blk null;
         }
-        if (canTrySingular(search_depth, node_ctx, tt_entry, tt_move, excluded_move)) break :blk null;
+        if (can_try_singular and shallow_arms.singularWeakGateEnabled()) break :blk null;
         if (pos.kingSquare(pos.side_to_move) == null) break :blk null;
         if (!legal.isLegalMoveHinted(pos, candidate, in_check)) break :blk null;
         break :blk candidate;
     };
     var list_ready = false;
+    // Whether the countermove is a legal move here, known once the list is
+    // scored (ordering.scoreMoves); false before.
+    var counter_legal = false;
     var attacked: u64 = undefined;
     var singular_plan: ?SingularPlan = null;
     var singular_test_applied = false;
-    if (tt_first_move == null) {
-        legal.generateHinted(pos, &moves, in_check);
+    if (tt_first_move) |candidate| {
+        if (can_try_singular) {
+            const singular_attempt = trySingularPlan(ctx, resources, pos, search_depth, ply, node_ctx, tt_entry, candidate, excluded_move, null, null, stack_entry, countermove, alpha, beta, 0, in_check);
+            if (ctx.stopped) return 0;
+            singular_test_applied = singular_attempt.applied;
+            singular_plan = singular_attempt.plan;
+            if (singular_plan) |plan| {
+                if (plan.multicut) |mc_bound| {
+                    if (excluded_move == null) {
+                        tt_store.storeLowerBound(ctx, resources.tt, pos.zobrist_key, @intCast(singularVerificationDepth(search_depth)), mc_bound, candidate, tt_store.evalToTt(raw_static_eval), node_ttpv, ply, pos.halfmove_clock);
+                    }
+                    ctx.noteSingularMulticut();
+                    return mc_bound;
+                }
+            }
+        }
+    } else {
+        ordering.prefetchScoreHistoryPreMovegen(pos, &cont_rows, pawn_hist_rows);
+        const gen_attacked = legal.generateHintedWithAttacked(pos, &moves, in_check);
         if (moves.count == 0) {
             return if (in_check) -score_mod.MATE_SCORE + @as(types.Score, @intCast(ply)) else ctx.drawScore(pos.side_to_move);
         }
-        attacked = attacks.attackedSquares(pos, pos.side_to_move.other());
-        scoreGeneratedMoves(ctx, pos, &moves, tt_move, stack_entry, countermove, resources.history, &cont, attacked, &scores, &capture_see_scores, &staged_counts);
+        if (excluded_move) |excluded| {
+            if (moves.count == 1 and moves.moves[0] == excluded) return -qsearch.INF;
+        }
+        attacked = gen_attacked orelse attacks.attackedSquares(pos, pos.side_to_move.other());
+        counter_legal = scoreGeneratedMoves(ctx, pos, &moves, tt_move, stack_entry, countermove, resources.history, &cont, ply, attacked, &scores, &capture_see_scores, &staged_counts);
         list_ready = true;
-        const singular_attempt = if (!in_check or sing_knobs.knob("sweep_sing_in_check") != 0)
-            trySingularPlan(ctx, resources, pos, search_depth, ply, node_ctx, tt_entry, tt_move, excluded_move, &moves, &capture_see_scores, stack_entry, countermove, alpha, beta, attacked, in_check)
-        else
-            SingularAttempt{};
-        singular_test_applied = singular_attempt.applied;
-        singular_plan = singular_attempt.plan;
-        if (singular_plan) |plan| {
-            if (plan.multicut) |mc_bound| {
-                if (excluded_move == null) {
-                    tt_store.storeLowerBound(ctx, resources.tt, pos.zobrist_key, @intCast(singularVerificationDepth(search_depth)), mc_bound, tt_move, tt_store.evalToTt(raw_static_eval), node_ttpv, ply, pos.halfmove_clock);
+        if (can_try_singular and shallow_arms.singularWeakGateEnabled() and containsMove(&moves, tt_move)) {
+            const singular_attempt = trySingularPlan(ctx, resources, pos, search_depth, ply, node_ctx, tt_entry, tt_move.?, excluded_move, &moves, &capture_see_scores, stack_entry, countermove, alpha, beta, attacked, in_check);
+            if (ctx.stopped) return 0;
+            singular_test_applied = singular_attempt.applied;
+            singular_plan = singular_attempt.plan;
+            if (singular_plan) |plan| {
+                if (plan.multicut) |mc_bound| {
+                    if (excluded_move == null) {
+                        tt_store.storeLowerBound(ctx, resources.tt, pos.zobrist_key, @intCast(singularVerificationDepth(search_depth)), mc_bound, tt_move, tt_store.evalToTt(raw_static_eval), node_ttpv, ply, pos.halfmove_clock);
+                    }
+                    ctx.noteSingularMulticut();
+                    return mc_bound;
                 }
-                ctx.noteSingularMulticut();
-                return mc_bound;
             }
         }
     }
@@ -1030,18 +1082,22 @@ fn negamax(
     var best_score: types.Score = -qsearch.INF;
     var alpha_raises: i32 = 0;
     const child_entry = ctx.stack.entry(ply + 1);
-    // Per-ply slot in the thread's context instead of two MAX_MOVES arrays in
-    // this frame (see SearchContext.tried_quiets for why no other frame can
+    child_entry.cutoff_cnt = 0;
+    // Per-ply slot in the thread's context instead of MAX_MOVES arrays in
+    // this frame (see SearchContext.tried_moves for why no other frame can
     // write this slot while the loop below is running).
-    const tried_quiets = ctx.claimTriedQuiets(ply);
-    defer ctx.releaseTriedQuiets(ply);
+    const tried_moves = ctx.claimTriedMoves(ply);
+    defer ctx.releaseTriedMoves(ply);
     var quiet_count: usize = 0;
+    var capture_count: usize = 0;
     var searched_quiet_count: usize = 0;
     var moves_searched: usize = 0;
 
     // Per-node gives-check context, built lazily on the first move that asks
-    // (legal.CheckInfo): O(1) per move afterwards, exact.
-    var check_info = legal.CheckInfo{};
+    // (legal.CheckInfo): O(1) per move afterwards, exact. Leave payload
+    // uninitialized until `ready` flips true to skip an 80-byte zero-fill per node.
+    var check_info: legal.CheckInfo = undefined;
+    check_info.ready = false;
     // The node's pins for quiet-move SEE, taken on first use.
     var see_pins: ?see.Pins = null;
     var move_picker = ordering.MovePicker.init(&moves, &scores, &capture_see_scores);
@@ -1051,6 +1107,21 @@ fn negamax(
     // pick order is fixed once the list is scored (nothing rewrites moves or
     // scores in the loop), so picking one slot ahead returns the same move
     // and leaves the same list as picking it on its own iteration.
+    // Hoist the node's killer moves as raw u16 patterns (with an out-of-range
+    // sentinel for null): killers at this ply only update on a beta cutoff right
+    // before exiting the loop, so this eliminates five redundant optional-tag
+    // reloads per searched move while remaining bit-exact.
+    const no_killer_sentinel: u32 = 1 << 16;
+    const killer_a_raw: u32 = if (stack_entry.killer_a) |m| @as(u16, @bitCast(m)) else no_killer_sentinel;
+    const killer_b_raw: u32 = if (stack_entry.killer_b) |m| @as(u16, @bitCast(m)) else no_killer_sentinel;
+    // Forward quiet futility exempts the first killer and a second move:
+    // the countermove where it is a legal move of the node (in the scored
+    // list) distinct from the first killer, otherwise the second killer
+    // (futilityExemptSecond). Every other rule keeps both killers
+    // (`is_killer`). Before the list exists (the table move's stage) no move
+    // is a futility candidate; the lazy list sets it again once scored.
+    const counter_raw: u32 = if (countermove) |m| @as(u16, @bitCast(m)) else no_killer_sentinel;
+    var second_futility_raw = futilityExemptSecond(if (counter_legal) counter_raw else no_killer_sentinel, killer_a_raw, killer_b_raw, no_killer_sentinel);
     var lookahead_ready = false;
     while (true) : ({
         if (tt_stage) tt_stage = false else index += 1;
@@ -1064,9 +1135,11 @@ fn negamax(
                 // The hash move did not cut off: generate + score exactly as
                 // the eager path does, replay the first pick (the TT move,
                 // by construction the unique 1e6 score) and continue at slot 1.
-                legal.generateHinted(pos, &moves, in_check);
-                attacked = attacks.attackedSquares(pos, pos.side_to_move.other());
-                scoreGeneratedMoves(ctx, pos, &moves, tt_move, stack_entry, countermove, resources.history, &cont, attacked, &scores, &capture_see_scores, &staged_counts);
+                ordering.prefetchScoreHistoryPreMovegen(pos, &cont_rows, pawn_hist_rows);
+                const gen_attacked = legal.generateHintedWithAttacked(pos, &moves, in_check);
+                attacked = gen_attacked orelse attacks.attackedSquares(pos, pos.side_to_move.other());
+                counter_legal = scoreGeneratedMoves(ctx, pos, &moves, tt_move, stack_entry, countermove, resources.history, &cont, ply, attacked, &scores, &capture_see_scores, &staged_counts);
+                second_futility_raw = futilityExemptSecond(if (counter_legal) counter_raw else no_killer_sentinel, killer_a_raw, killer_b_raw, no_killer_sentinel);
                 const first = move_picker.next(0);
                 std.debug.assert(first == tt_first_move.?);
                 list_ready = true;
@@ -1089,40 +1162,49 @@ fn negamax(
         // review, fp-selectivity D1). The exchange-evaluation rules below
         // carried this guard already.
         const can_prune_move = moves_searched >= 1 and !score_mod.isMateLike(best_score);
+        const mv_raw: u32 = @as(u16, @bitCast(mv));
+        const is_killer = (mv_raw == killer_a_raw) or (mv_raw == killer_b_raw);
+        const futility_exempt = (mv_raw == killer_a_raw) or (mv_raw == second_futility_raw);
+        // Stats flavour: the moves the two exemptions treat differently (the
+        // countermove only this one exempts, the second killer only the
+        // killer rule exempts), when futility would prune them.
+        var futility_swap_event: FutilitySwapEvent = .none;
         const is_capture = mv.isCapture();
         const is_promotion = mv.isPromotion();
         const is_quiet = !is_capture and !is_promotion;
+        const is_plain_capture = is_capture and !is_promotion;
         const moving_piece = pos.pieceAt(mv.from);
         const cont_piece = moving_piece.pieceType();
         const moved_piece_type = if (is_quiet) cont_piece else null;
-        // LMR history evidence = main history + CONTINUATION history (rung 2 of the
-        // EBF ladder): the ordering already ranks by the combined signal, but LMR only
-        // saw main history — cont-hist is the stronger of the two for "this quiet is
-        // known-good in this line" and lets reductions track evidence, not blindness.
-        // TT-stage diagnostics and cutoff writes share the two-query key.
-        const history_bucket: u2 = if (is_quiet or build_options.tuning or basin.defaults.lmr_noisy_history_coeff != 423)
+        const captured_type: piece.PieceType = if (is_plain_capture)
+            history_mod.capturedPieceType(pos, mv)
+        else
+            .none;
+        // LMR history evidence = main history + CONTINUATION history for quiets,
+        // and capture history for captures. TT-stage diagnostics and cutoff
+        // writes share the two-query threat bucket for quiets.
+        const history_bucket: u2 = if (is_quiet)
             (if (tt_stage) history_mod.ttQuietBucket(pos, mv) else history_mod.quietBucket(attacked, mv))
         else
             0;
         const quiet_history_score: i32 = if (is_quiet) blk: {
-            // Explicit row pointer: a runtime piece index through the returned
-            // pointer materialises a 128-byte stack copy of the row first (the
-            // store-to-load-forwarding defect class HistoryTable.score documents).
-            const quiet_row: *const [64]i16 = &resources.history.quietPlane(pos.side_to_move)[history_bucket][@intFromEnum(cont_piece)];
-            break :blk @as(i32, quiet_row[@intFromEnum(mv.to)]) +
-                cont_rows.total(history_mod.contKeyOfPiece(moving_piece, mv.to));
+            // Explicit row pointer avoids materialising a 256-byte stack copy of the row.
+            const quiet_row: *const [128]i16 = &resources.history.quietPlane(pos.side_to_move)[@intFromEnum(cont_piece)][history_bucket >> 1];
+            const main_base = history_mod.HistoryTable.combinedQuietScore(quiet_row[(@as(usize, @intFromEnum(mv.to)) << 1) | (history_bucket & 1)], butterfly_rows, mv.from, mv.to, history_bucket);
+            const main_score = history_mod.HistoryTable.blendMainWithPawn(main_base, pawn_hist_rows, @intFromEnum(cont_piece), mv.to);
+            break :blk main_score +
+                cont_rows.total(history_mod.contCurKey(cont_piece, mv.to));
         } else 0;
-        const basin_history_score: i32 = if (comptime build_options.tuning or basin.defaults.lmr_noisy_history_coeff != 423) blk: {
-            if (is_quiet) break :blk quiet_history_score;
-            const noisy_row: *const [64]i16 = &resources.history.quietPlane(pos.side_to_move)[history_bucket][@intFromEnum(cont_piece)];
-            break :blk @as(i32, noisy_row[@intFromEnum(mv.to)]) +
-                cont_rows.total(history_mod.contKeyOfPiece(moving_piece, mv.to));
-        } else quiet_history_score;
+        const capture_history_score: i32 = if (is_plain_capture)
+            resources.history.captureScore(pos.side_to_move, cont_piece, mv.to, captured_type)
+        else
+            0;
+        const basin_history_score: i32 = if (is_quiet) quiet_history_score else capture_history_score;
         const move_order_sample: ?stats_mod.MoveOrderSample = if (ctx.recordMoveOrder()) .{
             .bucket = classifyMoveOrderBucket(mv, tt_move, stack_entry.killer_a, stack_entry.killer_b, countermove, capture_see_score, quiet_history_score),
             .node_type = stats_mod.moveOrderNodeType(node_ctx.pv_node, node_ctx.cut_node),
             .depth_band = stats_mod.moveOrderDepthBand(search_depth),
-            .history_score = quiet_history_score,
+            .history_score = basin_history_score,
         } else null;
         var gives_check_hint: ?bool = null;
         const basin_lmr_depth = if (basin.ENABLED)
@@ -1130,11 +1212,12 @@ fn negamax(
         else
             0;
         // Use the basin effective depth for the parked substrate's SEE family.
-        if (basin.ENABLED and can_prune_move and !in_check and !isKillerMove(stack_entry, mv) and
+        if (basin.ENABLED and can_prune_move and !in_check and !is_killer and
             !score_mod.isMateLike(best_score) and best_score > -qsearch.INF + 1024)
         {
             if (is_capture) {
-                const threshold = if (comptime build_options.tuning) basin_config.params.seePruneThresholdNoisy(search_depth) else basin.seePruneThresholdNoisy(search_depth);
+                const base_threshold = if (comptime build_options.tuning) basin_config.params.seePruneThresholdNoisy(search_depth) else basin.seePruneThresholdNoisy(search_depth);
+                const threshold = base_threshold - @divTrunc(capture_history_score, 128);
                 if (capture_see_score < 0 and capture_see_score < threshold) {
                     ctx.noteQuietFutilityPrune();
                     continue;
@@ -1145,7 +1228,7 @@ fn negamax(
         // null when the move is not a futility candidate.
         const basin_futility_value: ?types.Score = if (basin.ENABLED) blk: {
             if (!can_prune_move) break :blk null;
-            if (!is_quiet or in_check or isKillerMove(stack_entry, mv)) break :blk null;
+            if (!is_quiet or in_check or futility_exempt) break :blk null;
             const max_lmr_depth = if (comptime build_options.tuning) basin_config.params.futility_lmr_depth_max else basin.FUTILITY_LMRDEPTH_MAX;
             const alpha_cap = if (comptime build_options.tuning) basin_config.params.futility_alpha_cap else basin.FUTILITY_ALPHA_CAP;
             if (basin_lmr_depth > max_lmr_depth) break :blk null;
@@ -1155,9 +1238,41 @@ fn negamax(
             const unc_futility = if (comptime build_options.tuning) basin_config.params.unc_futility else basin.defaults.unc_futility;
             break :blk evaluated + margin + @divTrunc(complexity_cp * unc_futility, 16) + @divTrunc(quiet_history_score, 404);
         } else null;
+        if (comptime context_mod.stats_enabled) {
+            // Classified by the countermove rule whatever this build prunes
+            // with, so a build without it counts the same events.
+            const swap_exempt = (mv_raw == killer_a_raw) or (mv_raw == second_futility_raw);
+            const counter_only = swap_exempt and !is_killer;
+            const killer_b_only = is_killer and !swap_exempt;
+            if (basin.ENABLED and (counter_only or killer_b_only) and can_prune_move and is_quiet and !in_check) {
+                // The futility estimate as without either exemption.
+                const max_lmr_depth = if (comptime build_options.tuning) basin_config.params.futility_lmr_depth_max else basin.FUTILITY_LMRDEPTH_MAX;
+                const alpha_cap = if (comptime build_options.tuning) basin_config.params.futility_alpha_cap else basin.FUTILITY_ALPHA_CAP;
+                const evaluated_or_null = if (tt_eval.enabled(.futility)) table_eval else static_eval;
+                if (basin_lmr_depth <= max_lmr_depth and @abs(alpha) < alpha_cap and evaluated_or_null != null) {
+                    const margin = if (comptime build_options.tuning) basin_config.params.futilityMargin(search_depth) else basin.futilityMargin(search_depth);
+                    const unc_futility = if (comptime build_options.tuning) basin_config.params.unc_futility else basin.defaults.unc_futility;
+                    const value = evaluated_or_null.? + margin + @divTrunc(complexity_cp * unc_futility, 16) + @divTrunc(quiet_history_score, 404);
+                    if (value <= alpha) {
+                        const gives_check = gives_check_hint orelse nodeGivesCheck(&check_info, pos, mv, cont_piece);
+                        gives_check_hint = gives_check;
+                        if (!gives_check) {
+                            if (counter_only) {
+                                futility_swap_event = .counter_saved;
+                                ctx.stats.futility_counter_saved += 1;
+                            } else {
+                                futility_swap_event = .killer_b_denied;
+                                ctx.stats.futility_killer_b_denied += 1;
+                                if (!(list_ready and containsMove(&moves, countermove))) ctx.stats.futility_killer_b_denied_counter_illegal += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         const basin_futility_fires = if (basin_futility_value) |value| value <= alpha else false;
         if (basin_futility_fires) {
-            const gives_check = gives_check_hint orelse nodeGivesCheck(&check_info, pos, mv);
+            const gives_check = gives_check_hint orelse nodeGivesCheck(&check_info, pos, mv, cont_piece);
             gives_check_hint = gives_check;
             if (!gives_check) {
                 ctx.noteQuietFutilityPrune();
@@ -1172,7 +1287,7 @@ fn negamax(
             }
         }
         if (!basin.ENABLED and can_prune_move and pruning.shouldPruneQuietMove(search_depth, move_index, mv, alpha, beta, in_check, static_eval, improving, stack_entry.killer_a, stack_entry.killer_b)) {
-            const gives_check = nodeGivesCheck(&check_info, pos, mv);
+            const gives_check = nodeGivesCheck(&check_info, pos, mv, cont_piece);
             gives_check_hint = gives_check;
             if (!gives_check) {
                 ctx.noteQuietFutilityPrune();
@@ -1182,11 +1297,11 @@ fn negamax(
         }
         const lmp_fires = if (basin.ENABLED)
             (can_prune_move and is_quiet and !in_check and beta - alpha <= 1 and move_index >= (if (comptime build_options.tuning) basin_config.params.lmpThreshold(search_depth, improving) else basin.lmpThreshold(search_depth, improving)) and
-                !isKillerMove(stack_entry, mv))
+                !is_killer)
         else
             (can_prune_move and pruning.shouldLatePrune(search_depth, move_index, mv, alpha, beta, in_check, improving, stack_entry.killer_a, stack_entry.killer_b));
         if (lmp_fires) {
-            const gives_check = gives_check_hint orelse nodeGivesCheck(&check_info, pos, mv);
+            const gives_check = gives_check_hint orelse nodeGivesCheck(&check_info, pos, mv, cont_piece);
             gives_check_hint = gives_check;
             if (!gives_check) {
                 ctx.noteLatePrune();
@@ -1195,13 +1310,13 @@ fn negamax(
             }
         }
         const history_prune_fires = if (basin.ENABLED)
-            (can_prune_move and is_quiet and !in_check and beta - alpha <= 1 and move_index >= 3 and !isKillerMove(stack_entry, mv) and
+            (can_prune_move and is_quiet and !in_check and beta - alpha <= 1 and move_index >= 3 and !is_killer and
                 basin_lmr_depth <= (if (comptime build_options.tuning) basin_config.params.history_prune_lmr_depth_max else basin.HISTORY_PRUNE_LMRDEPTH_MAX) and
                 quiet_history_score < (if (comptime build_options.tuning) basin_config.params.historyPruneThreshold(search_depth) else basin.historyPruneThreshold(search_depth)))
         else
             (can_prune_move and pruning.shouldHistoryPruneQuiet(search_depth, move_index, mv, alpha, beta, in_check, quiet_history_score, stack_entry.killer_a, stack_entry.killer_b));
         if (is_quiet and history_prune_fires) {
-            const gives_check = gives_check_hint orelse nodeGivesCheck(&check_info, pos, mv);
+            const gives_check = gives_check_hint orelse nodeGivesCheck(&check_info, pos, mv, cont_piece);
             gives_check_hint = gives_check;
             if (!gives_check) {
                 ctx.noteLatePrune();
@@ -1209,7 +1324,7 @@ fn negamax(
                 continue;
             }
         }
-        if (can_prune_move and is_quiet and !isKillerMove(stack_entry, mv) and !(gives_check_hint orelse false)) {
+        if (can_prune_move and is_quiet and !is_killer and !(gives_check_hint orelse false)) {
             const basin_see_gate = basin.ENABLED and basin.SEE_PRUNE_QUIETS and !in_check and
                 !score_mod.isMateLike(best_score) and best_score > -qsearch.INF + 1024 and basin_lmr_depth <= 6;
             const legacy_see_gate = pruning.seeQuietPruneGate(search_depth, move_index, alpha, beta, in_check);
@@ -1226,13 +1341,13 @@ fn negamax(
                 const legacy_threshold = if (legacy_see_gate) pruning.seeQuietPruneMargin(search_depth) else floor;
                 if (basin_threshold > floor or legacy_threshold > floor) {
                     const union_threshold = @max(basin_threshold, legacy_threshold);
-                    if (see.quietBelowWith(pos, mv, union_threshold, see.lazyPins(&see_pins, pos))) {
-                        const gives_check = gives_check_hint orelse nodeGivesCheck(&check_info, pos, mv);
+                    if (see.quietBelowWithAttacked(pos, mv, union_threshold, attacked, &see_pins)) {
+                        const gives_check = gives_check_hint orelse nodeGivesCheck(&check_info, pos, mv, cont_piece);
                         gives_check_hint = gives_check;
                         if (!gives_check) {
                             if (comptime context_mod.stats_enabled) {
                                 const basin_see_prune = basin_see_gate and
-                                    (basin_threshold >= legacy_threshold or see.quietBelowWith(pos, mv, basin_threshold, see.lazyPins(&see_pins, pos)));
+                                    (basin_threshold >= legacy_threshold or see.quietBelowWithAttacked(pos, mv, basin_threshold, attacked, &see_pins));
                                 if (basin_see_prune) {
                                     ctx.noteQuietFutilityPrune();
                                 } else {
@@ -1261,7 +1376,7 @@ fn negamax(
         // gives_check (= the child's in_check) from the per-node context: the
         // post-make isInCheck this replaced was the same predicate, one attack
         // query per searched move; the context answers in two bitboard tests.
-        const gives_check = gives_check_hint orelse nodeGivesCheck(&check_info, pos, mv);
+        const gives_check = gives_check_hint orelse nodeGivesCheck(&check_info, pos, mv, cont_piece);
         // From the second searched move on (the node did not cut on its first),
         // or from the first at a node not expected to cut, pick the next move
         // now and start its child's TT and eval-cache misses, so they overlap
@@ -1270,7 +1385,7 @@ fn negamax(
             const upcoming = move_picker.next(index + 1);
             lookahead_ready = true;
             const hinted_key = make_unmake.prefetchKeyAfter(pos, upcoming);
-            resources.tt.prefetch(hinted_key ^ ctx.tableKey(progress.clockAfter(pos, upcoming)));
+            resources.tt.prefetch(hinted_key ^ ctx.tableKeyAfter(pos, upcoming));
             resources.eval_cache.prefetch(hinted_key);
         }
         const child_key = make_unmake.makeMove(pos, mv, &stack_entry.state);
@@ -1302,7 +1417,7 @@ fn negamax(
         var check_extension_selected = check_extension > 0;
         var extension_rule: context_mod.SearchContext.ExtensionRule = .check;
         if (singular_plan) |plan| {
-            if (plan.mv == mv and (plan.extension < 0 or extension == 0)) {
+            if (plan.mv == mv and (plan.extension < 0 or plan.extension > extension)) {
                 extension = plan.extension;
                 check_extension_selected = false;
                 extension_rule = .verified;
@@ -1349,14 +1464,13 @@ fn negamax(
         const negative_extension = extension < 0;
         const child_base_depth = shallow_arms.childDepth(search_depth, extension);
         const negative_child_ctx = node_context.NodeContext{ .pv_node = false, .cut_node = true };
-        // A child searched at depth >= 1 takes a corrected static eval. A move
-        // leaves most correction classes untouched (a pawn push changes only the
-        // pawn key, a piece move the mover's non-pawn key and one of minor/major),
-        // so the child's entries for those classes sit at THIS node's keys in the
-        // child's side-to-move row: prefetch all five now, while the child is
-        // made and probes the TT. The changed classes' lines are wasted hints.
-        if (corr_keys) |keys| {
-            if (child_base_depth > 0) resources.history.prefetchCorrection(pos.side_to_move, keys);
+        // A child searched at depth >= 1 outside check takes a corrected static
+        // eval. `pos` is already the child position with exact incremental
+        // sub-hashes, so prefetch all five exact child entries and the 2D
+        // continuation-pair slot now.
+        if (child_base_depth > 0 and !gives_check) {
+            resources.history.prefetchCorrection(pos.side_to_move, history_mod.corrKeys(pos));
+            resources.history.prefetchCorrectionPair(pos.side_to_move, corr_cont.k1, history_mod.contCurKey(cont_piece, mv.to));
         }
 
         // Lazy accumulator: record the move only (a couple of byte stores). The
@@ -1367,6 +1481,7 @@ fn negamax(
         resources.evaluator.onMakeMove(&ctx.stack, mv, ply);
 
         var reduction: u16 = 0;
+        var pvs_depth: u16 = child_base_depth;
         var score: types.Score = undefined;
         if (move_index == 0) {
             shallow_arms.setParentLmrReduction(child_entry, 0);
@@ -1389,42 +1504,70 @@ fn negamax(
                     .ttpv_fail_low = ttpv_fail_low,
                     .complexity = complexity_cp,
                 };
-                const r1024 = if (comptime build_options.tuning) basin_config.lmrReduction1024(lmr_inputs) else basin.lmrReduction1024(lmr_inputs);
+                var r1024 = if (comptime build_options.tuning) basin_config.lmrReduction1024(lmr_inputs) else basin.lmrReduction1024(lmr_inputs);
+                const lmr_p: *const basin.Params = if (comptime build_options.tuning) &basin_config.params else &basin.defaults;
+                if (opponent_worsening) r1024 += lmr_p.lmr_opp_worsening;
+                if (child_entry.cutoff_cnt > 3) r1024 += lmr_p.lmr_cutoff_adjust;
+                if (lmr_p.lmr_killer_adjust != 0 and (is_killer or (if (countermove) |cm| cm == mv else false))) {
+                    r1024 += lmr_p.lmr_killer_adjust;
+                }
+                if (lmr_p.lmr_eval_coeff != 0) {
+                    if (static_eval) |ev| {
+                        const gap = std.math.clamp(@as(i32, alpha) - @as(i32, ev), -256, 512);
+                        r1024 += @divTrunc(gap * lmr_p.lmr_eval_coeff, 32);
+                    }
+                }
                 const reduction_plies = @divTrunc(r1024, 1024);
-                const reduced: u16 = if (child_base_depth == 0) 0 else blk: {
+                const ext_limit = extension_bound.cap(ctx.root_depth);
+                const lmr_ext_threshold: i32 = if (node_ctx.pv_node) -2048 else -1024;
+                const can_lmr_extend = extension == 0 and child_base_depth >= 3 and !score_mod.isMateLike(alpha) and
+                    r1024 <= lmr_ext_threshold and extension_bound.bounded(1, child_entry.ext_sum, ext_limit) > 0;
+                const reduced: u16 = if (child_base_depth == 0) 0 else if (can_lmr_extend) blk: {
+                    child_entry.ext_sum = extension_bound.nextSum(child_entry.ext_sum, 1);
+                    break :blk child_base_depth + 1;
+                } else blk: {
                     var target = std.math.clamp(@as(i32, child_base_depth) - reduction_plies, 1, @as(i32, child_base_depth));
                     if (node_ctx.pv_node) target += 1;
                     const tt_pv_brake = if (comptime build_options.tuning) basin_config.params.lmr_tt_pv_brake else basin.defaults.lmr_tt_pv_brake;
                     if (node_ttpv and r1024 < tt_pv_brake) target += 1;
                     break :blk @intCast(std.math.clamp(target, 1, @as(i32, child_base_depth)));
                 };
-                reduction = child_base_depth - reduced;
+                if (reduced > child_base_depth) {
+                    reduction = 0;
+                    pvs_depth = reduced;
+                } else {
+                    reduction = child_base_depth - reduced;
+                }
                 if (reduction > 0) {
                     ctx.noteLmrReduction(reduction, move_index, node_ctx.pv_node, node_ctx.cut_node);
                     if (move_order_sample) |sample| ctx.noteMoveOrderLmrReduction(sample);
                 }
                 ctx.notePvsScout();
                 shallow_arms.setParentLmrReduction(child_entry, reduction);
+                const scout_begin = ctx.nodes;
                 score = -negamax(ctx, resources, pos, reduced, -alpha - 1, -alpha, ply + 1, true, if (negative_extension) negative_child_ctx else node_ctx.reducedChild(reduction), null, gives_check);
                 if (!ctx.stopped and reduction > 0 and score > alpha) {
                     // A reduction implies child_base_depth >= 2 (`reduced` is at least 1).
                     std.debug.assert(child_base_depth >= 2);
                     const verified_depth: u16 = if (comptime fail_soft.ENABLED) verified: {
-                        // One ply short of the full depth (see lmrVerificationDepthFailHard), or
-                        // the full depth by the node's role (LmrVerifyFull).
                         std.debug.assert(best_score <= alpha);
-                        break :verified child_base_depth - shallow_arms.lmrVerifyShort(node_ctx.pv_node, node_ctx.cut_node);
+                        const can_verify_deeper = extension_bound.bounded(1, child_entry.ext_sum, ext_limit) > 0;
+                        const deeper_p: *const basin.Params = if (comptime build_options.tuning) &basin_config.params else &basin.defaults;
+                        break :verified lmrVerificationDepthFailSoft(score, alpha, child_base_depth, node_ctx.pv_node, node_ctx.cut_node, can_verify_deeper, deeper_p.deeper_base, deeper_p.deeper_per_depth);
                     } else lmrVerificationDepthFailHard(
                         score,
                         best_score,
                         child_base_depth,
                         if (comptime build_options.tuning) basin_config.params.deeperThreshold(child_base_depth) else basin.deeperThreshold(child_base_depth),
                     );
-                    ctx.noteLmrResearch(move_index, reduction, score, alpha, quiet_history_score, node_ctx.pv_node, node_ctx.cut_node);
+                    ctx.noteLmrResearch(move_index, reduction, score, alpha, basin_history_score, node_ctx.pv_node, node_ctx.cut_node);
                     if (move_order_sample) |sample| ctx.noteMoveOrderLmrResearch(sample);
                     outcome_flags.lmr_research = true;
                     if (verified_depth > reduced) {
-                        shallow_arms.setParentLmrReduction(child_entry, reduction);
+                        if (verified_depth > child_base_depth) {
+                            child_entry.ext_sum = extension_bound.nextSum(child_entry.ext_sum, 1);
+                        }
+                        shallow_arms.setParentLmrReduction(child_entry, 0);
                         score = -negamax(ctx, resources, pos, verified_depth, -alpha - 1, -alpha, ply + 1, true, if (negative_extension) negative_child_ctx else node_ctx.scoutChild(), null, gives_check);
                     }
                     if (!ctx.stopped) {
@@ -1432,8 +1575,22 @@ fn negamax(
                             outcome_flags.lmr_verification_fail_low = true;
                             if (move_order_sample) |sample| ctx.noteMoveOrderLmrFailLow(sample);
                         }
-                        ctx.noteLmrVerificationOutcome(move_index, reduction, score, alpha, beta, quiet_history_score, node_ctx.pv_node, node_ctx.cut_node);
+                        ctx.noteLmrVerificationOutcome(move_index, reduction, score, alpha, beta, basin_history_score, node_ctx.pv_node, node_ctx.cut_node);
                     }
+                } else if (!ctx.stopped and shortScoutAtBound(score, alpha, child_base_depth, reduction, ctx.nodes - scout_begin) and
+                    quietRevisitDomain(ctx, pos, is_quiet, in_check, gives_check, excluded_move, score))
+                {
+                    // This quiet was dismissed right on the bound after at
+                    // most two visits, at least two plies short. Our sampled
+                    // full-depth scouts found this narrow class overturned
+                    // the verdict often for its search cost. Verify just
+                    // this class, using real child context and the same
+                    // null window. A PV improvement still takes the ordinary
+                    // full-window search below.
+                    ctx.quiet_revisit_active = true;
+                    defer ctx.quiet_revisit_active = false;
+                    shallow_arms.setParentLmrReduction(child_entry, 0);
+                    score = -negamax(ctx, resources, pos, child_base_depth, -alpha - 1, -alpha, ply + 1, true, if (negative_extension) negative_child_ctx else node_ctx.scoutChild(), null, gives_check);
                 }
             } else {
                 reduction = reductions.lateMoveReduction(search_depth, move_index, mv, in_check, improving, node_ctx.cut_node, tt_move != null, quiet_history_score, stack_entry.killer_a, stack_entry.killer_b);
@@ -1449,7 +1606,7 @@ fn negamax(
                     ctx.noteLmrResearch(move_index, reduction, score, alpha, quiet_history_score, node_ctx.pv_node, node_ctx.cut_node);
                     if (move_order_sample) |sample| ctx.noteMoveOrderLmrResearch(sample);
                     outcome_flags.lmr_research = true;
-                    shallow_arms.setParentLmrReduction(child_entry, reduction);
+                    shallow_arms.setParentLmrReduction(child_entry, 0);
                     score = -negamax(ctx, resources, pos, child_base_depth, -alpha - 1, -alpha, ply + 1, true, if (negative_extension) negative_child_ctx else node_ctx.scoutChild(), null, gives_check);
                     if (!ctx.stopped) {
                         if (score <= alpha) {
@@ -1462,8 +1619,8 @@ fn negamax(
             }
             if (!ctx.stopped and score > alpha and score < beta) {
                 ctx.notePvsResearch();
-                shallow_arms.setParentLmrReduction(child_entry, reduction);
-                score = -negamax(ctx, resources, pos, child_base_depth, -beta, -alpha, ply + 1, true, if (negative_extension) negative_child_ctx else node_context.NodeContext.fromWindow(-beta, -alpha, false), null, gives_check);
+                shallow_arms.setParentLmrReduction(child_entry, 0);
+                score = -negamax(ctx, resources, pos, pvs_depth, -beta, -alpha, ply + 1, true, if (negative_extension) negative_child_ctx else node_context.NodeContext.fromWindow(-beta, -alpha, false), null, gives_check);
             }
         }
 
@@ -1477,12 +1634,29 @@ fn negamax(
             best_score = score;
             best_move = mv;
         }
+        if (comptime context_mod.stats_enabled) {
+            // Searched: the countermove this exemption saved, or the second
+            // killer it would have pruned (in a build without it).
+            switch (futility_swap_event) {
+                .none => {},
+                .counter_saved => {
+                    if (score > alpha) ctx.stats.futility_counter_saved_raised += 1;
+                    if (score >= beta) ctx.stats.futility_counter_saved_cut += 1;
+                },
+                .killer_b_denied => {
+                    ctx.stats.futility_killer_b_denied_searched += 1;
+                    if (score > alpha) ctx.stats.futility_killer_b_denied_raised += 1;
+                    if (score >= beta) ctx.stats.futility_killer_b_denied_cut += 1;
+                },
+            }
+        }
         if (score > alpha) {
             alpha = score;
             alpha_raises += 1;
         }
 
         if (alpha >= beta) {
+            if (excluded_move == null) stack_entry.cutoff_cnt +|= 1;
             ctx.noteBetaCutoff(move_index);
             if (move_order_sample) |sample| ctx.noteMoveOrderCutoff(sample, move_index == 0);
             if (is_capture and !is_promotion) {
@@ -1496,14 +1670,19 @@ fn negamax(
             }
             if (excluded_move == null) {
                 if (moved_piece_type) |quiet_piece_type| {
-                    applyQuietCutoffLearning(resources.history, if (comptime build_options.tuning) &basin_config.params else {}, stack_entry, &cont, pos.side_to_move, mv, quiet_piece_type, tried_quiets.moves[0..quiet_count], tried_quiets.pieces[0..quiet_count], search_depth, history_bucket, if (list_ready) attacked else null, counter_after_capture);
+                    applyQuietCutoffLearning(resources.history, if (comptime build_options.tuning) &basin_config.params else {}, stack_entry, &cont, ply, pos.side_to_move, pos.sub_keys[0], mv, quiet_piece_type, tried_moves.moves[0..quiet_count], tried_moves.pieces[0..quiet_count], search_depth, history_bucket, if (list_ready) attacked else null, counter_after_capture);
+                } else if (is_plain_capture) {
+                    resources.history.captureBonus(pos.side_to_move, cont_piece, mv.to, captured_type, search_depth);
                 }
+                penalizeFailedCaptures(resources.history, pos.side_to_move, tried_moves.captures[0..capture_count], search_depth);
             }
             break;
         }
 
         if (moved_piece_type) |quiet_piece_type| {
-            recordTriedQuiet(&tried_quiets.moves, &tried_quiets.pieces, &quiet_count, mv, quiet_piece_type);
+            recordTriedQuiet(&tried_moves.moves, &tried_moves.pieces, &quiet_count, mv, quiet_piece_type);
+        } else if (is_plain_capture) {
+            recordTriedCapture(&tried_moves.captures, &capture_count, mv.to, cont_piece, captured_type);
         }
     }
 
@@ -1535,20 +1714,22 @@ fn negamax(
         // scores and capture best-moves are tactics or oracle values, not eval
         // error.
         if (raw_static_eval) |raw| {
-            const best_is_capture = if (best_move) |bm| bm.isCapture() else false;
+            // `best_move` is recorded fail-soft on `score > best_score`, so at a
+            // fail-low (`best_score <= alpha_orig`) every quiet move also failed
+            // low and the side to move has no winning tactic; only exclude
+            // tactical best moves that actually raised alpha.
+            const best_is_tactical = best_score > alpha_orig and if (best_move) |bm| (bm.isCapture() or bm.isPromotion()) else false;
             const corr_params: *const basin.Params = if (comptime build_options.tuning) &basin_config.params else &basin.defaults;
             const estimate: i32 = static_eval.? + resources.history.correctionMean(pos);
-            if (!score_mod.isDecisive(best_score) and !best_is_capture and
+            if (!score_mod.isDecisive(best_score) and !best_is_tactical and
                 history_mod.correctionLearns(best_score, alpha_orig, beta_in, estimate))
             {
                 // The search result carries the progress term: the residual is
                 // taken against the raw eval with it, so it is not learned as
                 // an eval error.
                 const adjusted_raw = progress.searchEval(corr_params, raw, pos, ctx.root_color, ctx.progress_pressure);
-                if (corr_keys) |keys| {
-                    resources.history.updateCorrectionKeyed(pos, keys, corr_cont, best_score - adjusted_raw, @intCast(search_depth), corr_params);
-                } else {
-                    resources.history.updateCorrection(pos, corr_cont, best_score - adjusted_raw, @intCast(search_depth), corr_params);
+                if (resources.history.correction != null) {
+                    resources.history.updateCorrectionKeyed(pos, history_mod.corrKeys(pos), corr_cont, best_score - adjusted_raw, @intCast(search_depth), corr_params);
                 }
             }
         }
@@ -1585,6 +1766,45 @@ noinline fn searchTwofold(
 
 /// The eager path's scoring block, shared with the lazy (hash-move-first)
 /// path so both produce byte-identical scores and statistics.
+const LOW_PLY_SCORE_SHIFT: u3 = 1;
+
+noinline fn applyLowPlyScores(
+    history: *const history_mod.HistoryTable,
+    ply: usize,
+    moves: *const move_mod.MoveList,
+    tt_raw: u32,
+    unified: bool,
+    scores: *[move_mod.MAX_MOVES]i32,
+) void {
+    const plane = history.lowPlyPlane(ply) orelse return;
+    for (moves.slice(), 0..) |mv, idx| {
+        if (@as(u16, @bitCast(mv)) == tt_raw) continue;
+        if (mv.isCapture() or mv.isPromotion()) continue;
+        if (!unified and scores[idx] >= 200_000) continue;
+        scores[idx] += history_mod.HistoryTable.lowPlyScoreFromPlane(plane, mv.from, mv.to) << LOW_PLY_SCORE_SHIFT;
+    }
+}
+
+noinline fn updateRootLowPly(
+    history: *history_mod.HistoryTable,
+    basin_policy: if (build_options.tuning) *const basin.Params else void,
+    best: move_mod.Move,
+    tried_quiets: []const move_mod.Move,
+    depth: u16,
+) void {
+    if (comptime build_options.tuning) {
+        history.lowPlyBonusWithPolicy(basin_policy, 0, best.from, best.to, depth);
+        for (tried_quiets) |quiet| {
+            if (quiet != best) history.lowPlyPenalizeWithPolicy(basin_policy, 0, quiet.from, quiet.to, depth);
+        }
+    } else {
+        history.lowPlyBonus(0, best.from, best.to, depth);
+        for (tried_quiets) |quiet| {
+            if (quiet != best) history.lowPlyPenalize(0, quiet.from, quiet.to, depth);
+        }
+    }
+}
+
 fn scoreGeneratedMoves(
     ctx: *context_mod.SearchContext,
     pos: *const position.Position,
@@ -1594,11 +1814,12 @@ fn scoreGeneratedMoves(
     countermove: ?move_mod.Move,
     history: *const @import("history.zig").HistoryTable,
     cont: *const @import("history.zig").ContContext,
+    ply: usize,
     attacked: u64,
     scores: *[move_mod.MAX_MOVES]i32,
     capture_see_scores: *[move_mod.MAX_MOVES]i32,
     staged_counts: *StagedMoveCounts,
-) void {
+) bool {
     if (ctx.recordMoveOrder()) {
         staged_counts.* = stagedMoveCounts(moves);
         ctx.noteStagedMainMoveList(moves.count, staged_counts.quiet, staged_counts.tactical, containsMove(moves, tt_move));
@@ -1606,7 +1827,8 @@ fn scoreGeneratedMoves(
             ctx.noteCountermoveTableProbe(countermove, containsMove(moves, countermove));
         }
     }
-    ordering.scoreMoves(
+    const params = if (comptime build_options.tuning) &ctx.basin_config.params else &basin.defaults;
+    const counter_listed = ordering.scoreMoves(
         pos,
         moves,
         tt_move,
@@ -1615,17 +1837,22 @@ fn scoreGeneratedMoves(
         history,
         cont,
         attacked,
-        ordering.QuietBonuses.init(if (comptime build_options.tuning) &ctx.basin_config.params else &basin.defaults),
+        ordering.QuietBonuses.init(params),
         scores,
         capture_see_scores,
     );
+    if (ply < history_mod.LOW_PLY_MAX) {
+        const tt_raw: u32 = if (tt_move) |m| @as(u16, @bitCast(m)) else (1 << 16);
+        applyLowPlyScores(history, ply, moves, tt_raw, params.order_unified != 0, scores);
+    }
+    return counter_listed;
 }
 
-inline fn nodeGivesCheck(info: *legal.CheckInfo, pos: *const position.Position, mv: move_mod.Move) bool {
+inline fn nodeGivesCheck(info: *legal.CheckInfo, pos: *const position.Position, mv: move_mod.Move, moving_type: piece.PieceType) bool {
     // Replaces the per-move predicate / make-unmake round trip (R7's density
     // dispatch): one lazily built per-node context, exact (see legal.CheckInfo).
     info.ensure(pos);
-    return info.givesCheck(pos, mv);
+    return info.givesCheckWithType(pos, mv, moving_type);
 }
 
 fn stagedMoveCounts(moves: *const move_mod.MoveList) StagedMoveCounts {
@@ -1639,6 +1866,17 @@ fn stagedMoveCounts(moves: *const move_mod.MoveList) StagedMoveCounts {
     }
     return counts;
 }
+
+/// The second move forward quiet futility exempts beside the first killer
+/// (raw u16 patterns, `none` for no move): the countermove when there is one
+/// and it is not the first killer, otherwise the second killer.
+inline fn futilityExemptSecond(counter_raw: u32, killer_a_raw: u32, killer_b_raw: u32, none: u32) u32 {
+    return if (counter_raw != none and counter_raw != killer_a_raw) counter_raw else killer_b_raw;
+}
+
+/// Stats flavour: how a searched move stands between the two futility
+/// exemptions (negamax's move loop).
+const FutilitySwapEvent = enum { none, counter_saved, killer_b_denied };
 
 fn containsMove(moves: *const move_mod.MoveList, needle: ?move_mod.Move) bool {
     const target = needle orelse return false;
@@ -1665,6 +1903,87 @@ fn containsMove(moves: *const move_mod.MoveList, needle: ?move_mod.Move) bool {
 /// child_base_depth - 1, and negamax uses that directly (audit A finding 7;
 /// judge A, item A10). The research_base and research_per_depth tunables
 /// only act in the fail-hard flavour.
+/// Fail-soft LMR verification depth after a reduced scout beats `alpha`:
+/// - `doDeeperSearch`: when the scout clears `alpha` by a calibrated ZQBA
+///   margin (`75 + 3 * child_base_depth`, ~0.4 pawns) on a non-decisive score
+///   with extension headroom, verify 1 ply deeper.
+/// - `doShallowerSearch`: at non-PV nodes, when the scout barely clears `alpha`
+///   by less than `child_base_depth`, verify 1 ply shallower.
+/// - Otherwise fall back to `child_base_depth - lmrVerifyShort(pv, cut)`.
+fn lmrVerificationDepthFailSoft(
+    score: types.Score,
+    alpha: types.Score,
+    child_base_depth: u16,
+    pv_node: bool,
+    cut_node: bool,
+    can_extend: bool,
+    deeper_base: i32,
+    deeper_per_depth: i32,
+) u16 {
+    const deeper_margin: i32 = deeper_base + deeper_per_depth * @as(i32, child_base_depth);
+    if (can_extend and !score_mod.isDecisive(score) and child_base_depth >= 3 and score > alpha + deeper_margin) {
+        return child_base_depth + 1;
+    }
+    if (!pv_node and score < alpha + @as(types.Score, child_base_depth)) {
+        return child_base_depth - 1;
+    }
+    return child_base_depth - shallow_arms.lmrVerifyShort(pv_node, cut_node);
+}
+
+inline fn shortScoutAtBound(score: types.Score, alpha: types.Score, full_depth: u16, reduction: u16, visited: u64) bool {
+    return score == alpha and reduction >= 2 and full_depth >= 3 and full_depth <= 4 and visited <= 2 and
+        !score_mod.isDecisive(alpha);
+}
+
+inline fn quietRevisitDomain(ctx: *const context_mod.SearchContext, child: *const position.Position, quiet: bool, parent_check: bool, child_check: bool, excluded: ?move_mod.Move, score: types.Score) bool {
+    if (!quiet or parent_check or child_check or excluded != null or ctx.quiet_revisit_active or @popCount(child.occupancy()) < 7) return false;
+    // At zero contempt, the same repetition/clock terminal can return
+    // opposite draw dithers on successive node counts. Never purchase a
+    // second roll of that draw. With contempt the two sides' draw scores
+    // are fixed at +/-contempt; don't re-search either of those, either.
+    return if (ctx.contempt == 0) @abs(score) > @abs(ctx.drawDither()) else @abs(score) != @abs(ctx.contempt);
+}
+
+test "quiet revisits exclude draw scores, nested probes, checks, special searches and TB children" {
+    const f = @import("../core/fen.zig");
+    const seven = try f.parse("4k3/2pp4/8/8/8/8/3PPP2/4K3 w - - 0 1");
+    const six = try f.parse("4k3/3p4/8/8/8/8/3PPP2/4K3 w - - 0 1");
+    var config = if (build_options.tuning) basin.Config.init(.{}) else {};
+    var stop = std.atomic.Value(bool).init(false);
+    var ctx = context_mod.SearchContext{
+        .repetition = .{},
+        .control = @import("time.zig").Controller.init(&stop, .{}),
+        .basin_config = if (build_options.tuning) &config else {},
+    };
+    const ex = move_mod.Move.init(.d2, .d3, .quiet);
+    for ([_]types.Score{ -1, 0, 1 }) |s| try std.testing.expect(!quietRevisitDomain(&ctx, &seven, true, false, false, null, s));
+    for ([_]types.Score{ -2, 2 }) |s| try std.testing.expect(quietRevisitDomain(&ctx, &seven, true, false, false, null, s));
+    ctx.contempt = -17;
+    for ([_]types.Score{ -17, 17 }) |s| try std.testing.expect(!quietRevisitDomain(&ctx, &seven, true, false, false, null, s));
+    try std.testing.expect(quietRevisitDomain(&ctx, &seven, true, false, false, null, 2));
+    try std.testing.expect(!quietRevisitDomain(&ctx, &six, true, false, false, null, 2));
+    try std.testing.expect(!quietRevisitDomain(&ctx, &seven, false, false, false, null, 2));
+    try std.testing.expect(!quietRevisitDomain(&ctx, &seven, true, true, false, null, 2));
+    try std.testing.expect(!quietRevisitDomain(&ctx, &seven, true, false, true, null, 2));
+    try std.testing.expect(!quietRevisitDomain(&ctx, &seven, true, false, false, ex, 2));
+    ctx.quiet_revisit_active = true;
+    try std.testing.expect(!quietRevisitDomain(&ctx, &seven, true, false, false, null, 2));
+}
+
+test "quiet scout revisit is a short shallow verdict exactly on a nondecisive alpha" {
+    for ([_]u16{ 3, 4 }) |full| {
+        try std.testing.expect(shortScoutAtBound(-12, -12, full, 2, 1));
+        try std.testing.expect(shortScoutAtBound(25, 25, full, 2, 2));
+        try std.testing.expect(!shortScoutAtBound(24, 25, full, 2, 1));
+        try std.testing.expect(!shortScoutAtBound(26, 25, full, 2, 1));
+        try std.testing.expect(!shortScoutAtBound(25, 25, full, 1, 1));
+        try std.testing.expect(!shortScoutAtBound(25, 25, full, 2, 3));
+    }
+    try std.testing.expect(!shortScoutAtBound(0, 0, 2, 2, 1));
+    try std.testing.expect(!shortScoutAtBound(0, 0, 5, 2, 1));
+    try std.testing.expect(!shortScoutAtBound(score_mod.MATE_SCORE - 8, score_mod.MATE_SCORE - 8, 3, 2, 1));
+}
+
 fn lmrVerificationDepthFailHard(score: types.Score, best_score: types.Score, child_base_depth: u16, deeper_threshold: i32) u16 {
     var research_depth: i32 = child_base_depth;
     if (score > best_score + deeper_threshold) research_depth += 1;
@@ -1724,7 +2043,7 @@ fn canTrySingular(
 /// cut now. Distilled from the SF scheme: qsearch pre-verification, then a depth-4
 /// zero-window verification; candidates are tactical moves whose SEE can plausibly
 /// bridge (probcut_beta - static_eval).
-fn tryProbCut(
+noinline fn tryProbCut(
     ctx: *context_mod.SearchContext,
     resources: anytype,
     pos: *position.Position,
@@ -1738,8 +2057,10 @@ fn tryProbCut(
     raw_static_eval: types.Score,
 ) ?types.Score {
     if (search_depth < PROBCUT_MIN_DEPTH) return null;
-    if (score_mod.isMateLike(beta)) return null;
-    const probcut_beta: types.Score = beta + PROBCUT_MARGIN;
+    if (score_mod.isDecisive(beta)) return null;
+    const probcut_margin: types.Score = if (comptime build_options.tuning) ctx.basin_config.params.probcut_margin else basin.defaults.probcut_margin;
+    const probcut_beta: types.Score = beta + probcut_margin;
+    if (score_mod.isDecisive(probcut_beta)) return null;
     // The TT already bounds this node BELOW probcut_beta at (near-)verification depth:
     // the reduced search is unlikely to clear it — skip the work.
     if (tt_entry) |entry| {
@@ -1752,39 +2073,53 @@ fn tryProbCut(
     if (moves.count == 0) return null;
     var scores: [move_mod.MAX_MOVES]i32 = undefined;
     var capture_see_scores: [move_mod.MAX_MOVES]i32 = undefined;
-    ordering.scoreTacticalMoves(pos, &moves, tt_move, &scores, &capture_see_scores);
+    ordering.scoreTacticalMoves(pos, &moves, tt_move, resources.history, &scores, &capture_see_scores);
 
     const required_gain: i32 = @as(i32, probcut_beta) - @as(i32, corrected_eval);
+    var see_pins: ?see.Pins = null;
+    var check_info: legal.CheckInfo = undefined;
+    check_info.ready = false;
     var picker = ordering.MovePicker.init(&moves, &scores, &capture_see_scores);
     for (0..moves.count) |index| {
         const mv = picker.next(index);
-        // Only candidates whose material swing can plausibly bridge the gap.
-        if (mv.isCapture() and !mv.isPromotion() and picker.captureSee(index) < required_gain) continue;
+        // Only plain captures whose material swing can plausibly bridge the gap.
+        // Compute SEE for `tt_move` because scoreTacticalMoves leaves it 0.
+        if (mv.flag == .capture) {
+            const cap_see = if (tt_move != null and mv == tt_move.?)
+                see.captureScoreWith(pos, mv, see.lazyPins(&see_pins, pos))
+            else
+                picker.captureSee(index);
+            if (cap_see < required_gain) continue;
+        }
 
+        const moving_piece = pos.pieceAt(mv.from);
+        const moving_type = moving_piece.pieceType();
+        const gives_check = nodeGivesCheck(&check_info, pos, mv, moving_type);
         const entry = ctx.stack.entry(ply);
         const child_entry = ctx.stack.entry(ply + 1);
-        const moving_piece = pos.pieceAt(mv.from);
+        child_entry.cutoff_cnt = 0;
         const child_key = make_unmake.makeMove(pos, mv, &entry.state);
         resources.tt.prefetch(child_key ^ ctx.tableKey(pos.halfmove_clock));
-        resources.eval_cache.prefetch(child_key);
+        if (!gives_check) resources.eval_cache.prefetch(child_key);
         ctx.repetition.push(child_key);
         child_entry.prev_move = mv;
         child_entry.prev_piece_type = null;
-        child_entry.prev_cont_piece = moving_piece.pieceType();
+        child_entry.prev_cont_piece = moving_type;
         child_entry.ext_sum = entry.ext_sum;
         shallow_arms.setParentLmrReduction(child_entry, 0);
         resources.evaluator.onMakeMove(&ctx.stack, mv, ply);
         // cheap qsearch pre-verification, then the reduced-depth confirmation
-        var score = -qsearch.search(ctx, resources, pos, -probcut_beta, -probcut_beta + 1, ply + 1, null);
+        var score = -qsearch.search(ctx, resources, pos, -probcut_beta, -probcut_beta + 1, ply + 1, gives_check);
         if (!ctx.stopped and score >= probcut_beta) {
             const verify_ctx = node_ctx.probCutChild();
-            score = -negamax(ctx, resources, pos, search_depth - PROBCUT_DEPTH_REDUCTION, -probcut_beta, -probcut_beta + 1, ply + 1, true, verify_ctx, null, null);
+            score = -negamax(ctx, resources, pos, search_depth - PROBCUT_DEPTH_REDUCTION, -probcut_beta, -probcut_beta + 1, ply + 1, true, verify_ctx, null, gives_check);
         }
         ctx.repetition.pop();
         make_unmake.unmakeMove(pos, mv, &entry.state);
         if (ctx.stopped) return null;
         if (score >= probcut_beta) {
-            tt_store.storeLowerBound(ctx, resources.tt, pos.zobrist_key, @intCast(search_depth - PROBCUT_DEPTH_REDUCTION + 1), score, mv, tt_store.evalToTt(raw_static_eval), false, ply, pos.halfmove_clock);
+            const node_ttpv = basin.ENABLED and (node_ctx.pv_node or (if (tt_entry) |tt_hit| tt_hit.was_pv else false));
+            tt_store.storeLowerBound(ctx, resources.tt, pos.zobrist_key, @intCast(search_depth - PROBCUT_DEPTH_REDUCTION + 1), score, mv, tt_store.evalToTt(raw_static_eval), node_ttpv, ply, pos.halfmove_clock);
             return score;
         }
     }
@@ -1799,10 +2134,10 @@ fn trySingularPlan(
     ply: usize,
     node_ctx: node_context.NodeContext,
     tt_entry: ?*const tt_mod.Entry,
-    tt_move: ?move_mod.Move,
+    candidate: move_mod.Move,
     excluded_move: ?move_mod.Move,
-    moves: *const move_mod.MoveList,
-    capture_see_scores: *const [move_mod.MAX_MOVES]i32,
+    moves: ?*const move_mod.MoveList,
+    capture_see_scores: ?*const [move_mod.MAX_MOVES]i32,
     stack_entry: anytype,
     countermove: ?move_mod.Move,
     alpha: types.Score,
@@ -1810,25 +2145,24 @@ fn trySingularPlan(
     attacked: u64,
     in_check: bool,
 ) SingularAttempt {
-    if (!canTrySingular(search_depth, node_ctx, tt_entry, tt_move, excluded_move)) return .{};
+    if (!canTrySingular(search_depth, node_ctx, tt_entry, candidate, excluded_move)) return .{};
 
     const entry = tt_entry orelse return .{};
-    const candidate = tt_move orelse return .{};
 
     const required_depth = @as(i16, @intCast(search_depth)) - shallow_arms.singularTtDepthSlack();
     if (entry.depth < @max(required_depth, 0)) return .{};
 
-    const alternative_quality = classifySingularAlternatives(
-        pos,
-        moves,
-        capture_see_scores,
-        candidate,
-        stack_entry,
-        countermove,
-        resources.history,
-        attacked,
-    );
     if (shallow_arms.singularWeakGateEnabled()) {
+        const alternative_quality = classifySingularAlternatives(
+            pos,
+            moves.?,
+            capture_see_scores.?,
+            candidate,
+            stack_entry,
+            countermove,
+            resources.history,
+            attacked,
+        );
         if (!alternative_quality.isWeak()) return .{};
         ctx.noteSingularWeakAlternativeCandidate();
     }
@@ -1841,15 +2175,10 @@ fn trySingularPlan(
 
     ctx.noteSingularVerification();
     ctx.noteSingularVerificationAt(node_ctx.pv_node, node_ctx.cut_node);
-    // The table move is the node's only legal move: no other move exists that
-    // could reach the bound, so the verification fails low by everything, as
-    // its move loop returns when it has nothing to search. It is not searched:
-    // inside it reverse futility cuts on the static value before any move is
-    // generated, and that fail high would be read as "a second move also
-    // reaches the bound" (a multicut or a shallower table move at a node with
-    // one move; first-principles review of the form, 0.1 per million nodes).
-    const only_move = moves.count == 1 and moves.moves[0] == candidate;
-    const verification_score = if (only_move) -qsearch.INF else negamax(
+    // Excluded-move verification disables TT, RFP, razoring, NMP, and ProbCut;
+    // when `candidate` is the only legal move, negamax detects it right after
+    // move generation and returns -qsearch.INF cleanly.
+    const verification_score = negamax(
         ctx,
         resources,
         pos,
@@ -2017,12 +2346,14 @@ fn hasPreviousQuietMove(stack_entry: anytype) bool {
     return !previous_move.isCapture() and !previous_move.isPromotion();
 }
 
-fn applyQuietCutoffLearning(
+noinline fn applyQuietCutoffLearning(
     history: *history_mod.HistoryTable,
     basin_policy: if (build_options.tuning) *const basin.Params else void,
     stack_entry: anytype,
     cont: *const history_mod.ContContext,
+    ply: usize,
     side: types.Color,
+    pawn_key: u64,
     mv: move_mod.Move,
     moved_piece_type: piece.PieceType,
     quiets: []const move_mod.Move,
@@ -2035,17 +2366,32 @@ fn applyQuietCutoffLearning(
     rememberKiller(stack_entry, mv);
     if (comptime build_options.tuning) {
         history.bonusWithPolicy(basin_policy, side, moved_piece_type, mv.to, depth, bucket);
-        history.contBonusWithPolicy(basin_policy, cont, history_mod.contKey(side, moved_piece_type, mv.to), depth);
+        history.contBonusWithPolicy(basin_policy, cont, history_mod.contCurKey(moved_piece_type, mv.to), depth);
+        history.pawnHistoryBonusWithPolicy(basin_policy, side, pawn_key, moved_piece_type, mv.to, depth);
     } else {
         history.bonus(side, moved_piece_type, mv.to, depth, bucket);
-        history.contBonus(cont, history_mod.contKey(side, moved_piece_type, mv.to), depth);
+        history.contBonus(cont, history_mod.contCurKey(moved_piece_type, mv.to), depth);
+        history.pawnHistoryBonus(side, pawn_key, moved_piece_type, mv.to, depth);
     }
+    history.butterflyBonus(side, mv.from, mv.to, depth, bucket);
     penalizeFailedQuiets(history, basin_policy, side, quiets, quiet_pieces, depth, attacked);
     for (quiets, quiet_pieces) |quiet, quiet_piece| {
-        if (comptime build_options.tuning)
-            history.contPenalizeWithPolicy(basin_policy, cont, history_mod.contKey(side, quiet_piece, quiet.to), depth)
-        else
-            history.contPenalize(cont, history_mod.contKey(side, quiet_piece, quiet.to), depth);
+        if (comptime build_options.tuning) {
+            history.contPenalizeWithPolicy(basin_policy, cont, history_mod.contCurKey(quiet_piece, quiet.to), depth);
+            history.pawnHistoryPenalizeWithPolicy(basin_policy, side, pawn_key, quiet_piece, quiet.to, depth);
+        } else {
+            history.contPenalize(cont, history_mod.contCurKey(quiet_piece, quiet.to), depth);
+            history.pawnHistoryPenalize(side, pawn_key, quiet_piece, quiet.to, depth);
+        }
+    }
+    if (ply < history_mod.LOW_PLY_MAX) {
+        if (comptime build_options.tuning) {
+            history.lowPlyBonusWithPolicy(basin_policy, ply, mv.from, mv.to, depth);
+            for (quiets) |quiet| history.lowPlyPenalizeWithPolicy(basin_policy, ply, quiet.from, quiet.to, depth);
+        } else {
+            history.lowPlyBonus(ply, mv.from, mv.to, depth);
+            for (quiets) |quiet| history.lowPlyPenalize(ply, quiet.from, quiet.to, depth);
+        }
     }
 
     const previous_move = stack_entry.prev_move orelse return;
@@ -2077,6 +2423,12 @@ inline fn continuationContext(ctx: *context_mod.SearchContext, ply: usize, side:
             if (e2.prev_cont_piece) |pc| cont.prev[1] = history_mod.contKey(side, pc, pm.to);
         }
     }
+    if (ply >= 3) {
+        const e4 = ctx.stack.entry(ply - 3);
+        if (e4.prev_move) |pm| {
+            if (e4.prev_cont_piece) |pc| cont.prev[2] = history_mod.contKey(side, pc, pm.to);
+        }
+    }
     return cont;
 }
 
@@ -2092,18 +2444,63 @@ fn recordTriedQuiet(
     quiet_count.* += 1;
 }
 
-/// Continuation-correction keys of a node: the continuation-history keys of
-/// its 1-ply and 2-ply predecessors (`continuationContext`); CONT_NONE where
-/// that has none (null move, root).
-inline fn corrContFor(ctx: *context_mod.SearchContext, ply: usize, stm: types.Color) history_mod.CorrCont {
-    const cont = continuationContext(ctx, ply, stm);
-    return .{ .k1 = cont.prev[0], .k2 = cont.prev[1] };
+fn recordTriedCapture(
+    captures: *[@import("stack.zig").MAX_TRIED_CAPTURES]@import("stack.zig").TriedCapture,
+    capture_count: *usize,
+    to: @import("../core/square.zig").Square,
+    moved_piece_type: piece.PieceType,
+    captured_piece_type: piece.PieceType,
+) void {
+    if (capture_count.* >= captures.len) return;
+    captures[capture_count.*] = .{
+        .to = to,
+        .moved_piece = moved_piece_type,
+        .captured_piece = captured_piece_type,
+    };
+    capture_count.* += 1;
+}
+
+fn penalizeFailedCaptures(
+    history: *history_mod.HistoryTable,
+    side: types.Color,
+    captures: []const @import("stack.zig").TriedCapture,
+    depth: u16,
+) void {
+    if (captures.len == 0) return;
+    for (captures) |cap| {
+        history.capturePenalize(side, cap.moved_piece, cap.to, cap.captured_piece, depth);
+    }
+}
+
+/// Compact continuation-correction keys (0..383) of a node: opponent's last
+/// move (k1) and our last move (k2), CONT_NONE where absent (null move, root).
+inline fn corrContFor(ctx: *context_mod.SearchContext, ply: usize, _: types.Color) history_mod.CorrCont {
+    var out = history_mod.CorrCont{};
+    const e1 = ctx.stack.entry(ply);
+    if (e1.prev_move) |pm| {
+        if (e1.prev_cont_piece) |pc| out.k1 = history_mod.contCurKey(pc, pm.to);
+    }
+    if (ply >= 1) {
+        const e2 = ctx.stack.entry(ply - 1);
+        if (e2.prev_move) |pm| {
+            if (e2.prev_cont_piece) |pc| out.k2 = history_mod.contCurKey(pc, pm.to);
+        }
+    }
+    return out;
 }
 
 fn isImproving(ctx: *context_mod.SearchContext, ply: usize, static_eval: types.Score) bool {
-    if (ply < 2) return false;
-    const previous = ctx.stack.entry(ply - 2).static_eval orelse return false;
-    return static_eval > previous;
+    if (ply >= 2) {
+        if (ctx.stack.entry(ply - 2).static_eval) |previous| {
+            return static_eval > previous;
+        }
+    }
+    if (ply >= 4) {
+        if (ctx.stack.entry(ply - 4).static_eval) |previous| {
+            return static_eval > previous;
+        }
+    }
+    return false;
 }
 
 fn rememberKiller(entry: anytype, mv: move_mod.Move) void {
@@ -2129,10 +2526,12 @@ fn penalizeFailedQuiets(
         return;
     };
     for (quiets, quiet_pieces) |quiet, quiet_piece| {
+        const qbucket = history_mod.quietBucket(map, quiet);
         if (comptime build_options.tuning)
-            history.penalizeWithPolicy(basin_policy, side, quiet_piece, quiet.to, depth, history_mod.quietBucket(map, quiet))
+            history.penalizeWithPolicy(basin_policy, side, quiet_piece, quiet.to, depth, qbucket)
         else
-            history.penalize(side, quiet_piece, quiet.to, depth, history_mod.quietBucket(map, quiet));
+            history.penalize(side, quiet_piece, quiet.to, depth, qbucket);
+        history.butterflyPenalize(side, quiet.from, quiet.to, depth, qbucket);
     }
 }
 
@@ -2193,7 +2592,7 @@ test "depth-zero negamax counts one honest horizon node" {
     defer ecache.deinit();
     var pos = try fen.parse("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
     ctx.repetition.push(pos.zobrist_key);
-    ctx.stack.entry(1).acc.refresh(evaluator.net.?, &pos);
+    ctx.stack.acc(1).refresh(evaluator.net.?, &pos);
 
     _ = negamax(&ctx, .{ .tt = &table, .eval_cache = &ecache, .history = &history_table, .evaluator = &evaluator }, &pos, 0, -qsearch.INF, -qsearch.INF + 1, 1, true, node_context.NodeContext.fromWindow(-qsearch.INF, -qsearch.INF + 1, false), null, null);
 
@@ -2237,7 +2636,7 @@ test "reverse futility does not publish a heuristic tt bound" {
     defer ecache.deinit();
     var pos = try fen.parse("4k3/8/8/8/8/8/4Q3/4K3 w - - 0 1");
     ctx.repetition.push(pos.zobrist_key);
-    ctx.stack.entry(1).acc.refresh(evaluator.net.?, &pos);
+    ctx.stack.acc(1).refresh(evaluator.net.?, &pos);
 
     const score = negamax(&ctx, .{ .tt = &table, .eval_cache = &ecache, .history = &history_table, .evaluator = &evaluator }, &pos, 2, 49, 50, 1, true, node_context.NodeContext.fromWindow(49, 50, false), null, null);
     // Fail-soft returns beta moved toward the eval (fail_soft.evalCutoff); a
@@ -2666,6 +3065,15 @@ test "ProbCut stores raw rather than corrected static eval" {
     const cutoff = tryProbCut(&ctx, .{ .tt = &table, .eval_cache = &ecache, .history = &history_table, .evaluator = &evaluator }, &pos, PROBCUT_MIN_DEPTH, -10_000, 0, node_context.NodeContext.fromWindow(-10_001, -10_000, true), null, null, corrected, raw);
     try std.testing.expect(cutoff != null);
     try std.testing.expectEqual(@as(i16, @intCast(raw)), table.lookup(pos.zobrist_key).?.static_eval);
+    try std.testing.expect(!table.lookup(pos.zobrist_key).?.was_pv);
+
+    // A ProbCut store overwriting a prior PV entry preserves its was_pv flag.
+    tt_store.storeWindowResult(&ctx, &table, pos.zobrist_key, 1, -500, 500, 0, null, tt_mod.STATIC_EVAL_NONE, true, 0, pos.halfmove_clock);
+    const prior_pv = table.lookup(pos.zobrist_key).?;
+    try std.testing.expect(prior_pv.was_pv);
+    const cutoff_pv = tryProbCut(&ctx, .{ .tt = &table, .eval_cache = &ecache, .history = &history_table, .evaluator = &evaluator }, &pos, PROBCUT_MIN_DEPTH, -10_000, 0, node_context.NodeContext.fromWindow(-10_001, -10_000, true), &prior_pv, null, corrected, raw);
+    try std.testing.expect(cutoff_pv != null);
+    try std.testing.expectEqual(basin.ENABLED, table.lookup(pos.zobrist_key).?.was_pv);
 }
 
 test "previous quiet countermove ignores tactical previous moves" {
@@ -2703,7 +3111,7 @@ test "quiet cutoff learning updates killer history and countermove" {
     const tried_pieces = [_]piece.PieceType{.knight};
     const cont = history.ContContext{};
 
-    applyQuietCutoffLearning(&history_table, if (comptime build_options.tuning) &default_basin_policy else {}, &stack_entry, &cont, .black, cutoff_move, .knight, &tried_quiets, &tried_pieces, 4, 0, 0, false);
+    applyQuietCutoffLearning(&history_table, if (comptime build_options.tuning) &default_basin_policy else {}, &stack_entry, &cont, 4, .black, 0, cutoff_move, .knight, &tried_quiets, &tried_pieces, 4, 0, 0, false);
 
     try std.testing.expectEqual(cutoff_move, stack_entry.killer_a.?);
     try std.testing.expect(history_table.score(.black, .knight, .f6, 0) > 0);
@@ -3059,7 +3467,7 @@ test "TT-stage quiet cutoff learns without a map and failed TT quiet uses the la
     var history = history_mod.HistoryTable{};
     var entry = stack.StackEntry{};
     const cont = history_mod.ContContext{};
-    applyQuietCutoffLearning(&history, if (comptime build_options.tuning) &default_basin_policy else {}, &entry, &cont, .white, tt_move, .knight, &.{}, &.{}, 4, tt_bucket, null, false);
+    applyQuietCutoffLearning(&history, if (comptime build_options.tuning) &default_basin_policy else {}, &entry, &cont, 4, .white, 0, tt_move, .knight, &.{}, &.{}, 4, tt_bucket, null, false);
     try std.testing.expectEqual(if (basin.ENABLED) basin.historyBonus(4) else 24, history.score(.white, .knight, .c2, tt_bucket));
     try std.testing.expectEqual(@as(i32, 0), history.score(.white, .knight, .c2, 0));
     try std.testing.expectEqual(tt_move, entry.killer_a.?);
@@ -3069,7 +3477,7 @@ test "TT-stage quiet cutoff learns without a map and failed TT quiet uses the la
     const map = attacks.attackedSquares(&pos, .black);
     const cutoff = move_mod.Move.init(.e1, .f1, .quiet);
     const bucket = history_mod.quietBucket(map, cutoff);
-    applyQuietCutoffLearning(&history, if (comptime build_options.tuning) &default_basin_policy else {}, &entry, &cont, .white, cutoff, .king, &.{tt_move}, &.{.knight}, 4, bucket, map, false);
+    applyQuietCutoffLearning(&history, if (comptime build_options.tuning) &default_basin_policy else {}, &entry, &cont, 4, .white, 0, cutoff, .king, &.{tt_move}, &.{.knight}, 4, bucket, map, false);
     try std.testing.expectEqual(-(if (basin.ENABLED) basin.historyMalus(4) else 24), history.score(.white, .knight, .c2, tt_bucket));
     try std.testing.expectEqual(@as(i32, 0), history.score(.white, .knight, .c2, 0));
     try std.testing.expect(history.score(.white, .king, .f1, bucket) > 0);
@@ -3123,9 +3531,357 @@ test "the countermove after a capture is kept and read only with the switch" {
     entry.prev_cont_piece = .pawn;
     const cont = history_mod.ContContext{};
     const reply = move_mod.Move.init(.g8, .f6, .quiet);
-    applyQuietCutoffLearning(&history_table, if (comptime build_options.tuning) &default_basin_policy else {}, &entry, &cont, .black, reply, .knight, &.{}, &.{}, 4, 0, null, false);
+    applyQuietCutoffLearning(&history_table, if (comptime build_options.tuning) &default_basin_policy else {}, &entry, &cont, 4, .black, 0, reply, .knight, &.{}, &.{}, 4, 0, null, false);
     try std.testing.expect(previousQuietCountermove(&history_table, &entry, .black, true) == null);
-    applyQuietCutoffLearning(&history_table, if (comptime build_options.tuning) &default_basin_policy else {}, &entry, &cont, .black, reply, .knight, &.{}, &.{}, 4, 0, null, true);
+    applyQuietCutoffLearning(&history_table, if (comptime build_options.tuning) &default_basin_policy else {}, &entry, &cont, 4, .black, 0, reply, .knight, &.{}, &.{}, 4, 0, null, true);
     try std.testing.expectEqual(reply, previousQuietCountermove(&history_table, &entry, .black, true).?);
     try std.testing.expect(previousQuietCountermove(&history_table, &entry, .black, false) == null);
+}
+
+test "penalize failed captures updates only recorded capture slots and ignores overflow" {
+    const stack = @import("stack.zig");
+    var history_table = history_mod.HistoryTable{};
+    var captures: [stack.MAX_TRIED_CAPTURES]stack.TriedCapture = undefined;
+    var count: usize = 0;
+
+    recordTriedCapture(&captures, &count, .d5, .pawn, .pawn);
+    recordTriedCapture(&captures, &count, .f7, .bishop, .pawn);
+    try std.testing.expectEqual(@as(usize, 2), count);
+
+    penalizeFailedCaptures(&history_table, .white, captures[0..count], 4);
+    try std.testing.expect(history_table.captureScore(.white, .pawn, .d5, .pawn) < 0);
+    try std.testing.expect(history_table.captureScore(.white, .bishop, .f7, .pawn) < 0);
+    try std.testing.expectEqual(@as(i32, 0), history_table.captureScore(.white, .knight, .d5, .pawn));
+
+    // Overflow beyond MAX_TRIED_CAPTURES is silently ignored without panicking.
+    for (0..stack.MAX_TRIED_CAPTURES + 5) |_| {
+        recordTriedCapture(&captures, &count, .e5, .knight, .pawn);
+    }
+    try std.testing.expectEqual(stack.MAX_TRIED_CAPTURES, count);
+}
+
+test "forward quiet futility exempts the first killer and the countermove, else the second killer" {
+    const none: u32 = 1 << 16;
+    const a: u32 = @as(u16, @bitCast(move_mod.Move.init(.g1, .f3, .quiet)));
+    const b: u32 = @as(u16, @bitCast(move_mod.Move.init(.b1, .c3, .quiet)));
+    const c: u32 = @as(u16, @bitCast(move_mod.Move.init(.e2, .e4, .double_push)));
+    // A countermove distinct from the first killer takes the second slot.
+    try std.testing.expectEqual(c, futilityExemptSecond(c, a, b, none));
+    try std.testing.expectEqual(c, futilityExemptSecond(c, a, none, none));
+    try std.testing.expectEqual(c, futilityExemptSecond(c, none, none, none));
+    // No countermove, or the first killer itself: the second killer as before.
+    try std.testing.expectEqual(b, futilityExemptSecond(none, a, b, none));
+    try std.testing.expectEqual(b, futilityExemptSecond(a, a, b, none));
+    try std.testing.expectEqual(none, futilityExemptSecond(none, a, none, none));
+    // The countermove that is the second killer: the same exemption as before.
+    try std.testing.expectEqual(b, futilityExemptSecond(b, a, b, none));
+    // The sentinel never matches a move (moves are 16-bit patterns).
+    for ([_]u32{ a, b, c }) |mv| try std.testing.expect(mv != none);
+}
+
+test "isImproving falls back to ply - 4 when ply - 2 was in check" {
+    const time = @import("time.zig");
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var test_basin_config = if (build_options.tuning) basin.Config.init(.{}) else {};
+    var ctx = context_mod.SearchContext{
+        .repetition = .{},
+        .control = time.Controller.init(&stop_flag, .{}),
+        .basin_config = if (build_options.tuning) &test_basin_config else {},
+    };
+    ctx.stack.entry(0).static_eval = 40;
+    ctx.stack.entry(2).static_eval = null; // in check two plies ago
+    try std.testing.expect(isImproving(&ctx, 4, 65));
+    try std.testing.expect(!isImproving(&ctx, 4, 30));
+    // Direct ply - 2 takes precedence when present.
+    ctx.stack.entry(2).static_eval = 80;
+    try std.testing.expect(!isImproving(&ctx, 4, 65));
+    try std.testing.expect(isImproving(&ctx, 4, 95));
+}
+
+test "lmrVerificationDepthFailSoft scales re-search depth on fail-soft margins" {
+    // Huge non-decisive fail-high triggers doDeeperSearch (+1 ply) when capped headroom allows.
+    try std.testing.expectEqual(@as(u16, 7), lmrVerificationDepthFailSoft(150, 20, 6, false, false, true, 75, 3));
+    try std.testing.expectEqual(@as(u16, 6), lmrVerificationDepthFailSoft(150, 20, 6, false, false, false, 75, 3));
+    // Decisive scores never trigger doDeeperSearch.
+    try std.testing.expectEqual(@as(u16, 6), lmrVerificationDepthFailSoft(score_mod.MATE_SCORE - 3, 20, 6, false, false, true, 75, 3));
+    // Marginal fail-high at non-PV ALL node triggers doShallowerSearch (-1 ply).
+    try std.testing.expectEqual(@as(u16, 5), lmrVerificationDepthFailSoft(23, 20, 6, false, false, true, 75, 3));
+    // PV nodes do not shorten verification depth.
+    try std.testing.expectEqual(@as(u16, 6), lmrVerificationDepthFailSoft(23, 20, 6, true, false, true, 75, 3));
+    // Moderate fail-high uses lmrVerifyShort default (full at ALL/PV, -1 at CUT).
+    try std.testing.expectEqual(@as(u16, 6), lmrVerificationDepthFailSoft(60, 20, 6, false, false, true, 75, 3));
+    try std.testing.expectEqual(@as(u16, 5), lmrVerificationDepthFailSoft(60, 20, 6, false, true, true, 75, 3));
+}
+
+test "excluded-move search disables reverse futility and razoring" {
+    @import("startup.zig").ensure();
+    const fen = @import("../core/fen.zig");
+    const time = @import("time.zig");
+
+    var evaluator = try @import("../eval/backend.zig").EngineState.init(std.testing.allocator, .{});
+    defer evaluator.deinit();
+    var table = try tt_mod.TranspositionTable.init(std.testing.allocator, 1);
+    defer table.deinit();
+    var ecache = try eval_cache_mod.EvalCache.init(std.testing.allocator, eval_cache_mod.MIN_CACHE_KB);
+    defer ecache.deinit();
+
+    // High static eval at depth 3: normal search cuts immediately via RFP (1 node),
+    // excluded-move search must skip RFP and actually search alternative moves.
+    const rfp_excluded = move_mod.Move.init(.d2, .c2, .quiet);
+    for ([_]?move_mod.Move{ null, rfp_excluded }) |excluded_move| {
+        var test_basin_config = if (build_options.tuning) basin.Config.init(.{}) else {};
+        var stop_flag = std.atomic.Value(bool).init(false);
+        var ctx = context_mod.SearchContext{
+            .repetition = .{},
+            .control = time.Controller.init(&stop_flag, .{ .node_limit = 200 }),
+            .basin_config = if (build_options.tuning) &test_basin_config else {},
+        };
+        var history = history_mod.HistoryTable{};
+        table.clear();
+        ecache.clear();
+        var pos = try fen.parse("4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1");
+        ctx.repetition.push(pos.zobrist_key);
+        evaluator.prepareRoot(&ctx.stack, &pos, &ctx.finny, &ctx.ft);
+        _ = negamax(&ctx, .{ .tt = &table, .eval_cache = &ecache, .history = &history, .evaluator = &evaluator }, &pos, 3, 49, 50, 0, true, node_context.NodeContext.fromWindow(49, 50, true), excluded_move, false);
+        if (excluded_move == null) {
+            try std.testing.expectEqual(@as(u64, 1), ctx.nodes);
+            if (comptime context_mod.stats_enabled) try std.testing.expectEqual(@as(u64, 1), ctx.stats.reverse_futility_prunes);
+        } else {
+            try std.testing.expect(ctx.nodes > 1);
+            if (comptime context_mod.stats_enabled) try std.testing.expectEqual(@as(u64, 0), ctx.stats.reverse_futility_prunes);
+        }
+    }
+
+    // Low static eval at depth 2 with no captures: normal search razors via
+    // qsearch at ply 0 (1 qnode, seldepth stays at ply 0), while excluded-move
+    // search must skip razoring and enter the main move loop (reaching ply 1).
+    const razor_excluded = move_mod.Move.init(.e1, .d1, .quiet);
+    var razor_null_seldepth: u16 = 0;
+    for ([_]?move_mod.Move{ null, razor_excluded }) |excluded_move| {
+        var test_basin_config = if (build_options.tuning) basin.Config.init(.{}) else {};
+        var stop_flag = std.atomic.Value(bool).init(false);
+        var ctx = context_mod.SearchContext{
+            .repetition = .{},
+            .control = time.Controller.init(&stop_flag, .{ .node_limit = 200 }),
+            .basin_config = if (build_options.tuning) &test_basin_config else {},
+        };
+        var history = history_mod.HistoryTable{};
+        table.clear();
+        ecache.clear();
+        var pos = try fen.parse("4k3/q7/8/8/8/8/8/4K3 w - - 0 1");
+        ctx.repetition.push(pos.zobrist_key);
+        evaluator.prepareRoot(&ctx.stack, &pos, &ctx.finny, &ctx.ft);
+        _ = negamax(&ctx, .{ .tt = &table, .eval_cache = &ecache, .history = &history, .evaluator = &evaluator }, &pos, 2, 100, 101, 0, true, node_context.NodeContext.fromWindow(100, 101, false), excluded_move, false);
+        if (excluded_move == null) {
+            razor_null_seldepth = ctx.seldepth;
+            try std.testing.expectEqual(@as(u64, 2), ctx.nodes);
+            if (comptime context_mod.stats_enabled) try std.testing.expectEqual(@as(u64, 1), ctx.stats.qnodes);
+        } else {
+            try std.testing.expect(ctx.seldepth > razor_null_seldepth);
+            if (comptime context_mod.stats_enabled) try std.testing.expectEqual(@as(u64, 0), ctx.stats.qnodes);
+        }
+    }
+}
+
+test "singular hash-move-first skips parent movegen on cutoff and ignores illegal tt move" {
+    @import("startup.zig").ensure();
+    const fen = @import("../core/fen.zig");
+    const time = @import("time.zig");
+
+    var evaluator = try @import("../eval/backend.zig").EngineState.init(std.testing.allocator, .{});
+    defer evaluator.deinit();
+    var table = try tt_mod.TranspositionTable.init(std.testing.allocator, 1);
+    defer table.deinit();
+    var ecache = try eval_cache_mod.EvalCache.init(std.testing.allocator, eval_cache_mod.MIN_CACHE_KB);
+    defer ecache.deinit();
+
+    // Case 1: Legal singular candidate cuts off via hash-move-first without
+    // generating the parent's full move list (only the excluded-move verification
+    // generates moves, and the child TT entry cuts immediately).
+    {
+        var test_basin_config = if (build_options.tuning) basin.Config.init(.{}) else {};
+        var stop_flag = std.atomic.Value(bool).init(false);
+        var ctx = context_mod.SearchContext{
+            .repetition = .{},
+            .control = time.Controller.init(&stop_flag, .{ .node_limit = 50_000 }),
+            .basin_config = if (build_options.tuning) &test_basin_config else {},
+            .record_move_order_outcomes = true,
+        };
+        var history = history_mod.HistoryTable{};
+        var pos = try fen.parse("4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1");
+        const tt_move = move_mod.Move.init(.d2, .c2, .quiet);
+        try std.testing.expect(legal.isLegalMoveHinted(&pos, tt_move, false));
+        const child_key = make_unmake.makeMove(&pos, tt_move, &ctx.stack.entry(0).state);
+        make_unmake.unmakeMove(&pos, tt_move, &ctx.stack.entry(0).state);
+        ctx.repetition.push(pos.zobrist_key);
+        evaluator.prepareRoot(&ctx.stack, &pos, &ctx.finny, &ctx.ft);
+        const eval0 = evaluator.evaluate(&ctx.stack, 0, &pos, &ctx.finny, &ctx.ft);
+        const beta: types.Score = eval0 + 500;
+        // Seed child so searching tt_move cuts immediately without deeper movegen,
+        // and seed parent at depth 3 (within slack 3 of search_depth 6) with a
+        // score below beta so neither TT nor RFP nor NMP cuts before singular.
+        table.store(child_key, 12 + tt_mod.STORED_DEPTH_OFFSET, -(beta + 100), .exact, null);
+        table.store(pos.zobrist_key, 3 + tt_mod.STORED_DEPTH_OFFSET, beta - 100, .lower, tt_move);
+        const score = negamax(&ctx, .{ .tt = &table, .eval_cache = &ecache, .history = &history, .evaluator = &evaluator }, &pos, 6, beta - 1, beta, 0, true, node_context.NodeContext.fromWindow(beta - 1, beta, true), null, false);
+        try std.testing.expect(score >= beta);
+        if (comptime context_mod.stats_enabled) {
+            try std.testing.expectEqual(@as(u64, 1), ctx.stats.singular_verifications);
+            // Only the parent had a legal TT move (`d2c2`), so zero TT-legal
+            // movegen nodes proves the parent cut off in hash-move-first stage
+            // without generating its full move list.
+            try std.testing.expectEqual(@as(u64, 0), ctx.stats.staged_main_tt_legal_nodes);
+        }
+    }
+
+    // Case 2: Illegal/stale TT move must NOT trigger singular verification.
+    {
+        var test_basin_config = if (build_options.tuning) basin.Config.init(.{}) else {};
+        var stop_flag = std.atomic.Value(bool).init(false);
+        var ctx = context_mod.SearchContext{
+            .repetition = .{},
+            .control = time.Controller.init(&stop_flag, .{ .node_limit = 500 }),
+            .basin_config = if (build_options.tuning) &test_basin_config else {},
+        };
+        var history = history_mod.HistoryTable{};
+        table.clear();
+        ecache.clear();
+        var pos = try fen.parse("4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1");
+        const illegal_tt = move_mod.Move.init(.a1, .a8, .quiet);
+        try std.testing.expect(!legal.isLegalMoveHinted(&pos, illegal_tt, false));
+        ctx.repetition.push(pos.zobrist_key);
+        evaluator.prepareRoot(&ctx.stack, &pos, &ctx.finny, &ctx.ft);
+        const eval0 = evaluator.evaluate(&ctx.stack, 0, &pos, &ctx.finny, &ctx.ft);
+        const beta: types.Score = eval0 + 500;
+        table.store(pos.zobrist_key, 3 + tt_mod.STORED_DEPTH_OFFSET, beta - 100, .lower, illegal_tt);
+        _ = negamax(&ctx, .{ .tt = &table, .eval_cache = &ecache, .history = &history, .evaluator = &evaluator }, &pos, 6, beta - 1, beta, 0, true, node_context.NodeContext.fromWindow(beta - 1, beta, true), null, false);
+        if (comptime context_mod.stats_enabled) try std.testing.expectEqual(@as(u64, 0), ctx.stats.singular_verifications);
+    }
+}
+
+test "low-ply quiet history updates for ply < 4 and only adjusts eligible quiet scores" {
+    const stack = @import("stack.zig");
+    var history = history_mod.HistoryTable{};
+    try history.initContinuation(std.testing.allocator);
+    defer history.deinitContinuation(std.testing.allocator);
+
+    var entry = stack.StackEntry{};
+    const cont = history_mod.ContContext{};
+    const good = move_mod.Move.init(.g1, .f3, .quiet);
+    const bad = move_mod.Move.init(.a2, .a3, .quiet);
+    const cap = move_mod.Move.init(.e4, .d5, .capture);
+    const promo = move_mod.Move.init(.a7, .a8, .promo_queen);
+
+    applyQuietCutoffLearning(&history, if (comptime build_options.tuning) &default_basin_policy else {}, &entry, &cont, 2, .white, 0, good, .knight, &.{bad}, &.{.pawn}, 6, 0, 0, false);
+    const good_lp = history.lowPlyScore(2, .g1, .f3);
+    const bad_lp = history.lowPlyScore(2, .a2, .a3);
+    try std.testing.expect(good_lp > 0);
+    try std.testing.expect(bad_lp < 0);
+    // Other plies stay untouched, and ply >= LOW_PLY_MAX writes nothing to low_ply.
+    try std.testing.expectEqual(@as(i32, 0), history.lowPlyScore(1, .g1, .f3));
+    applyQuietCutoffLearning(&history, if (comptime build_options.tuning) &default_basin_policy else {}, &entry, &cont, history_mod.LOW_PLY_MAX, .white, 0, good, .knight, &.{}, &.{}, 6, 0, 0, false);
+    try std.testing.expectEqual(good_lp, history.lowPlyScore(2, .g1, .f3));
+
+    var moves = move_mod.MoveList.init();
+    moves.add(good);
+    moves.add(bad);
+    moves.add(cap);
+    moves.add(promo);
+    var scores = [_]i32{0} ** move_mod.MAX_MOVES;
+    scores[0] = 100; // quiet good
+    scores[1] = 200; // quiet bad
+    scores[2] = 500_000; // capture
+    scores[3] = 900_000; // promo
+
+    // TT move, captures, and promos are never shifted by low-ply scores.
+    applyLowPlyScores(&history, 2, &moves, @as(u16, @bitCast(good)), true, &scores);
+    try std.testing.expectEqual(@as(i32, 100), scores[0]);
+    try std.testing.expectEqual(@as(i32, 200) + (bad_lp << LOW_PLY_SCORE_SHIFT), scores[1]);
+    try std.testing.expectEqual(@as(i32, 500_000), scores[2]);
+    try std.testing.expectEqual(@as(i32, 900_000), scores[3]);
+
+    // Non-unified mode protects killer/countermove fixed tiers (>= 200_000).
+    scores[0] = 250_000;
+    scores[1] = 200;
+    applyLowPlyScores(&history, 2, &moves, 1 << 16, false, &scores);
+    try std.testing.expectEqual(@as(i32, 250_000), scores[0]);
+    try std.testing.expectEqual(@as(i32, 200) + (bad_lp << LOW_PLY_SCORE_SHIFT), scores[1]);
+}
+
+test "fail-low with tactical fail-soft best move still updates correction history" {
+    const fen = @import("../core/fen.zig");
+    const tt = @import("tt.zig");
+
+    if (comptime !build_options.correction_history) return;
+
+    var evaluator = try @import("../eval/backend.zig").EngineState.init(std.testing.allocator, .{});
+    defer evaluator.deinit();
+    var table = try tt.TranspositionTable.init(std.testing.allocator, 1);
+    defer table.deinit();
+    var ecache = try eval_cache_mod.EvalCache.init(std.testing.allocator, eval_cache_mod.MIN_CACHE_KB);
+    defer ecache.deinit();
+    var history = history_mod.HistoryTable{};
+    try history.initCorrection(std.testing.allocator);
+    defer history.deinitCorrection(std.testing.allocator);
+
+    // Equal material, but Black's pawn on e5 (defended by d6) forks Nd4 and Bf4.
+    // Capturing Bxe5 (losing a piece for a pawn) is the least-bad fail-soft move,
+    // while every quiet move loses a whole piece; under a scout window just below
+    // raw static eval, the node fails low well below static eval and must still
+    // teach correction history a negative residual.
+    var pos = try fen.parse("1nb3k1/5ppp/3p4/4p3/3N1B2/8/5PPP/6K1 w - - 0 1");
+    var test_basin_config = if (build_options.tuning) basin.Config.init(.{}) else {};
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var ctx = context_mod.SearchContext{
+        .repetition = .{},
+        .control = @import("time.zig").Controller.init(&stop_flag, .{}),
+        .basin_config = if (build_options.tuning) &test_basin_config else {},
+        .root_depth = 4,
+    };
+    ctx.repetition.push(pos.zobrist_key);
+    evaluator.prepareRoot(&ctx.stack, &pos, &ctx.finny, &ctx.ft);
+    const raw_eval = evaluator.evaluate(&ctx.stack, 0, &pos, &ctx.finny, &ctx.ft);
+    const alpha: types.Score = raw_eval - 20;
+    const score = negamax(
+        &ctx,
+        .{ .tt = &table, .eval_cache = &ecache, .history = &history, .evaluator = &evaluator },
+        &pos,
+        2,
+        alpha,
+        alpha + 1,
+        0,
+        false,
+        node_context.NodeContext.fromWindow(alpha, alpha + 1, false),
+        null,
+        false,
+    );
+    try std.testing.expect(score <= alpha);
+    const keys = history_mod.corrKeys(&pos);
+    try std.testing.expect(history.correction.?.pawn.rows[keys.pawn][@intFromEnum(types.Color.white)] < 0);
+
+    // Conversely, a fail-high caused by a winning capture must still skip corrhist.
+    history.clear();
+    table.clear();
+    ecache.clear();
+    var win_pos = try fen.parse("3q2k1/5ppp/8/8/8/8/5PPP/3Q2K1 w - - 0 1");
+    ctx.repetition = .{};
+    ctx.repetition.push(win_pos.zobrist_key);
+    evaluator.prepareRoot(&ctx.stack, &win_pos, &ctx.finny, &ctx.ft);
+    const win_raw = evaluator.evaluate(&ctx.stack, 0, &win_pos, &ctx.finny, &ctx.ft);
+    const win_beta: types.Score = win_raw + 100;
+    const win_score = negamax(
+        &ctx,
+        .{ .tt = &table, .eval_cache = &ecache, .history = &history, .evaluator = &evaluator },
+        &win_pos,
+        2,
+        win_beta - 1,
+        win_beta,
+        0,
+        false,
+        node_context.NodeContext.fromWindow(win_beta - 1, win_beta, true),
+        null,
+        false,
+    );
+    try std.testing.expect(win_score >= win_beta);
+    const win_keys = history_mod.corrKeys(&win_pos);
+    try std.testing.expectEqual(@as(i16, 0), history.correction.?.pawn.rows[win_keys.pawn][@intFromEnum(types.Color.white)]);
 }

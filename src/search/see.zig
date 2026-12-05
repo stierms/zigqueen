@@ -1,3 +1,4 @@
+const std = @import("std");
 const attacks = @import("../movegen/attacks.zig");
 const bitboard = @import("../core/bitboard.zig");
 const legality = @import("../movegen/legal.zig");
@@ -8,9 +9,15 @@ const position = @import("../core/position.zig");
 const square = @import("../core/square.zig");
 const types = @import("../core/types.zig");
 
-const Attacker = struct {
+/// Packed scalar attacker returned by `leastValuableAttacker` (`piece_type == .none`
+/// marks no attacker). Packing into a u16 keeps the merge value in a register
+/// instead of spilling an unpacked `?Attacker` struct to the stack on every step.
+const Attacker = packed struct(u16) {
     from: square.Square,
     piece_type: piece.PieceType,
+    _pad: u7 = 0,
+
+    const none: Attacker = .{ .from = .a1, .piece_type = .none };
 };
 
 // The swap loop used to carry a private COPY of `pos.pieces` (a [2][6]u64 =
@@ -112,7 +119,7 @@ pub const Pins = struct {
     pub const none: Pins = .{};
 
     pub fn init(pos: *const position.Position) Pins {
-        return .{ .pinned = .{ legality.pinnedPieces(pos, .white), legality.pinnedPieces(pos, .black) } };
+        return .{ .pinned = .{ legality.pinnedPiecesFor(.white, pos), legality.pinnedPiecesFor(.black, pos) } };
     }
 };
 
@@ -122,19 +129,21 @@ pub const Pins = struct {
 /// lined up on the king once the piece leaves.
 fn pinnedAway(pos: *const position.Position, occupied: bitboard.Bitboard, side: types.Color, target: square.Square, pinned: bitboard.Bitboard) bitboard.Bitboard {
     const king = pos.kingSquare(side) orelse return 0;
+    const k_idx = @intFromEnum(king);
     const enemy = side.other();
     const enemy_queens = pos.pieceBitboard(enemy, .queen);
     const live = occupied & ~bitboard.bit(target);
-    const rook_like = (pos.pieceBitboard(enemy, .rook) | enemy_queens) & live;
-    const bishop_like = (pos.pieceBitboard(enemy, .bishop) | enemy_queens) & live;
+    const rook_like = (pos.pieceBitboard(enemy, .rook) | enemy_queens) & live & attacks.ROOK_RAYS[k_idx];
+    const bishop_like = (pos.pieceBitboard(enemy, .bishop) | enemy_queens) & live & attacks.BISHOP_RAYS[k_idx];
+    if ((rook_like | bishop_like) == 0) return 0;
     var remaining = pinned & occupied;
     var blocked: bitboard.Bitboard = 0;
     while (remaining != 0) {
         const sq = bitboard.popLsbUnchecked(&remaining);
         if (legality.isCollinear(king, sq, target)) continue;
         const without = occupied & ~bitboard.bit(sq);
-        if ((attacks.rookAttacksOnTheFly(king, without) & rook_like) != 0 or
-            (attacks.bishopAttacksOnTheFly(king, without) & bishop_like) != 0)
+        if ((rook_like != 0 and (attacks.rookAttacksDirect(king, without) & rook_like) != 0) or
+            (bishop_like != 0 and (attacks.bishopAttacksDirect(king, without) & bishop_like) != 0))
         {
             blocked |= bitboard.bit(sq);
         }
@@ -148,17 +157,81 @@ pub inline fn lazyPins(slot: *?Pins, pos: *const position.Position) *const Pins 
     return &slot.*.?;
 }
 
-/// Pieces of `side` that may capture on `target` in this exchange step.
-inline fn available(pos: *const position.Position, occupied: bitboard.Bitboard, side: types.Color, target: square.Square, pins: *const Pins) bitboard.Bitboard {
-    const pinned = pins.pinned[@intFromEnum(side)];
-    if ((pinned & occupied) == 0) return occupied;
-    return occupied & ~pinnedAway(pos, occupied, side, target, pinned);
+/// Packed bitboard-bit attacker returned by `leastValuableFrom`: keeping the
+/// isolated LSB bit directly (`bb & -%bb`) avoids `@ctz` -> `Square` -> `bit()`
+/// round-trips in the swap loop.
+const AttackerBit = struct {
+    from_bit: bitboard.Bitboard,
+    piece_type: piece.PieceType,
+};
+
+/// All pieces of both colours currently attacking `target` under `occupied`.
+/// Bit `target` itself is never set in any attack mask, and `& occupied`
+/// excludes vacated squares.
+inline fn allAttackersTo(
+    pos: *const position.Position,
+    occupied: bitboard.Bitboard,
+    target: square.Square,
+    diag_sliders: bitboard.Bitboard,
+    ortho_sliders: bitboard.Bitboard,
+) bitboard.Bitboard {
+    const target_idx = @intFromEnum(target);
+    const wp = pos.pieceRow(.white);
+    const bp = pos.pieceRow(.black);
+    var att: bitboard.Bitboard =
+        (wp[pieceTypeIndex(.pawn)] & attacks.BLACK_PAWN_ATTACKS[target_idx]) |
+        (bp[pieceTypeIndex(.pawn)] & attacks.WHITE_PAWN_ATTACKS[target_idx]) |
+        ((wp[pieceTypeIndex(.knight)] | bp[pieceTypeIndex(.knight)]) & attacks.KNIGHT_ATTACKS[target_idx]) |
+        ((wp[pieceTypeIndex(.king)] | bp[pieceTypeIndex(.king)]) & attacks.KING_ATTACKS[target_idx]);
+    const live_diag = diag_sliders & occupied;
+    if ((live_diag & attacks.BISHOP_RAYS[target_idx]) != 0) {
+        att |= attacks.bishopAttacksDirect(target, occupied) & live_diag;
+    }
+    const live_ortho = ortho_sliders & occupied;
+    if ((live_ortho & attacks.ROOK_RAYS[target_idx]) != 0) {
+        att |= attacks.rookAttacksDirect(target, occupied) & live_ortho;
+    }
+    return att & occupied;
 }
 
-/// Whether a king of `side` that has just been removed from `occupied` may
-/// capture on `target`: true when the opponent has no attacker left there.
-inline fn kingMayCapture(pos: *const position.Position, occupied: bitboard.Bitboard, side: types.Color, target: square.Square) bool {
-    return leastValuableAttacker(pos, occupied, occupied, side.other(), target) == null;
+/// Update `attackers` after removing `from_bit` from `occupied`: only runs a
+/// slider lookup when `from_bit` sits on a ray that still holds an unrevealed
+/// slider behind it (including king removals on aligned rays).
+inline fn revealXrays(
+    attackers: bitboard.Bitboard,
+    occupied: bitboard.Bitboard,
+    from_bit: bitboard.Bitboard,
+    target: square.Square,
+    diag_sliders: bitboard.Bitboard,
+    ortho_sliders: bitboard.Bitboard,
+) bitboard.Bitboard {
+    const target_idx = @intFromEnum(target);
+    const diag_rays = attacks.BISHOP_RAYS[target_idx];
+    const ortho_rays = attacks.ROOK_RAYS[target_idx];
+    var out = attackers & occupied;
+    if ((from_bit & diag_rays) != 0) {
+        const hidden_diag = diag_sliders & occupied & ~out & diag_rays;
+        if (hidden_diag != 0) {
+            out |= attacks.bishopAttacksDirect(target, occupied) & hidden_diag;
+        }
+    } else if ((from_bit & ortho_rays) != 0) {
+        const hidden_ortho = ortho_sliders & occupied & ~out & ortho_rays;
+        if (hidden_ortho != 0) {
+            out |= attacks.rookAttacksDirect(target, occupied) & hidden_ortho;
+        }
+    }
+    return out;
+}
+
+inline fn leastValuableFrom(pos: *const position.Position, stm_attackers: bitboard.Bitboard, side: types.Color) AttackerBit {
+    const row = pos.pieceRow(side);
+    inline for ([_]piece.PieceType{ .pawn, .knight, .bishop, .rook, .queen }) |pt| {
+        const cand = row[pieceTypeIndex(pt)] & stm_attackers;
+        if (cand != 0) return .{ .from_bit = cand & (0 -% cand), .piece_type = pt };
+    }
+    const king_cand = row[pieceTypeIndex(.king)] & stm_attackers;
+    std.debug.assert(king_cand != 0);
+    return .{ .from_bit = king_cand & (0 -% king_cand), .piece_type = .king };
 }
 
 /// `captureScoreWith` with the node's pins taken here (tests, cold callers).
@@ -209,6 +282,47 @@ pub fn quietBelow(pos: *const position.Position, mv: move_mod.Move, threshold: i
     return quietBelowWith(pos, mv, threshold, &pins);
 }
 
+/// Fast-path `quietBelowWith` when the caller already holds the exact opponent
+/// attack map `attacked` for `pos` (as `negamax` does once the move list is
+/// generated). When `threshold <= 0`, `mv.to` is not attacked in `pos`, and no
+/// opponent slider sits on `LINE[mv.from][mv.to]`, vacating `mv.from` cannot
+/// uncover a slider attack onto `mv.to`, so the opponent has zero attackers
+/// there and `quietScore >= 0 >= threshold`. Returns `false` immediately
+/// without initializing `see_pins` or calling `quietBelowWith`.
+///
+/// Kept `noinline` so `negamax` replaces its inline `lazyPins` + `quietBelowWith`
+/// sequence with one register-only call (zero extra stack spills or L1I bloat
+/// in `negamax`), while the unattacked fast path returns leaf-style and the
+/// slow path tail-calls `quietBelowWith` once pins are populated.
+pub noinline fn quietBelowWithAttacked(
+    pos: *const position.Position,
+    mv: move_mod.Move,
+    threshold: i32,
+    attacked: bitboard.Bitboard,
+    see_pins: *?Pins,
+) bool {
+    if (threshold <= 0 and (attacked & bitboard.bit(mv.to)) == 0) {
+        const opp = pos.side_to_move.other();
+        const opp_row = pos.pieceRow(opp);
+        const opp_sliders = opp_row[pieceTypeIndex(.bishop)] |
+            opp_row[pieceTypeIndex(.rook)] |
+            opp_row[pieceTypeIndex(.queen)];
+        if ((opp_sliders & legality.lineMask(mv.from, mv.to)) == 0) {
+            if (comptime std.debug.runtime_safety) {
+                std.debug.assert(attacked == attacks.attackedSquares(pos, opp));
+                var tmp_pins: Pins = undefined;
+                const check_pins: *const Pins = if (see_pins.*) |*p| p else blk: {
+                    tmp_pins = Pins.init(pos);
+                    break :blk &tmp_pins;
+                };
+                std.debug.assert(!quietBelowWith(pos, mv, threshold, check_pins));
+            }
+            return false;
+        }
+    }
+    return quietBelowWith(pos, mv, threshold, lazyPins(see_pins, pos));
+}
+
 /// Exact threshold predicate for quietScore, using the same attacker sequence.
 /// For G=max(0,V-reply), G>K is equivalent to !(reply>V-K-1) when
 /// 0<=K<V. Carry that inversion until a material bound or empty tail decides it.
@@ -231,13 +345,31 @@ pub fn quietBelowWith(pos: *const position.Position, mv: move_mod.Move, threshol
     var inverted = false;
     var occupied = (pos.occupied & ~bitboard.bit(mv.from)) | bitboard.bit(mv.to);
     var side = pos.side_to_move.other();
+    const wp = pos.pieceRow(.white);
+    const bp = pos.pieceRow(.black);
+    const queens = wp[pieceTypeIndex(.queen)] | bp[pieceTypeIndex(.queen)];
+    const diag_sliders = wp[pieceTypeIndex(.bishop)] | bp[pieceTypeIndex(.bishop)] | queens;
+    const ortho_sliders = wp[pieceTypeIndex(.rook)] | bp[pieceTypeIndex(.rook)] | queens;
+    var attackers = allAttackersTo(pos, occupied, mv.to, diag_sliders, ortho_sliders);
     while (true) {
         if (bound >= victim_value) return inverted;
-        const attacker = leastValuableAttacker(pos, occupied, available(pos, occupied, side, mv.to, pins), side, mv.to) orelse return inverted;
-        occupied &= ~bitboard.bit(attacker.from);
-        // A king that may not capture is the same as no attacker. One that may
-        // ends the exchange: the next pass finds no reply and returns.
-        if (attacker.piece_type == .king and !kingMayCapture(pos, occupied, side, mv.to)) return inverted;
+        var stm_attackers = attackers & pos.occupancyFor(side);
+        if (stm_attackers == 0) return inverted;
+        const pinned = pins.pinned[@intFromEnum(side)];
+        if ((pinned & stm_attackers) != 0) {
+            @branchHint(.unlikely);
+            stm_attackers &= ~pinnedAway(pos, occupied, side, mv.to, pinned & stm_attackers);
+            if (stm_attackers == 0) return inverted;
+        }
+        const attacker = leastValuableFrom(pos, stm_attackers, side);
+        occupied &= ~attacker.from_bit;
+        attackers = revealXrays(attackers, occupied, attacker.from_bit, mv.to, diag_sliders, ortho_sliders);
+        // A king captures iff the opponent has no attacker left on `mv.to`
+        // (including pinned coverers and any x-ray uncovered behind the king),
+        // and ends the exchange either way.
+        if (attacker.piece_type == .king) {
+            return if ((attackers & pos.occupancyFor(side.other())) != 0) inverted else !inverted;
+        }
         bound = victim_value - bound - 1;
         victim_value = piece_values.value(attacker.piece_type);
         side = side.other();
@@ -252,14 +384,30 @@ fn seeGain(pos: *const position.Position, start_occupied: bitboard.Bitboard, sid
     var next_victim_value = victim_value;
     var occupied = start_occupied;
     const promotion_square = onLastRank(target);
+    const wp = pos.pieceRow(.white);
+    const bp = pos.pieceRow(.black);
+    const queens = wp[pieceTypeIndex(.queen)] | bp[pieceTypeIndex(.queen)];
+    const diag_sliders = wp[pieceTypeIndex(.bishop)] | bp[pieceTypeIndex(.bishop)] | queens;
+    const ortho_sliders = wp[pieceTypeIndex(.rook)] | bp[pieceTypeIndex(.rook)] | queens;
+    var attackers = allAttackersTo(pos, occupied, target, diag_sliders, ortho_sliders);
 
     while (true) {
-        const attacker = leastValuableAttacker(pos, occupied, available(pos, occupied, attacker_side, target, pins), attacker_side, target) orelse break;
-        occupied &= ~bitboard.bit(attacker.from);
+        var stm_attackers = attackers & pos.occupancyFor(attacker_side);
+        if (stm_attackers == 0) break;
+        const pinned = pins.pinned[@intFromEnum(attacker_side)];
+        if ((pinned & stm_attackers) != 0) {
+            @branchHint(.unlikely);
+            stm_attackers &= ~pinnedAway(pos, occupied, attacker_side, target, pinned & stm_attackers);
+            if (stm_attackers == 0) break;
+        }
+        const attacker = leastValuableFrom(pos, stm_attackers, attacker_side);
+        occupied &= ~attacker.from_bit;
+        attackers = revealXrays(attackers, occupied, attacker.from_bit, target, diag_sliders, ortho_sliders);
         if (attacker.piece_type == .king) {
             // Last possible step either way: the king captures only onto an
-            // uncovered square, and then the opponent has nothing to reply with.
-            if (kingMayCapture(pos, occupied, attacker_side, target)) {
+            // uncovered square (unfiltered `attackers` keeps pinned coverers
+            // and any newly uncovered x-ray), and then the opponent cannot reply.
+            if ((attackers & pos.occupancyFor(attacker_side.other())) == 0) {
                 gains[ply] = next_victim_value;
                 ply += 1;
             }
@@ -278,34 +426,6 @@ fn seeGain(pos: *const position.Position, start_occupied: bitboard.Bitboard, sid
         gain = @max(@as(i32, 0), gains[ply] - gain);
     }
     return gain;
-}
-
-/// `occupied` shapes the slider lines (a pinned piece still blocks them);
-/// `movable` (a subset of it) is who may capture this step.
-inline fn leastValuableAttacker(pos: *const position.Position, occupied: bitboard.Bitboard, movable: bitboard.Bitboard, side: types.Color, target: square.Square) ?Attacker {
-    const row = pos.pieceRow(side);
-
-    var candidates = row[pieceTypeIndex(.pawn)] & movable & pawnAttackers(side, target);
-    if (bitboard.lsb(candidates)) |sq| return .{ .from = sq, .piece_type = .pawn };
-
-    candidates = row[pieceTypeIndex(.knight)] & movable & attacks.knightAttacksFrom(target);
-    if (bitboard.lsb(candidates)) |sq| return .{ .from = sq, .piece_type = .knight };
-
-    const bishop_attacks = attacks.bishopAttacksOnTheFly(target, occupied);
-    candidates = row[pieceTypeIndex(.bishop)] & movable & bishop_attacks;
-    if (bitboard.lsb(candidates)) |sq| return .{ .from = sq, .piece_type = .bishop };
-
-    const rook_attacks = attacks.rookAttacksOnTheFly(target, occupied);
-    candidates = row[pieceTypeIndex(.rook)] & movable & rook_attacks;
-    if (bitboard.lsb(candidates)) |sq| return .{ .from = sq, .piece_type = .rook };
-
-    candidates = row[pieceTypeIndex(.queen)] & movable & (bishop_attacks | rook_attacks);
-    if (bitboard.lsb(candidates)) |sq| return .{ .from = sq, .piece_type = .queen };
-
-    candidates = row[pieceTypeIndex(.king)] & movable & attacks.kingAttacksFrom(target);
-    if (bitboard.lsb(candidates)) |sq| return .{ .from = sq, .piece_type = .king };
-
-    return null;
 }
 
 fn pawnAttackers(side: types.Color, target: square.Square) bitboard.Bitboard {
@@ -478,6 +598,8 @@ const DIFFERENTIAL_FENS = [_][]const u8{
     // removed mid-swap, so it exercises the x-ray edge of the argument).
     "8/8/4k3/3p4/4K3/8/8/8 w - - 0 1",
     "8/8/3rk3/3p4/3RK3/3R4/8/8 w - - 0 1",
+    // Multi-queen diagonal + orthogonal rays (exercises queen attacker LSB tie-break).
+    "6k1/8/1q6/8/3p4/4Q3/3q4/3Q2K1 w - - 0 1",
 };
 
 /// The reference is geometric (no pins), so it checks the swap with
@@ -487,33 +609,37 @@ fn expectSeeMatchesReference(pos: *position.Position) !usize {
     const legal_mod = @import("../movegen/legal.zig");
     const none = Pins.none;
     const pins = Pins.init(pos);
+    const attacked = attacks.attackedSquares(pos, pos.side_to_move.other());
     var moves = move_mod.MoveList.init();
     legal_mod.generate(pos, &moves);
     for (moves.slice()) |mv| {
-        try @import("std").testing.expectEqual(captureScoreReference(pos, mv), captureScoreWith(pos, mv, &none));
-        try @import("std").testing.expectEqual(quietScoreReference(pos, mv), quietScoreWith(pos, mv, &none));
+        try std.testing.expectEqual(captureScoreReference(pos, mv), captureScoreWith(pos, mv, &none));
+        try std.testing.expectEqual(quietScoreReference(pos, mv), quietScoreWith(pos, mv, &none));
         if (!mv.isCapture() and !mv.isPromotion()) {
             const floor = quietFloor(pos, mv);
             const reference = quietScoreReference(pos, mv);
-            try @import("std").testing.expect(reference >= floor);
-            try @import("std").testing.expect(quietScoreWith(pos, mv, &pins) >= floor);
+            try std.testing.expect(reference >= floor);
+            try std.testing.expect(quietScoreWith(pos, mv, &pins) >= floor);
             for ([_]i32{ floor - 1, floor, floor + 1, 0 }) |threshold| {
-                try @import("std").testing.expectEqual(reference < threshold, threshold > floor and quietScoreWith(pos, mv, &none) < threshold);
+                try std.testing.expectEqual(reference < threshold, threshold > floor and quietScoreWith(pos, mv, &none) < threshold);
             }
         }
         const reference_quiet = quietScoreReference(pos, mv);
         const pinned_quiet = quietScoreWith(pos, mv, &pins);
+        var lazy_pins: ?Pins = null;
         for ([_]i32{
-            @import("std").math.minInt(i32), -901,                -900,                            -501, -500,
-            -331,                            -330,                -321,                            -320, -101,
-            -100,                            -1,                  0,                               1,    reference_quiet - 1,
-            reference_quiet,                 reference_quiet + 1, @import("std").math.maxInt(i32),
+            std.math.minInt(i32), -901,                -900,                 -501, -500,
+            -331,                 -330,                -321,                 -320, -101,
+            -100,                 -1,                  0,                    1,    reference_quiet - 1,
+            reference_quiet,      reference_quiet + 1, std.math.maxInt(i32),
         }) |threshold| {
-            try @import("std").testing.expectEqual(reference_quiet < threshold, quietBelowWith(pos, mv, threshold, &none));
-            try @import("std").testing.expectEqual(pinned_quiet < threshold, quietBelowWith(pos, mv, threshold, &pins));
+            try std.testing.expectEqual(reference_quiet < threshold, quietBelowWith(pos, mv, threshold, &none));
+            try std.testing.expectEqual(pinned_quiet < threshold, quietBelowWith(pos, mv, threshold, &pins));
+            try std.testing.expectEqual(pinned_quiet < threshold, quietBelowWithAttacked(pos, mv, threshold, attacked, &lazy_pins));
         }
         for ([_]i32{ pinned_quiet - 1, pinned_quiet, pinned_quiet + 1 }) |threshold| {
-            try @import("std").testing.expectEqual(pinned_quiet < threshold, quietBelowWith(pos, mv, threshold, &pins));
+            try std.testing.expectEqual(pinned_quiet < threshold, quietBelowWith(pos, mv, threshold, &pins));
+            try std.testing.expectEqual(pinned_quiet < threshold, quietBelowWithAttacked(pos, mv, threshold, attacked, &lazy_pins));
         }
     }
     return moves.count;
@@ -689,7 +815,6 @@ test "see skips recaptures by pinned pieces, absolute values" {
 }
 
 fn expectPinCase(fen_text: []const u8, mv: move_mod.Move, expected: i32) !void {
-    const std = @import("std");
     const fen = @import("../core/fen.zig");
     const legal_mod = @import("../movegen/legal.zig");
 
@@ -720,7 +845,6 @@ const PIN_PROMOTION_CASES = [_]KingRuleCase{
 };
 
 test "see skips a pinned promoting recapture, and the threshold walk uses the caller's pins" {
-    const std = @import("std");
     const fen = @import("../core/fen.zig");
     for (PIN_PROMOTION_CASES) |case| {
         errdefer std.debug.print("pinned promotion case failed: {s}\n", .{case.name});
@@ -760,7 +884,6 @@ fn swapCase(byte: u8) u8 {
 /// Colour mirror of a FEN: ranks reversed, piece colours, side to move,
 /// castling rights and the en-passant rank swapped. Test helper only.
 fn mirrorFen(text: []const u8, out: []u8) ![]const u8 {
-    const std = @import("std");
     var fields = std.mem.tokenizeScalar(u8, text, ' ');
     const placement = fields.next() orelse return error.InvalidFen;
     const side = fields.next() orelse return error.InvalidFen;
@@ -813,7 +936,6 @@ fn mirrorFen(text: []const u8, out: []u8) ![]const u8 {
 }
 
 fn expectKingRuleCase(fen_text: []const u8, mv: move_mod.Move, expected: i32) !void {
-    const std = @import("std");
     const fen = @import("../core/fen.zig");
     const legal = @import("../movegen/legal.zig");
 
@@ -848,11 +970,35 @@ test "see king may only recapture onto an uncovered square, absolute values" {
 }
 
 test "see mirrorFen helper round-trips and mirrors" {
-    const std = @import("std");
     var once: [128]u8 = undefined;
     var twice: [128]u8 = undefined;
     const fen_text = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq e3 3 17";
     const mirrored = try mirrorFen(fen_text, &once);
     try std.testing.expectEqualStrings("r3k2r/pppbbppp/2n2q1P/1P2p3/3pn3/BN2PNP1/P1PPQPB1/R3K2R b kqKQ e6 3 17", mirrored);
     try std.testing.expectEqualStrings(fen_text, try mirrorFen(mirrored, &twice));
+}
+
+test "quietBelowWithAttacked skips Pins.init on safe unattacked moves and catches x-ray retreats" {
+    const fen = @import("../core/fen.zig");
+
+    // Unattacked destination with no enemy slider on LINE[from][to]: skips Pins.init.
+    const safe_pos = try fen.parse("4k3/8/8/8/8/2N5/8/4K2r w - - 0 1");
+    const safe_attacked = attacks.attackedSquares(&safe_pos, .black);
+    var safe_pins: ?Pins = null;
+    const knight_move = move_mod.Move.init(.c3, .b5, .quiet);
+    try std.testing.expect(!quietBelowWithAttacked(&safe_pos, knight_move, 0, safe_attacked, &safe_pins));
+    try std.testing.expect(!quietBelowWithAttacked(&safe_pos, knight_move, -100, safe_attacked, &safe_pins));
+    try std.testing.expectEqual(@as(?Pins, null), safe_pins);
+
+    // X-ray retreat along an enemy rook file: d5 is unattacked before Rd4-d5,
+    // but vacating d4 uncovers Rd1xd5 (-500). Must fall through and return true.
+    const xray_pos = try fen.parse("6k1/8/8/8/3R4/8/8/3r2K1 w - - 0 1");
+    const xray_attacked = attacks.attackedSquares(&xray_pos, .black);
+    try std.testing.expect(!bitboard.contains(xray_attacked, .d5));
+    var xray_pins: ?Pins = null;
+    const retreat = move_mod.Move.init(.d4, .d5, .quiet);
+    try std.testing.expect(quietBelowWithAttacked(&xray_pos, retreat, 0, xray_attacked, &xray_pins));
+    try std.testing.expect(quietBelowWithAttacked(&xray_pos, retreat, -499, xray_attacked, &xray_pins));
+    try std.testing.expect(!quietBelowWithAttacked(&xray_pos, retreat, -500, xray_attacked, &xray_pins));
+    try std.testing.expect(xray_pins != null);
 }

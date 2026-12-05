@@ -11,19 +11,22 @@ const tunables = @import("tunables.zig");
 const types = @import("../core/types.zig");
 
 pub inline fn setParentLmrReduction(entry: anytype, reduction: u16) void {
-    if (comptime build_options.tuning) {
-        entry.parent_lmr_reduction = reduction;
-    }
+    entry.parent_lmr_reduction = @intCast(@min(reduction, std.math.maxInt(u8)));
 }
 
 pub inline fn parentLmrReduction(entry: anytype) u16 {
-    if (comptime build_options.tuning) return entry.parent_lmr_reduction;
-    return 0;
+    return entry.parent_lmr_reduction;
+}
+
+/// Hindsight depth-repair mode (tunables.hindsight_repair):
+/// 0 = off; 1 = pure scale-invariant extension only (reduction >= 3 and
+/// parent_eval + eval <= 0); 2 = extension + legacy margin reduction.
+pub inline fn hindsightMode() types.Score {
+    return tunables.knob("hindsight_repair");
 }
 
 pub inline fn hindsightEnabled() bool {
-    if (comptime build_options.tuning) return tunables.active.hindsight_repair != 0;
-    return false;
+    return hindsightMode() != 0;
 }
 
 pub inline fn hindsightMargin() types.Score {
@@ -31,11 +34,15 @@ pub inline fn hindsightMargin() types.Score {
     return tunables.HINDSIGHT_MARGIN_DEFAULT;
 }
 
-pub fn hindsightAdjustmentWith(enabled: bool, depth: u16, reduction: u16, eval_sum: i32, margin: i32) i8 {
-    if (!enabled) return 0;
+pub fn hindsightAdjustmentMode(mode: types.Score, depth: u16, reduction: u16, eval_sum: i32, margin: i32) i8 {
+    if (mode <= 0) return 0;
     if (reduction >= 3 and eval_sum <= 0) return 1;
-    if (depth >= 2 and reduction >= 2 and eval_sum >= margin) return -1;
+    if (mode >= 2 and depth >= 2 and reduction >= 2 and eval_sum >= margin) return -1;
     return 0;
+}
+
+pub fn hindsightAdjustmentWith(enabled: bool, depth: u16, reduction: u16, eval_sum: i32, margin: i32) i8 {
+    return hindsightAdjustmentMode(if (enabled) 2 else 0, depth, reduction, eval_sum, margin);
 }
 
 pub inline fn evalPolicyEnabled() bool {
@@ -286,7 +293,16 @@ pub fn checkExtensionAllowedWith(enabled: bool, gives_check: bool, checker_despe
     return enabled and gives_check and checker_desperate;
 }
 
-test "HindsightRepair defaults to identity and repairs both depth directions" {
+test "HindsightRepair defaults to scale-invariant extension only and supports off and full modes" {
+    try std.testing.expectEqual(@as(types.Score, 1), (tunables.Tunables{}).hindsight_repair);
+    try std.testing.expectEqual(@as(i8, 0), hindsightAdjustmentMode(0, 5, 3, -1, tunables.HINDSIGHT_MARGIN_DEFAULT));
+    // Default mode 1: pure sign test (reduction >= 3 and eval_sum <= 0), never reduces regardless of scale.
+    try std.testing.expectEqual(@as(i8, 1), hindsightAdjustmentMode(1, 5, 3, 0, tunables.HINDSIGHT_MARGIN_DEFAULT));
+    try std.testing.expectEqual(@as(i8, 1), hindsightAdjustmentMode(1, 5, 4, -50, tunables.HINDSIGHT_MARGIN_DEFAULT));
+    try std.testing.expectEqual(@as(i8, 0), hindsightAdjustmentMode(1, 5, 2, -50, tunables.HINDSIGHT_MARGIN_DEFAULT));
+    try std.testing.expectEqual(@as(i8, 0), hindsightAdjustmentMode(1, 5, 3, 1, tunables.HINDSIGHT_MARGIN_DEFAULT));
+    try std.testing.expectEqual(@as(i8, 0), hindsightAdjustmentMode(1, 5, 3, 10_000, tunables.HINDSIGHT_MARGIN_DEFAULT));
+    // Mode 2 / legacy helper repairs both depth directions.
     try std.testing.expectEqual(@as(i8, 0), hindsightAdjustmentWith(false, 5, 3, -1, tunables.HINDSIGHT_MARGIN_DEFAULT));
     try std.testing.expectEqual(@as(i8, 1), hindsightAdjustmentWith(true, 5, 3, 0, tunables.HINDSIGHT_MARGIN_DEFAULT));
     try std.testing.expectEqual(@as(i8, -1), hindsightAdjustmentWith(true, 5, 2, tunables.HINDSIGHT_MARGIN_DEFAULT, tunables.HINDSIGHT_MARGIN_DEFAULT));

@@ -732,7 +732,7 @@ test "handleCommand writes uci handshake" {
 
     try std.testing.expectEqual(@as(usize, 90), tunables.specs.len);
     for (tunables.specs) |spec| try expectAdvertisedOption(out, spec.uci_name, build_options.tuning);
-    try std.testing.expectEqual(@as(usize, 77), basin.specs.len);
+    try std.testing.expectEqual(@as(usize, 85), basin.specs.len);
     for (basin.specs) |spec| try expectAdvertisedOption(out, spec.uci_name, build_options.tuning);
 
     const expected_count: usize = if (build_options.tuning) 8 + tunables.specs.len + basin.specs.len else 8;
@@ -1205,7 +1205,7 @@ test "setoption NNUE Scale Percent equal to the shown value is still explicit (a
         try state.init(output.sink());
         defer state.deinit();
         const shown = state.options.nnue_scale_percent;
-        try std.testing.expectEqual(eval_backend.zqba_nnue_scale_percent, shown);
+        try std.testing.expectEqual(eval_backend.builtin_nnue_scale_percent, shown);
         try std.testing.expect(shown != eval_backend.default_nnue_scale_percent);
         var set_buf: [128]u8 = undefined;
         const scale_line = try std.fmt.bufPrint(&set_buf, spelling, .{shown});

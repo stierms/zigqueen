@@ -33,6 +33,8 @@ const uci = @import("uci/protocol.zig");
 const zobrist = @import("core/zobrist.zig");
 
 pub fn main() !void {
+    // Remap `.text` onto 2 MiB huge pages before any threads exist (Linux x86_64).
+    @import("util/huge_text.zig").remap();
     // Prewarm before dispatch/spawn. Engine constructors remain the safety boundary.
     @import("search/startup.zig").ensure();
     defer if (build_options.pgo_dump) @import("tools/pgo_dump.zig").dump();

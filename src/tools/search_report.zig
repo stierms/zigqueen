@@ -39,6 +39,8 @@ pub fn write(writer: anytype, result: *const search_engine.SearchResult, elapsed
     try writer.print("eval_cache_probes {d}\n", .{stats.eval_cache_probes});
     try writer.print("eval_cache_hits {d}\n", .{stats.eval_cache_hits});
     try writer.print("eval_cache_hit_after_tt_miss_permille {d}\n", .{ratioPermille(stats.eval_cache_hits, stats.eval_cache_probes)});
+    try writer.print("tb_frontier_probes {d}\n", .{stats.tb_frontier_probes});
+    try writer.print("tb_frontier_hits {d}\n", .{stats.tb_frontier_hits});
     try writer.print("eval_cache_q_probes {d}\n", .{stats.eval_cache_q_probes});
     try writer.print("eval_cache_q_hits {d}\n", .{stats.eval_cache_q_hits});
     try writer.print("eval_cache_q_hit_after_tt_miss_permille {d}\n", .{ratioPermille(stats.eval_cache_q_hits, stats.eval_cache_q_probes)});
@@ -432,6 +434,33 @@ pub fn writeTtEval(writer: anytype, comptime prefix: []const u8, nodes: u64, sta
         stats.tt_eval_qs_differs,
         stats.tt_eval_qs_gained,
         stats.tt_eval_qs_refused,
+    });
+    try writer.writeAll(line.buffered());
+}
+
+/// Quiescence's horizon table probes (ctx.tb_frontier), one line.
+pub fn writeTbFrontier(writer: anytype, comptime prefix: []const u8, nodes: u64, stats: *const stats_mod.SearchStats) !void {
+    var buffer: [128]u8 = undefined;
+    var line = std.Io.Writer.fixed(&buffer);
+    try line.print(prefix ++ "tbfrontier nodes {d} probes {d} hits {d}\n", .{ nodes, stats.tb_frontier_probes, stats.tb_frontier_hits });
+    try writer.writeAll(line.buffered());
+}
+
+/// Forward quiet futility's countermove exemption against the second killer, one line.
+pub fn writeFutilitySwap(writer: anytype, comptime prefix: []const u8, nodes: u64, stats: *const stats_mod.SearchStats) !void {
+    var buffer: [384]u8 = undefined;
+    var line = std.Io.Writer.fixed(&buffer);
+    try line.print(prefix ++ "futswap nodes {d} quiet_futility {d} counter_saved {d} counter_raised {d} counter_cut {d} kb_denied {d} kb_denied_counter_illegal {d} kb_searched {d} kb_raised {d} kb_cut {d}\n", .{
+        nodes,
+        stats.quiet_futility_prunes,
+        stats.futility_counter_saved,
+        stats.futility_counter_saved_raised,
+        stats.futility_counter_saved_cut,
+        stats.futility_killer_b_denied,
+        stats.futility_killer_b_denied_counter_illegal,
+        stats.futility_killer_b_denied_searched,
+        stats.futility_killer_b_denied_raised,
+        stats.futility_killer_b_denied_cut,
     });
     try writer.writeAll(line.buffered());
 }

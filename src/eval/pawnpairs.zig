@@ -318,14 +318,18 @@ inline fn emitPairs(out: *RowDelta, a: u6, a_black: bool, partners: u64, black_s
     var n1 = out.n[1];
     const aw = a ^ xw;
     const ab = a ^ xb;
+    const aw_base: usize = (@as(usize, aw) * 3 + 1 - @as(usize, aw & 7)) * 8;
+    const ab_base: usize = (@as(usize, ab) * 3 + 1 - @as(usize, ab & 7)) * 8;
     const cw: usize = 2 * @as(usize, @intFromBool(a_black)); // white perspective: opp = black
     const cb: usize = 2 * @as(usize, @intFromBool(!a_black));
     while (ps != 0) {
         const p: u6 = @intCast(@ctz(ps));
         ps &= ps - 1;
         const p_black = (black_set >> p) & 1;
-        const iw = PAIR_TABLE[pairSlot(aw, p ^ xw)][cw + p_black];
-        const ib = PAIR_TABLE[pairSlot(ab, p ^ xb)][cb + (1 - p_black)];
+        const bwo = p ^ xw;
+        const bbo = p ^ xb;
+        const iw = PAIR_TABLE[aw_base + @as(usize, bwo & 7) * 8 + @as(usize, bwo >> 3)][cw + p_black];
+        const ib = PAIR_TABLE[ab_base + @as(usize, bbo & 7) * 8 + @as(usize, bbo >> 3)][cb + (1 - p_black)];
         out.idx[0][n0] = iw;
         out.add[0][n0] = add;
         n0 += @intFromBool(iw != NONE);

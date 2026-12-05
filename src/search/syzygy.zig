@@ -143,6 +143,13 @@ pub const Job = struct {
     pub inline fn wdlInScope(self: *const Job, pos: *const position.Position) bool {
         return pos.halfmove_clock == 0 and inScope(pos, self.lease.largest);
     }
+    /// Whether the tables cover `pos` by its pieces and castling rights,
+    /// whatever its clock. A root that is covered has the tables at every
+    /// interior node already (and its root policy); the search's horizon
+    /// probe is for roots that are not (engine.zig tbFrontierJob).
+    pub inline fn rootInScope(self: *const Job, pos: *const position.Position) bool {
+        return inScope(pos, self.lease.largest);
+    }
     pub inline fn probeWdl(self: *const Job, pos: *const position.Position) ?Wdl {
         if (!self.wdlInScope(pos)) return null;
         return self.probeCoveredWdl(pos);

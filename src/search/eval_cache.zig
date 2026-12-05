@@ -153,7 +153,10 @@ pub const EvalCache = struct {
         const hits: u8 = @bitCast((slots >> @splat(16)) == @as(@Vector(WAYS, u64), @splat(tag)));
         if (hits == 0) return null;
         const way: u3 = @intCast(@ctz(hits));
-        const entry = set.slots[way];
+        // Read directly from the cache-line array rather than runtime-indexing
+        // the `@Vector` (which forced LLVM to spill all 64 B to stack + reload
+        // with an STLF stall on every eval-cache hit in negamax/qsearch).
+        const entry = @as(*const [WAYS]u64, @ptrCast(&set.slots))[way];
         if (way != 0) moveToFront(set, slots, way, entry);
         return @bitCast(@as(u16, @truncate(entry)));
     }
@@ -179,6 +182,24 @@ pub const EvalCache = struct {
         const hits: u8 = @bitCast((slots >> @splat(16)) == @as(@Vector(WAYS, u64), @splat(tag)));
         const way: u3 = if (hits != 0) @intCast(@ctz(hits)) else WAYS - 1;
         moveToFront(set, slots, way, (tag << 16) | @as(u16, @bitCast(eval)));
+    }
+
+    /// Fast store immediately after a confirmed `probe(key) == null` miss on
+    /// the same private per-thread cache: no slot in the set matches `tag`, so
+    /// shift ways 0..6 right by one and insert at way 0 without re-scanning.
+    /// Bit-identical to `store` whenever `key` is absent from the set.
+    pub inline fn storeNew(self: *EvalCache, key: u64, eval: i16) void {
+        if (self.sets.len == 0) return;
+        const tag = key & TAG_MASK;
+        if (tag == 0) return;
+        const set = &self.sets[self.setIndex(key)];
+        const slots: @Vector(WAYS, u64) = set.slots;
+        if (std.debug.runtime_safety) {
+            const hits: u8 = @bitCast((slots >> @splat(16)) == @as(@Vector(WAYS, u64), @splat(tag)));
+            std.debug.assert(hits == 0);
+        }
+        const entry = (tag << 16) | @as(u16, @bitCast(eval));
+        set.slots = @shuffle(u64, slots, @as(@Vector(1, u64), @splat(entry)), @Vector(WAYS, i32){ -1, 0, 1, 2, 3, 4, 5, 6 });
     }
 
     inline fn setIndex(self: *const EvalCache, key: u64) usize {
@@ -347,4 +368,22 @@ test "occupancy counts filled entries" {
     const occ = cache.occupancy();
     try std.testing.expectEqual(@as(usize, 2), occ.filled);
     try std.testing.expectEqual(cache.sets.len * WAYS, occ.total);
+}
+
+test "storeNew after probe miss matches store bit-for-bit" {
+    var a = try EvalCache.init(std.testing.allocator, MIN_CACHE_KB);
+    defer a.deinit();
+    var b = try EvalCache.init(std.testing.allocator, MIN_CACHE_KB);
+    defer b.deinit();
+
+    const base: u64 = 0x7777_0000_0000_0000;
+    for (1..20) |i| {
+        const key = base | i;
+        const val: i16 = @intCast(@as(i32, @intCast(i)) * 13 - 100);
+        try std.testing.expect(a.probe(key) == null);
+        try std.testing.expect(b.probe(key) == null);
+        a.store(key, val);
+        b.storeNew(key, val);
+        try std.testing.expectEqualSlices(u64, &a.sets[a.setIndex(key)].slots, &b.sets[b.setIndex(key)].slots);
+    }
 }

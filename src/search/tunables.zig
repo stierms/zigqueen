@@ -37,7 +37,7 @@ pub const Tunables = struct {
     bad_capture_per_ply: types.Score = 140,
     bad_capture_non_improving_bonus: types.Score = 37,
     razor_base: types.Score = 5,
-    razor_per_ply: types.Score = 80,
+    razor_per_ply: types.Score = 81,
     // Reductions + LMP. (LMR divisor feeds a comptime table -> left const for now.)
     lmp_base: types.Score = 6, // late-move-prune onset base (threshold = lmp_base + d*d)
 
@@ -54,9 +54,9 @@ pub const Tunables = struct {
     lmr_divisor_100: types.Score = @import("reductions.zig").LMR_DIVISOR_100_DEFAULT,
 
     // --- shallow-hole mechanism arms (2026-09-02) ---
-    // Every switch defaults to shipped behaviour. Score margins are already
-    // mapped into zigqueen eval units at the default 25% basin unit factor.
-    hindsight_repair: types.Score = 0,
+    // Hindsight repair mode: 0 = off, 1 = scale-invariant extension only
+    // (parent LMR >= 3 and parent_eval + eval <= 0), 2 = extension + reduction.
+    hindsight_repair: types.Score = 1,
     hindsight_margin: types.Score = HINDSIGHT_MARGIN_DEFAULT,
     eval_policy_history: types.Score = 0,
     eval_policy_scale: types.Score = 40,
@@ -114,10 +114,10 @@ pub const Tunables = struct {
     // proposal's start values were off / 300 / 850 / 950 / 1100 / 0 / 0 / 0.
     // Per-move futility of captures; the gains are in evaluation units.
     qs_move_futility: types.Score = 1,
-    qs_gain_pawn: types.Score = 350,
-    qs_gain_minor: types.Score = 1000,
-    qs_gain_rook: types.Score = 1200,
-    qs_gain_queen: types.Score = 1400,
+    qs_gain_pawn: types.Score = 450,
+    qs_gain_minor: types.Score = 1200,
+    qs_gain_rook: types.Score = 1500,
+    qs_gain_queen: types.Score = 2200,
     qs_futility_keep_checks: types.Score = 1, // 1: a capture with check is exempt
     // An exchange that nets exactly nothing is skipped this far below alpha (0 = off).
     qs_equal_exchange_margin: types.Score = 450,
@@ -127,8 +127,8 @@ pub const Tunables = struct {
     // 0 all (as before); 1 only near alpha or against a boxed-in king;
     // 2 as 1, by piece, ending after qs_check_fail_lows that raise nothing;
     // 3 none where a capture or promotion exists (the control).
-    qs_check_gate: types.Score = 0,
-    qs_check_margin: types.Score = 200,
+    qs_check_gate: types.Score = 1,
+    qs_check_margin: types.Score = 320,
     qs_check_fail_lows: types.Score = 2,
 
     // The singular test's choices (root.zig trySingularPlan). The defaults
@@ -166,7 +166,7 @@ pub const Tunables = struct {
     // high without a multicut and the table score is at or above beta / the
     // node is an expected cut node / the table score is at or below alpha.
     sweep_sing_exact: types.Score = 1,
-    sweep_sing_in_check: types.Score = 0,
+    sweep_sing_in_check: types.Score = 1,
     sweep_sing_pv_min_extra: types.Score = 1,
     sweep_sing_verify_sub: types.Score = 1,
     sweep_sing_verify_inherit: types.Score = 1,
@@ -246,7 +246,7 @@ pub const specs = [_]Spec{
     .{ .uci_name = "BadCapturePerPly", .field = "bad_capture_per_ply", .default = 140, .min = 10, .max = 500 },
     .{ .uci_name = "BadCaptureNonImprovingBonus", .field = "bad_capture_non_improving_bonus", .default = 37, .min = 0, .max = 300 },
     .{ .uci_name = "RazorBase", .field = "razor_base", .default = 5, .min = 0, .max = 500 },
-    .{ .uci_name = "RazorPerPly", .field = "razor_per_ply", .default = 80, .min = 10, .max = 500 },
+    .{ .uci_name = "RazorPerPly", .field = "razor_per_ply", .default = 81, .min = 10, .max = 500 },
     .{ .uci_name = "LmpBase", .field = "lmp_base", .default = 6, .min = 0, .max = 12 },
     // v3.1.0 depth-efficiency knobs.
     .{ .uci_name = "RfpDeepMarginPerPly", .field = "rfp_deep_margin_per_ply", .default = 75, .min = 30, .max = 160 },
@@ -260,7 +260,7 @@ pub const specs = [_]Spec{
     .{ .uci_name = "LmrDivisor100", .field = "lmr_divisor_100", .default = 228, .min = 120, .max = 400 },
     // Shallow-hole arms. Boolean switches are represented as 0/1 spin knobs so
     // the existing integer-only SPSA/UCI plumbing remains the single mechanism.
-    .{ .uci_name = "HindsightRepair", .field = "hindsight_repair", .default = 0, .min = 0, .max = 1 },
+    .{ .uci_name = "HindsightRepair", .field = "hindsight_repair", .default = 1, .min = 0, .max = 2 },
     .{ .uci_name = "HindsightMargin", .field = "hindsight_margin", .default = HINDSIGHT_MARGIN_DEFAULT, .min = 0, .max = 500 },
     .{ .uci_name = "EvalPolicyHistory", .field = "eval_policy_history", .default = 0, .min = 0, .max = 1 },
     .{ .uci_name = "EvalPolicyScale", .field = "eval_policy_scale", .default = 40, .min = 0, .max = 200 },
@@ -294,15 +294,15 @@ pub const specs = [_]Spec{
     .{ .uci_name = "TtVerifyKeys", .field = "tt_verify_keys", .default = 0, .min = 0, .max = 1 },
     // Round 3: quiescence move rules.
     .{ .uci_name = "QsMoveFutility", .field = "qs_move_futility", .default = 1, .min = 0, .max = 1 },
-    .{ .uci_name = "QsGainPawn", .field = "qs_gain_pawn", .default = 350, .min = 0, .max = 4000 },
-    .{ .uci_name = "QsGainMinor", .field = "qs_gain_minor", .default = 1000, .min = 0, .max = 4000 },
-    .{ .uci_name = "QsGainRook", .field = "qs_gain_rook", .default = 1200, .min = 0, .max = 4000 },
-    .{ .uci_name = "QsGainQueen", .field = "qs_gain_queen", .default = 1400, .min = 0, .max = 4000 },
+    .{ .uci_name = "QsGainPawn", .field = "qs_gain_pawn", .default = 450, .min = 0, .max = 4000 },
+    .{ .uci_name = "QsGainMinor", .field = "qs_gain_minor", .default = 1200, .min = 0, .max = 4000 },
+    .{ .uci_name = "QsGainRook", .field = "qs_gain_rook", .default = 1500, .min = 0, .max = 4000 },
+    .{ .uci_name = "QsGainQueen", .field = "qs_gain_queen", .default = 2200, .min = 0, .max = 4000 },
     .{ .uci_name = "QsFutilityKeepChecks", .field = "qs_futility_keep_checks", .default = 1, .min = 0, .max = 1 },
     .{ .uci_name = "QsEqualExchangeMargin", .field = "qs_equal_exchange_margin", .default = 450, .min = 0, .max = 4000 },
     .{ .uci_name = "QsNoUnderpromotion", .field = "qs_no_underpromotion", .default = 1, .min = 0, .max = 1 },
-    .{ .uci_name = "QsCheckGate", .field = "qs_check_gate", .default = 0, .min = 0, .max = 3 },
-    .{ .uci_name = "QsCheckMargin", .field = "qs_check_margin", .default = 200, .min = -4000, .max = 4000 },
+    .{ .uci_name = "QsCheckGate", .field = "qs_check_gate", .default = 1, .min = 0, .max = 3 },
+    .{ .uci_name = "QsCheckMargin", .field = "qs_check_margin", .default = 320, .min = -4000, .max = 4000 },
     .{ .uci_name = "QsCheckFailLows", .field = "qs_check_fail_lows", .default = 2, .min = 1, .max = 64 },
     // Round 3: the singular test's fixed choices.
     .{ .uci_name = "SweepSingMulticut", .field = "sweep_sing_multicut", .default = 1, .min = 0, .max = 1 },
@@ -314,7 +314,7 @@ pub const specs = [_]Spec{
     .{ .uci_name = "SweepSingMarginPerPly", .field = "sweep_sing_margin_per_ply", .default = 2, .min = 0, .max = 64 },
     .{ .uci_name = "SweepSingVerifyPct", .field = "sweep_sing_verify_pct", .default = 50, .min = 10, .max = 100 },
     .{ .uci_name = "SweepSingExact", .field = "sweep_sing_exact", .default = 1, .min = 0, .max = 1 },
-    .{ .uci_name = "SweepSingInCheck", .field = "sweep_sing_in_check", .default = 0, .min = 0, .max = 1 },
+    .{ .uci_name = "SweepSingInCheck", .field = "sweep_sing_in_check", .default = 1, .min = 0, .max = 1 },
     .{ .uci_name = "SweepSingPvMinExtra", .field = "sweep_sing_pv_min_extra", .default = 1, .min = 0, .max = 16 },
     .{ .uci_name = "SweepSingVerifySub", .field = "sweep_sing_verify_sub", .default = 1, .min = 0, .max = 8 },
     .{ .uci_name = "SweepSingVerifyInherit", .field = "sweep_sing_verify_inherit", .default = 1, .min = 0, .max = 1 },

@@ -24,6 +24,9 @@ tmp/
 .DS_Store
 Thumbs.db
 
+# Default NNUE network (fetched by scripts/fetch-net.sh from the `nets` release).
+src/eval/default_net.zqb
+
 # Optional data replay build products
 docs/data-r1/replay/target/
 !docs/data-r1/replay/Cargo.lock

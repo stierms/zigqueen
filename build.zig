@@ -61,7 +61,7 @@ pub fn build(b: *std.Build) void {
     // Bump policy: MINOR for an accepted strength gain (each promoted baseline),
     // PATCH for fixes/tooling/perf-neutral changes, MAJOR for architecture
     // milestones. Highest version == newest.
-    const semver = "6.6.0";
+    const semver = "6.7.0";
     const version_override = b.option(
         []const u8,
         "version",
@@ -107,8 +107,8 @@ pub fn build(b: *std.Build) void {
     const qs_fail_low_margin = b.option(
         i32,
         "qs-fail-low-margin",
-        "Quiescence fail-low margin in cp; 0 keeps fail lows hard (default: 200).",
-    ) orelse 200;
+        "Quiescence fail-low margin in cp; 0 keeps fail lows hard (default: 300).",
+    ) orelse 300;
     // Correction history (bundle step 2). Off builds allocate no tables.
     const correction_history = b.option(
         bool,
@@ -125,8 +125,8 @@ pub fn build(b: *std.Build) void {
     const corr_qsearch = b.option(
         bool,
         "corr-qsearch",
-        "Correct the quiescence stand-pat with correction history (default: false).",
-    ) orelse false;
+        "Correct the quiescence stand-pat with correction history (default: true).",
+    ) orelse true;
 
     // Syzygy tablebase storage of the engine's own prober (src/tb): budget =
     // MmapBudget (map every file unless a finite RLIMIT_AS caps the address
@@ -180,6 +180,12 @@ pub fn build(b: *std.Build) void {
     // functions/blocks. Non-alloc sections only — zero runtime cost, ~2MB file
     // size. Codegen is unchanged; the binary is behavior-identical.
     if (target.result.os.tag == .linux) exe.link_emit_relocs = true;
+    // Align ELF PT_LOAD segments to 2 MiB on Linux x86_64 so `util/huge_text.zig`
+    // can remap `.text` onto 2 MiB anonymous Transparent Huge Pages at startup.
+    if (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64) {
+        exe.link_z_max_page_size = 2 * 1024 * 1024;
+        exe.link_z_common_page_size = 2 * 1024 * 1024;
+    }
     // R10: cross-unit LTO — clean A/B (5-rep fixed-node): -2.5% opening,
     // -2.2% middle, -4.7% endgame wall-clock. One flag, node-identical.
     // Not for Windows ReleaseSafe: zig 0.15.2 cannot link the safety panic

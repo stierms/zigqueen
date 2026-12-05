@@ -241,11 +241,12 @@ test "net_share: every Net slice field is a shared weight array" {
     // Adding a slice field to Net shares it automatically; this pins the list
     // so the addition is a conscious one (it must be read-only after load).
     const expected = [_][]const u8{
-        "feature_weights", "feature_bias",    "output_weights", "output_biases",
-        "psqtw",           "psqtb",           "threat_w8",      "pawn_w8",
-        "l1_weights",      "l1_byte_weights", "l1_blocked",     "l1_fused",
-        "l1_res_w",        "l1_bias",         "l2_weights",     "l2_weights_t",
-        "l2_bias",         "l3_weights",      "l3_bias",
+        "feature_weights", "feature_weights_i8", "halfka_out_packed", "feature_bias",
+        "output_weights",  "output_biases",      "psqtw",             "psqtw16",
+        "psqtb",           "threat_w8",          "pawn_w8",           "l1_weights",
+        "l1_byte_weights", "l1_blocked",         "l1_fused",          "l1_res_w",
+        "l1_bias",         "l2_weights",         "l2_weights_t",      "l2_weights_ord",
+        "l2_bias",         "l3_weights",         "l3_bias",
     };
     try testing.expectEqual(expected.len, slice_fields.len);
     for (expected, slice_fields) |e, f| try testing.expectEqualStrings(e, f);
@@ -317,9 +318,8 @@ test "net_share: different nets get different keys and never share" {
     defer a.destroy(allocator);
     const probe = try nnue768.loadFromBytes(allocator, nnue768.default_net_bytes);
     defer probe.destroy(allocator);
-    // The HalfKA rows are stored untransformed right after the header: find
-    // the first 64 bytes of them in the file and bump the first weight.
-    const fw_off = std.mem.indexOf(u8, bytes, std.mem.sliceAsBytes(probe.feature_weights[0..32])) orelse return error.SkipZigTest;
+    // Bump a byte inside the HalfKA weight payload right after the header.
+    const fw_off: usize = if (std.mem.eql(u8, bytes[0..4], nnue768.MAGIC_C)) 96 else (std.mem.indexOf(u8, bytes, std.mem.sliceAsBytes(probe.feature_weights[0..32])) orelse return error.SkipZigTest);
     bytes[fw_off] +%= 1;
     const b = try nnue768.loadFromBytes(allocator, bytes);
     defer b.destroy(allocator);
@@ -329,8 +329,14 @@ test "net_share: different nets get different keys and never share" {
     try testing.expectEqual(Mode.created, sa.mode);
     try testing.expectEqual(Mode.created, sb.mode);
     try testing.expect(sa.key != sb.key);
-    try testing.expect(!std.mem.eql(i16, a.feature_weights[0..32], b.feature_weights[0..32]));
-    try testing.expectEqualSlices(i16, probe.feature_weights[32..64], b.feature_weights[32..64]);
+    if (a.feature_weights_i8.len != 0) {
+        const s = a.halfka_row_stride;
+        try testing.expect(!std.mem.eql(i8, a.feature_weights_i8[0..s], b.feature_weights_i8[0..s]));
+        try testing.expectEqualSlices(i8, probe.feature_weights_i8[s .. 2 * s], b.feature_weights_i8[s .. 2 * s]);
+    } else {
+        try testing.expect(!std.mem.eql(i16, a.feature_weights[0..32], b.feature_weights[0..32]));
+        try testing.expectEqualSlices(i16, probe.feature_weights[32..64], b.feature_weights[32..64]);
+    }
 }
 
 test "net_share: a failed acquire keeps the private weights intact" {

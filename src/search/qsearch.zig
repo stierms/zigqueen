@@ -7,8 +7,8 @@ const bitboard = @import("../core/bitboard.zig");
 const legal = @import("../movegen/legal.zig");
 const make_unmake = @import("../movegen/make_unmake.zig");
 const move_mod = @import("../core/move.zig");
+const history_mod = @import("history.zig");
 const ordering = @import("ordering.zig");
-const piece_values = @import("../core/piece_values.zig");
 const ply_limit = @import("ply_limit.zig");
 const position = @import("../core/position.zig");
 const progress = @import("progress.zig");
@@ -26,7 +26,8 @@ const fail_soft = @import("fail_soft.zig");
 const qs_rules = @import("qs_rules.zig");
 const stats_mod = @import("stats.zig");
 const tt_eval = @import("tt_eval.zig");
-/// Quiescence fail lows (-Dqs-fail-low-margin, default 200): outside check a
+const syzygy = @import("syzygy.zig");
+/// Quiescence fail lows (-Dqs-fail-low-margin, default 300): outside check a
 /// fail low returns min(alpha, max(best, stand-pat + M)), so it reports a value
 /// below alpha only beyond what a quiet move is taken to gain. Fully soft values
 /// were confirmed 68.8% against 90.1% for alpha (A3b); the margin form 89.5%
@@ -36,7 +37,7 @@ const QS_FAIL_LOW_MARGIN: types.Score = if (fail_soft.ENABLED) build_options.qs_
 /// Correct the quiescence stand-pat with correction history (-Dcorr-qsearch).
 const corr_qsearch: bool = build_options.corr_qsearch;
 
-const DELTA_MARGIN: types.Score = 200;
+const DELTA_MARGIN: types.Score = 320;
 const LATE_ENDGAME_PHASE_256: u16 = 200;
 
 pub const MATE_SCORE: types.Score = score_mod.MATE_SCORE;
@@ -105,6 +106,22 @@ fn searchDepth(
     if (from_horizon) ctx.noteHorizonTransition();
     if (ply_limit.fallback(ctx, resources.evaluator, pos, ply, in_check_hint)) |score| return score;
     if (alpha_in >= beta) return alpha_in;
+    // The horizon's table verdict (ctx.tb_frontier): only where the main
+    // search hands over (never deeper in quiescence) and only for a position
+    // its parent proved not in check (a known `false`; unknown or in check
+    // keeps the search, so a mate at the horizon stays a mate). Clock and
+    // castling scope as in negamax; no table store.
+    if (from_horizon and in_check_hint == false) {
+        if (ctx.tb_frontier) |job| {
+            if (job.wdlInScope(pos)) {
+                ctx.noteTbFrontierProbe();
+                if (job.probeCoveredWdl(pos)) |wdl| {
+                    ctx.noteTbFrontierHit();
+                    return syzygy.wdlScore(wdl, ply);
+                }
+            }
+        }
+    }
 
     const alpha_orig = alpha_in;
     // Out-pointer probe — same store-forward-stall fix as negamax (see the
@@ -124,7 +141,7 @@ fn searchDepth(
     if (tt_entry) |entry| {
         if (tt_mod.moveFromEntry(entry.*)) |hash_move| {
             const hinted_key = make_unmake.prefetchKeyAfter(pos, hash_move);
-            resources.tt.prefetch(hinted_key ^ ctx.tableKey(progress.clockAfter(pos, hash_move)));
+            resources.tt.prefetch(hinted_key ^ ctx.tableKeyAfter(pos, hash_move));
             resources.eval_cache.prefetch(hinted_key);
         }
     }
@@ -136,6 +153,8 @@ fn searchDepth(
     const tt_depth: i16 = if (in_check) tt_mod.QS_FIRST_PLY_DEPTH else ply_tt_depth;
     var alpha = probe.alpha;
     const beta_local = probe.beta;
+    // Preserve prior PV status across off-PV quiescence overwrites (matches negamax's node_ttpv).
+    const node_ttpv = (beta_local - alpha_orig > 1) or (basin.ENABLED and (if (tt_entry) |entry| entry.was_pv else false));
 
     var stand_pat: ?types.Score = null;
     // TT slots keep the RAW static eval; `stand_pat` is the value the node
@@ -153,6 +172,14 @@ fn searchDepth(
         // perf-r11: then the dedicated raw-eval cache (full-key verified; a hit
         // skips the NNUE forward AND the lazy-accumulator materialization,
         // exactly like the TT-eval path). See root.zig's twin block.
+        const qs_corr_keys: ?history_mod.CorrKeys = if (comptime corr_qsearch)
+            (if (resources.history.correction != null) history_mod.corrKeys(pos) else null)
+        else
+            null;
+        const qs_corr_cont: history_mod.CorrCont = if (comptime corr_qsearch)
+            (if (qs_depth == 0 and qs_corr_keys != null) horizonCorrCont(ctx, ply) else .{})
+        else
+            .{};
         const eval_score = blk: {
             if (tt_entry) |entry| {
                 if (entry.static_eval != tt_mod.STATIC_EVAL_NONE) break :blk @as(types.Score, entry.static_eval);
@@ -162,15 +189,27 @@ fn searchDepth(
                 break :blk @as(types.Score, cached);
             }
             ctx.noteQsearchEvalCacheProbe(false);
+            if (comptime corr_qsearch) {
+                if (qs_corr_keys) |keys| {
+                    resources.history.prefetchCorrection(pos.side_to_move, keys);
+                    if (qs_depth == 0) resources.history.prefetchCorrectionPair(pos.side_to_move, qs_corr_cont.k2, qs_corr_cont.k1);
+                }
+            }
             const fresh = resources.evaluator.evaluate(&ctx.stack, ply, pos, &ctx.finny, &ctx.ft);
-            if (std.math.cast(i16, fresh)) |memo| resources.eval_cache.store(pos.zobrist_key, memo);
+            if (std.math.cast(i16, fresh)) |memo| resources.eval_cache.storeNew(pos.zobrist_key, memo);
             break :blk fresh;
         };
         raw_stand_pat = eval_score;
         const eval_params: *const basin.Params = if (comptime build_options.tuning) &ctx.basin_config.params else &basin.defaults;
         // With the progress term, like the main search's eval.
         const static_value: types.Score = progress.searchEval(eval_params, if (comptime corr_qsearch)
-            resources.history.correctedEval(pos, eval_score, .{}, eval_params)
+            (if (qs_corr_keys) |keys|
+                (if (qs_depth == 0)
+                    resources.history.correctedEvalKeyed(pos.side_to_move, keys, eval_score, qs_corr_cont, eval_params)
+                else
+                    resources.history.correctedEvalQsearch(pos.side_to_move, keys, eval_score, eval_params))
+            else
+                eval_score)
         else
             eval_score, pos, ctx.root_color, ctx.progress_pressure);
         // The table's score where its bound contradicts the static value (tt_eval.zig; off by default).
@@ -199,7 +238,7 @@ fn searchDepth(
             ctx.noteQsearchStandPatCutoff();
             const softness = if (comptime build_options.tuning) ctx.basin_config.params.standpat_softness else basin.defaults.standpat_softness;
             const value = fail_soft.evalCutoff(beta_local, decided, softness);
-            tt_store.storeLowerBound(ctx, resources.tt, pos.zobrist_key, tt_depth, value, null, tt_store.evalToTt(raw_stand_pat), beta_local - alpha_orig > 1, ply, pos.halfmove_clock);
+            tt_store.storeLowerBound(ctx, resources.tt, pos.zobrist_key, tt_depth, value, null, tt_store.evalToTt(raw_stand_pat), node_ttpv, ply, pos.halfmove_clock);
             return value;
         }
     }
@@ -230,7 +269,16 @@ fn searchDepth(
     if (!in_check and moves.count == 0 and tt_quiet_move == null) {
         if (isStalemate(pos, &moves)) return ctx.drawScore(pos.side_to_move);
     }
-    const delta_prune = shouldDeltaPruneNode(pos, stand_pat, alpha, in_check, &moves);
+    // The stand-pat raises alpha before the delta rule reads it, so a node
+    // the rule ends returns at least its stand-pat. That differs from the
+    // static value the rule measures (`capture_base`) one ply before the
+    // fifty-move draw (rule50.standPatAtBoundary: the draw score) and with
+    // the table's stand-pat (TtEvalStandPat); elsewhere they are equal, and
+    // where the stand-pat raises alpha the rule cannot fire.
+    if (stand_pat) |static_eval| {
+        if (static_eval > alpha) alpha = static_eval;
+    }
+    const delta_prune = shouldDeltaPruneNode(pos, capture_base, alpha, in_check, &moves);
     // The first quiescence ply also searches quiet checks (below). An empty
     // capture list says nothing about them, so it does not end that ply: with
     // `7k/8/5KQ1/8/8/8/8/8 w` (no capture, Qg7 mates) the early return scored
@@ -246,7 +294,7 @@ fn searchDepth(
                 (if (static_eval > alpha) static_eval else failLowValue(alpha, static_eval, static_eval))
             else
                 @max(alpha, static_eval);
-            tt_store.storeWindowResult(ctx, resources.tt, pos.zobrist_key, tt_depth, alpha_orig, beta_local, best_static, null, tt_store.evalToTt(raw_stand_pat), beta_local - alpha_orig > 1, ply, pos.halfmove_clock);
+            tt_store.storeWindowResult(ctx, resources.tt, pos.zobrist_key, tt_depth, alpha_orig, beta_local, best_static, null, tt_store.evalToTt(raw_stand_pat), node_ttpv, ply, pos.halfmove_clock);
             return best_static;
         }
         return alpha;
@@ -255,20 +303,22 @@ fn searchDepth(
     if (tt_quiet_move == null and delta_prune) {
         return alpha;
     }
-    if (stand_pat) |static_eval| {
-        if (static_eval > alpha) alpha = static_eval;
-    }
 
     var scores: [move_mod.MAX_MOVES]i32 = undefined;
     var capture_see_scores: [move_mod.MAX_MOVES]i32 = undefined;
     const tt_move = if (tt_entry) |entry| tt_mod.moveFromEntry(entry.*) else null;
     if (in_check) {
         // Qsearch evasions: no continuation history (qsearch doesn't maintain the
-        // predecessor stack and never updates conthist).
+        // predecessor stack and never updates conthist). Order losing captures
+        // below quiet king escapes / interpositions so safe evasions run first.
         const cont = @import("history.zig").ContContext{};
-        ordering.scoreMoves(pos, &moves, tt_move, .{}, null, resources.history, &cont, @import("../movegen/attacks.zig").attackedSquares(pos, pos.side_to_move.other()), .{}, &scores, &capture_see_scores);
+        const evasion_bonuses = ordering.QuietBonuses{
+            .unified = true,
+            .losing_capture_base = -200_000,
+        };
+        _ = ordering.scoreMoves(pos, &moves, tt_move, .{}, null, resources.history, &cont, @import("../movegen/attacks.zig").attackedSquares(pos, pos.side_to_move.other()), evasion_bonuses, &scores, &capture_see_scores);
     } else {
-        ordering.scoreTacticalMoves(pos, &moves, tt_move, &scores, &capture_see_scores);
+        ordering.scoreTacticalMoves(pos, &moves, tt_move, resources.history, &scores, &capture_see_scores);
     }
 
     // best starts at alpha: a capture-only value below alpha is not a bound
@@ -295,10 +345,10 @@ fn searchDepth(
         if (score >= beta_local) {
             ctx.noteBetaCutoff(0);
             const value = if (comptime fail_soft.ENABLED) score else beta_local;
-            tt_store.storeLowerBound(ctx, resources.tt, pos.zobrist_key, tt_depth, value, mv, tt_store.evalToTt(raw_stand_pat), beta_local - alpha_orig > 1, ply, pos.halfmove_clock);
+            tt_store.storeLowerBound(ctx, resources.tt, pos.zobrist_key, tt_depth, value, mv, tt_store.evalToTt(raw_stand_pat), node_ttpv, ply, pos.halfmove_clock);
             return value;
         }
-        if (comptime QS_FAIL_LOW_MARGIN > 0) soft_best = @max(soft_best, score);
+        soft_best = @max(soft_best, score);
         if (score > best) {
             best = score;
             best_move = mv;
@@ -315,9 +365,14 @@ fn searchDepth(
     // misses started under the current one.
     var lookahead_ready = false;
     var searched_moves: usize = @intFromBool(tt_quiet_move != null);
+    var searched_safe_evasion: bool = false;
     // Late endgame as the node rule has it (shouldDeltaPruneNode); asked once
     // per node, by the first capture a move rule names.
     var late_endgame: ?bool = null;
+    // Shared across check-evasion quiet SEE pruning and first-ply quiet checks.
+    var see_pins: ?see.Pins = null;
+    var check_info: legal.CheckInfo = undefined;
+    check_info.ready = false;
     for (0..moves.count) |index| {
         const mv = if (lookahead_ready) moves.moves[index] else move_picker.next(index);
         lookahead_ready = false;
@@ -331,6 +386,43 @@ fn searchDepth(
         if (!in_check and is_capture and !is_promotion and capture_see_score < 0) {
             ctx.noteQsearchBadCaptureSkip();
             continue;
+        }
+        // In check, once at least one non-losing evasion has proven a non-mate /
+        // non-TB-loss score (`soft_best`), skip losing capture evasions and
+        // suicidal non-king quiet interpositions (SEE < 0) unless they give check.
+        var gives_check_hint: ?bool = null;
+        var is_losing_evasion: bool = false;
+        if (in_check and !is_promotion) {
+            if (is_capture) {
+                const ev_see = if (tt_move != null and mv == tt_move.?)
+                    see.captureScoreWith(pos, mv, see.lazyPins(&see_pins, pos))
+                else
+                    capture_see_score;
+                if (ev_see < 0) {
+                    is_losing_evasion = true;
+                    if (searched_safe_evasion and soft_best > -score_mod.TB_DECISIVE_THRESHOLD) {
+                        const moving_type = pos.pieceAt(mv.from).pieceType();
+                        check_info.ensure(pos);
+                        const gc = check_info.givesCheckWithType(pos, mv, moving_type);
+                        gives_check_hint = gc;
+                        if (!gc) {
+                            ctx.noteQsearchBadCaptureSkip();
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                const moving_type = pos.pieceAt(mv.from).pieceType();
+                if (moving_type != .king and see.quietBelowWith(pos, mv, 0, see.lazyPins(&see_pins, pos))) {
+                    is_losing_evasion = true;
+                    if (searched_safe_evasion and soft_best > -score_mod.TB_DECISIVE_THRESHOLD) {
+                        check_info.ensure(pos);
+                        const gc = check_info.givesCheckWithType(pos, mv, moving_type);
+                        gives_check_hint = gc;
+                        if (!gc) continue;
+                    }
+                }
+            }
         }
         // The move rules (qs_rules.zig; every switch off by default). A
         // skipped capture's upper bound enters the margin form of a fail low.
@@ -423,21 +515,22 @@ fn searchDepth(
                     move_picker.captureSee(index + 1) >= 0);
             if (upcoming_searched) {
                 const hinted_key = make_unmake.prefetchKeyAfter(pos, upcoming);
-                resources.tt.prefetch(hinted_key ^ ctx.tableKey(progress.clockAfter(pos, upcoming)));
+                resources.tt.prefetch(hinted_key ^ ctx.tableKeyAfter(pos, upcoming));
                 resources.eval_cache.prefetch(hinted_key);
             }
         }
         searched_moves += 1;
+        if (in_check and !is_losing_evasion) searched_safe_evasion = true;
         // Returned key = register value; avoids reloading the zobrist store
         // makeMove just issued (see makeMove's doc comment).
         const child_key = make_unmake.makeMove(pos, mv, &entry.state);
         resources.tt.prefetch(child_key ^ ctx.tableKey(pos.halfmove_clock)); // overlap the child's TT miss with the work below
-        resources.eval_cache.prefetch(child_key); // and the eval-cache set (probed on a TT eval miss)
+        if (!(gives_check_hint orelse false)) resources.eval_cache.prefetch(child_key); // and the eval-cache set (probed on a TT eval miss)
         ctx.repetition.push(child_key);
         // Lazy accumulator: record the move only — boards/undo-state are
         // reconstructed at materialization time from the live position.
         resources.evaluator.onMakeMove(&ctx.stack, mv, ply);
-        const score = -searchDepth(ctx, resources, pos, -beta_local, -best, ply + 1, qs_depth +| 1, null, false);
+        const score = -searchDepth(ctx, resources, pos, -beta_local, -best, ply + 1, qs_depth +| 1, gives_check_hint, false);
         ctx.repetition.pop();
         make_unmake.unmakeMove(pos, mv, &entry.state);
 
@@ -448,10 +541,10 @@ fn searchDepth(
             ctx.noteBetaCutoff(move_index);
             if (is_capture and !is_promotion) ctx.noteCaptureCutoff(move_index, capture_see_score, true);
             const value = if (comptime fail_soft.ENABLED) score else beta_local;
-            tt_store.storeLowerBound(ctx, resources.tt, pos.zobrist_key, tt_depth, value, mv, tt_store.evalToTt(raw_stand_pat), beta_local - alpha_orig > 1, ply, pos.halfmove_clock);
+            tt_store.storeLowerBound(ctx, resources.tt, pos.zobrist_key, tt_depth, value, mv, tt_store.evalToTt(raw_stand_pat), node_ttpv, ply, pos.halfmove_clock);
             return value;
         }
-        if (comptime QS_FAIL_LOW_MARGIN > 0) soft_best = @max(soft_best, score);
+        soft_best = @max(soft_best, score);
         if (score > best) {
             best = score;
             best_move = mv;
@@ -484,7 +577,6 @@ fn searchDepth(
         // MAX_MOVES list in this frame pushed the Windows x64 AVX2 frame past
         // 4 KB, which costs a ___chkstk_ms probe on every qsearch call.
         if (gate_open) legal.generateQuietChecksHinted(pos, &moves, false) else moves.clear();
-        var see_pins: ?see.Pins = null;
         // The limited gate takes the checks by piece and ends after a number
         // of them that raise nothing, unless the king is boxed in.
         const by_piece = gate == .near_or_boxed_limited and !empty_tactical;
@@ -502,10 +594,9 @@ fn searchDepth(
                 const entry = ctx.stack.entry(ply);
                 const child_key = make_unmake.makeMove(pos, mv, &entry.state);
                 resources.tt.prefetch(child_key ^ ctx.tableKey(pos.halfmove_clock));
-                resources.eval_cache.prefetch(child_key);
                 ctx.repetition.push(child_key);
                 resources.evaluator.onMakeMove(&ctx.stack, mv, ply);
-                const score = -searchDepth(ctx, resources, pos, -beta_local, -best, ply + 1, qs_depth +| 1, null, false);
+                const score = -searchDepth(ctx, resources, pos, -beta_local, -best, ply + 1, qs_depth +| 1, true, false);
                 ctx.repetition.pop();
                 make_unmake.unmakeMove(pos, mv, &entry.state);
                 if (ctx.stopped) return 0;
@@ -516,7 +607,7 @@ fn searchDepth(
                 }
                 if (score >= beta_local) {
                     const value = if (comptime fail_soft.ENABLED) score else beta_local;
-                    tt_store.storeLowerBound(ctx, resources.tt, pos.zobrist_key, tt_depth, value, mv, tt_store.evalToTt(raw_stand_pat), beta_local - alpha_orig > 1, ply, pos.halfmove_clock);
+                    tt_store.storeLowerBound(ctx, resources.tt, pos.zobrist_key, tt_depth, value, mv, tt_store.evalToTt(raw_stand_pat), node_ttpv, ply, pos.halfmove_clock);
                     return value;
                 }
                 if (comptime QS_FAIL_LOW_MARGIN > 0) soft_best = @max(soft_best, score);
@@ -547,7 +638,7 @@ fn searchDepth(
         (if (best <= alpha_orig and !in_check and stand_pat != null) failLowValue(alpha_orig, stand_pat.?, soft_best) else best)
     else
         best;
-    tt_store.storeWindowResult(ctx, resources.tt, pos.zobrist_key, tt_depth, alpha_orig, beta_local, value, best_move, tt_store.evalToTt(raw_stand_pat), beta_local - alpha_orig > 1, ply, pos.halfmove_clock);
+    tt_store.storeWindowResult(ctx, resources.tt, pos.zobrist_key, tt_depth, alpha_orig, beta_local, value, best_move, tt_store.evalToTt(raw_stand_pat), node_ttpv, ply, pos.halfmove_clock);
     return value;
 }
 
@@ -768,6 +859,25 @@ fn selectTtQuietMove(
     return candidate;
 }
 
+/// Continuation-correction keys at `qs_depth == 0`, where `ctx.stack` holds
+/// `negamax`/`tryProbCut`'s live predecessor moves (`ply` and `ply - 1`).
+/// Deeper quiescence plies (`qs_depth >= 1`) do not maintain `prev_move` on
+/// the stack, so callers must gate on `qs_depth == 0`.
+inline fn horizonCorrCont(ctx: *context_mod.SearchContext, ply: usize) history_mod.CorrCont {
+    var out = history_mod.CorrCont{};
+    const e1 = ctx.stack.entry(ply);
+    if (e1.prev_move) |pm| {
+        if (e1.prev_cont_piece) |pc| out.k1 = history_mod.contCurKey(pc, pm.to);
+    }
+    if (ply >= 1) {
+        const e2 = ctx.stack.entry(ply - 1);
+        if (e2.prev_move) |pm| {
+            if (e2.prev_cont_piece) |pc| out.k2 = history_mod.contCurKey(pc, pm.to);
+        }
+    }
+    return out;
+}
+
 fn shouldDeltaPruneNode(
     pos: *const position.Position,
     stand_pat: ?types.Score,
@@ -777,13 +887,16 @@ fn shouldDeltaPruneNode(
 ) bool {
     if (in_check) return false;
     const static_eval = stand_pat orelse return false;
-    if (score_mod.isMateLike(alpha)) return false;
+    if (score_mod.isDecisive(alpha)) return false;
     if (phase.phase256(pos) >= LATE_ENDGAME_PHASE_256) return false;
 
-    var big_delta: types.Score = piece_values.value(.queen) + DELTA_MARGIN;
+    const gains = qs_rules.gains();
+    const queen_gain = gains[qs_rules.victimClass(.queen)];
+    const pawn_gain = gains[qs_rules.victimClass(.pawn)];
+    var big_delta: types.Score = queen_gain + DELTA_MARGIN;
     for (moves.slice()) |mv| {
         if (@intFromEnum(mv.flag) >= @intFromEnum(move_mod.MoveFlag.promo_knight)) {
-            big_delta += piece_values.value(.queen) - piece_values.value(.pawn);
+            big_delta += @max(@as(types.Score, 0), queen_gain - pawn_gain);
             break;
         }
     }
@@ -1161,7 +1274,20 @@ test "qsearch delta pruning triggers in obviously hopeless middlegame nodes" {
     var moves = move_mod.MoveList.init();
     legal.generate(&pos, &moves);
 
-    try @import("std").testing.expect(shouldDeltaPruneNode(&pos, 0, 1500, false, &moves));
+    // Big delta uses evaluation gain units (qs_gain_queen 2200 + DELTA_MARGIN 320 = 2520):
+    // a gap of 2400 can still be closed by a hanging queen capture, 2521 cannot.
+    try std.testing.expect(!shouldDeltaPruneNode(&pos, 0, 2400, false, &moves));
+    try std.testing.expect(!shouldDeltaPruneNode(&pos, 0, 2520, false, &moves));
+    try std.testing.expect(shouldDeltaPruneNode(&pos, 0, 2521, false, &moves));
+    // Decisive (TB or mate) alphas are never delta-pruned in evaluation units.
+    try std.testing.expect(!shouldDeltaPruneNode(&pos, 0, score_mod.TB_WIN_SCORE, false, &moves));
+
+    // A legal promotion extends big_delta by qs_gain_queen - qs_gain_pawn (2200 - 450 = 1750 -> 4270).
+    const promo_pos = try fen.parse("r3k2r/pP3ppp/2n5/3p4/4Q3/8/PPPP1PPP/R3K2R w KQkq - 0 1");
+    var promo_moves = move_mod.MoveList.init();
+    legal.generate(&promo_pos, &promo_moves);
+    try std.testing.expect(!shouldDeltaPruneNode(&promo_pos, 0, 4270, false, &promo_moves));
+    try std.testing.expect(shouldDeltaPruneNode(&promo_pos, 0, 4271, false, &promo_moves));
 }
 
 test "qsearch TT quiet selector accepts one legal lower-bound quiet only when armed" {
@@ -1184,7 +1310,7 @@ test "qsearch delta pruning stays off in late endgames" {
     var moves = move_mod.MoveList.init();
     legal.generate(&pos, &moves);
 
-    try @import("std").testing.expect(!shouldDeltaPruneNode(&pos, 0, 1500, false, &moves));
+    try std.testing.expect(!shouldDeltaPruneNode(&pos, 0, 2000, false, &moves));
 }
 
 test "qsearch scores a stalemate as a draw, not statically" {
@@ -1219,8 +1345,8 @@ test "qsearch scores a stalemate as a draw, not statically" {
         .{ .fen = "7k/5K1n/8/7Q/8/8/8/8 b - - 0 1", .draw = true },
         // The same with the knight free to move: a live position.
         .{ .fen = "7k/5K2/7n/8/3Q4/8/8/8 b - - 0 1", .draw = false },
-        // A bishop pinned on the long diagonal, the king boxed in.
-        .{ .fen = "k7/1b6/1K6/3B4/8/8/8/8 b - - 0 1", .draw = true },
+        // A bishop pinned along the 8th rank, the king boxed in by its own pawn and Pa6.
+        .{ .fen = "kb5R/p7/P7/1K6/8/8/8/8 b - - 0 1", .draw = true },
     };
     for (cases) |case| {
         var test_basin_config = if (build_options.tuning) basin.Config.init(.{}) else {};
@@ -1244,6 +1370,7 @@ test "qsearch scores a stalemate as a draw, not statically" {
         // The stalemate test agrees with the legal generator.
         var all = move_mod.MoveList.init();
         legal.generate(&pos, &all);
+        if (case.draw) try std.testing.expectEqual(@as(usize, 0), all.count);
         var scratch = move_mod.MoveList.init();
         if (!legal.isInCheck(&pos, pos.side_to_move)) {
             try std.testing.expectEqual(all.count == 0, isStalemate(&pos, &scratch));
@@ -1560,6 +1687,53 @@ test "quiescence does not stand pat on the static value one ply before the fifty
     }
 }
 
+test "a delta-pruned node one ply before the fifty-move draw keeps its draw stand-pat" {
+    const fen = @import("../core/fen.zig");
+    const history = @import("history.zig");
+    const tt = @import("tt.zig");
+
+    var evaluator = try @import("../eval/backend.zig").EngineState.init(std.testing.allocator, .{});
+    defer evaluator.deinit();
+    var table = try tt.TranspositionTable.init(std.testing.allocator, 1);
+    defer table.deinit();
+    var ecache = try eval_cache_mod.EvalCache.init(std.testing.allocator, eval_cache_mod.MIN_CACHE_KB);
+    defer ecache.deinit();
+    // White, five queens and two rooks down at clock 99 (static value about
+    // -3550 at the default NNUE scale): every rook or king move draws, so
+    // the stand-pat is the draw score; Rxa7 is a capture, and the static
+    // value is so far below alpha that the delta rule ends the node (asserted
+    // below on the node's own capture list). It returned alpha (review P1);
+    // it returns the draw.
+    var test_basin_config = if (build_options.tuning) basin.Config.init(.{}) else {};
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var context = context_mod.SearchContext{
+        .repetition = .{},
+        .control = @import("time.zig").Controller.init(&stop_flag, .{}),
+        .basin_config = if (build_options.tuning) &test_basin_config else {},
+    };
+    var history_table = history.HistoryTable{};
+    var pos = try fen.parse("1q3rk1/p1q2r2/1q6/2q2q2/8/8/8/R6K w - - 99 1");
+    context.repetition.push(pos.zobrist_key);
+    evaluator.prepareRoot(&context.stack, &pos, &context.finny, &context.ft);
+    const static_value = evaluator.evaluate(&context.stack, 0, &pos, &context.finny, &context.ft);
+    const alpha: types.Score = -20;
+    const beta: types.Score = 20;
+    // The rule fires on this node's static value (no correction history, no
+    // clock pressure: the static value is the raw eval) at this alpha.
+    var tactical = move_mod.MoveList.init();
+    legal.generateCapturesAndPromotionsHinted(&pos, &tactical, false);
+    try std.testing.expect(tactical.count > 0);
+    std.testing.expect(shouldDeltaPruneNode(&pos, static_value, alpha, false, &tactical)) catch |err| {
+        std.debug.print("delta rule does not fire: static value {d}\n", .{static_value});
+        return err;
+    };
+    const score = search(&context, .{ .tt = &table, .eval_cache = &ecache, .history = &history_table, .evaluator = &evaluator }, &pos, alpha, beta, 0, null);
+    std.testing.expect(score > alpha and basin.isDrawAtDefault(score)) catch |err| {
+        std.debug.print("not the draw: score {d} (static value {d})\n", .{ score, static_value });
+        return err;
+    };
+}
+
 test "a bound searched under the clock pressure is read only in its own context" {
     @import("startup.zig").ensure();
     const fen = @import("../core/fen.zig");
@@ -1670,4 +1844,187 @@ test "a bound searched under the clock pressure is read only in its own context"
     const clock_fresh = Run.search_in(&evaluator, &table, &ecache, &pos, .white, true, beta);
     try std.testing.expectEqual(clock_fresh, clock_warm);
     try std.testing.expect(clock_fresh < beta);
+}
+
+test "off-PV qsearch preserves prior TT was_pv flag on overwrite" {
+    @import("startup.zig").ensure();
+    const fen = @import("../core/fen.zig");
+    const history = @import("history.zig");
+
+    var evaluator = try @import("../eval/backend.zig").EngineState.init(std.testing.allocator, .{});
+    defer evaluator.deinit();
+    var table = try tt_mod.TranspositionTable.init(std.testing.allocator, 1);
+    defer table.deinit();
+    var ecache = try eval_cache_mod.EvalCache.init(std.testing.allocator, eval_cache_mod.MIN_CACHE_KB);
+    defer ecache.deinit();
+    var history_table = history.HistoryTable{};
+
+    var test_basin_config = if (build_options.tuning) basin.Config.init(.{}) else {};
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var context = context_mod.SearchContext{
+        .repetition = .{},
+        .control = @import("time.zig").Controller.init(&stop_flag, .{}),
+        .basin_config = if (build_options.tuning) &test_basin_config else {},
+    };
+    var pos = try fen.parse("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1");
+    context.repetition.push(pos.zobrist_key);
+    evaluator.prepareRoot(&context.stack, &pos, &context.finny, &context.ft);
+
+    // Seed a shallower PV entry so ply-0 qsearch probes it without cutting off
+    // and overwrites it from an off-PV null window.
+    tt_store.storeWindowResult(&context, &table, pos.zobrist_key, tt_mod.QS_LATER_PLY_DEPTH, -500, 500, 100, null, tt_mod.STATIC_EVAL_NONE, true, 0, pos.halfmove_clock);
+    _ = search(&context, .{ .tt = &table, .eval_cache = &ecache, .history = &history_table, .evaluator = &evaluator }, &pos, -5000, -4999, 0, null);
+    const updated = table.lookup(pos.zobrist_key).?;
+    try std.testing.expectEqual(@as(i16, tt_mod.QS_FIRST_PLY_DEPTH + tt_mod.STORED_DEPTH_OFFSET), updated.depth);
+    try std.testing.expectEqual(basin.ENABLED, updated.was_pv);
+}
+
+test "horizon qsearch applies continuation correction at qs_depth==0 only" {
+    const fen = @import("../core/fen.zig");
+
+    if (comptime !corr_qsearch or !build_options.correction_history) return;
+
+    var evaluator = try @import("../eval/backend.zig").EngineState.init(std.testing.allocator, .{});
+    defer evaluator.deinit();
+    var table = try tt_mod.TranspositionTable.init(std.testing.allocator, 1);
+    defer table.deinit();
+    var ecache = try eval_cache_mod.EvalCache.init(std.testing.allocator, eval_cache_mod.MIN_CACHE_KB);
+    defer ecache.deinit();
+    var history_table = history_mod.HistoryTable{};
+    try history_table.initCorrection(std.testing.allocator);
+    defer history_table.deinitCorrection(std.testing.allocator);
+
+    var pos = try fen.parse("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1");
+    var test_basin_config = if (build_options.tuning) basin.Config.init(.{}) else {};
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var context = context_mod.SearchContext{
+        .repetition = .{},
+        .control = @import("time.zig").Controller.init(&stop_flag, .{}),
+        .basin_config = if (build_options.tuning) &test_basin_config else {},
+    };
+    context.repetition.push(pos.zobrist_key);
+    evaluator.prepareRoot(&context.stack, &pos, &context.finny, &context.ft);
+    const raw = evaluator.evaluate(&context.stack, 0, &pos, &context.finny, &context.ft);
+    ecache.store(pos.zobrist_key, @intCast(raw));
+
+    const prev2 = move_mod.Move.init(.e2, .e3, .quiet);
+    const prev1 = move_mod.Move.init(.e8, .f8, .quiet);
+    const cont = history_mod.CorrCont{
+        .k1 = history_mod.contCurKey(.king, .f8),
+        .k2 = history_mod.contCurKey(.pawn, .e3),
+    };
+    // Teach a large positive residual on this continuation pair while teaching
+    // a contrasting negative residual without continuation, so cont1/cont2/pair
+    // carry a strong positive deviation over structure-only correction.
+    for (0..25) |_| {
+        history_table.updateCorrection(&pos, cont, 220, 16, &basin.defaults);
+        history_table.updateCorrection(&pos, .{}, -220, 16, &basin.defaults);
+    }
+
+    // Populate live stack predecessors at ply 0 & 1 and run qs_depth == 0.
+    context.stack.entry(0).prev_move = prev2;
+    context.stack.entry(0).prev_cont_piece = .pawn;
+    context.stack.entry(1).prev_move = prev1;
+    context.stack.entry(1).prev_cont_piece = .king;
+    const with_cont = search(&context, .{ .tt = &table, .eval_cache = &ecache, .history = &history_table, .evaluator = &evaluator }, &pos, -INF, INF, 1, false);
+
+    // Deeper qsearch (qs_depth == 1) ignores stack predecessors even when set.
+    table.clear();
+    const deep_qs = searchDepth(&context, .{ .tt = &table, .eval_cache = &ecache, .history = &history_table, .evaluator = &evaluator }, &pos, -INF, INF, 1, 1, false, false);
+
+    // Clearing stack predecessors matches structure-only correction at qs_depth == 0.
+    table.clear();
+    context.stack.entry(0).prev_move = null;
+    context.stack.entry(0).prev_cont_piece = null;
+    context.stack.entry(1).prev_move = null;
+    context.stack.entry(1).prev_cont_piece = null;
+    const without_cont = search(&context, .{ .tt = &table, .eval_cache = &ecache, .history = &history_table, .evaluator = &evaluator }, &pos, -INF, INF, 1, false);
+
+    try std.testing.expect(with_cont > without_cont);
+    try std.testing.expectEqual(without_cont, deep_qs);
+}
+
+/// Test helper: one quiescence entry at `ply` on fresh tables, with the
+/// horizon table job `frontier`.
+fn frontierScoreForTest(fen_text: []const u8, frontier: ?*const syzygy.Job, in_check_hint: ?bool, from_horizon: bool, ply: usize) !types.Score {
+    @import("startup.zig").ensure();
+    const fen = @import("../core/fen.zig");
+    var evaluator = try @import("../eval/backend.zig").EngineState.init(std.testing.allocator, .{});
+    defer evaluator.deinit();
+    var table = try tt_mod.TranspositionTable.init(std.testing.allocator, 1);
+    defer table.deinit();
+    var ecache = try eval_cache_mod.EvalCache.init(std.testing.allocator, eval_cache_mod.MIN_CACHE_KB);
+    defer ecache.deinit();
+    var history_table = history_mod.HistoryTable{};
+    var test_basin_config = if (build_options.tuning) basin.Config.init(.{}) else {};
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var context = context_mod.SearchContext{
+        .repetition = .{},
+        .control = @import("time.zig").Controller.init(&stop_flag, .{}),
+        .basin_config = if (build_options.tuning) &test_basin_config else {},
+    };
+    context.tb_frontier = frontier;
+    var pos = try fen.parse(fen_text);
+    context.repetition.push(pos.zobrist_key);
+    evaluator.prepareRoot(&context.stack, &pos, &context.finny, &context.ft);
+    const resources = .{ .tt = &table, .eval_cache = &ecache, .history = &history_table, .evaluator = &evaluator };
+    return if (from_horizon)
+        searchFromHorizon(&context, resources, &pos, -INF, INF, ply, in_check_hint)
+    else
+        search(&context, resources, &pos, -INF, INF, ply, in_check_hint);
+}
+
+test "the horizon probe: a job whose tables are missing leaves quiescence as it was" {
+    // A job that claims five-man tables but holds no snapshot: every probe
+    // fails and the node is searched as without a job.
+    const missing = syzygy.Job{ .lease = .{ .largest = 5 } };
+    for ([_][]const u8{
+        "8/8/8/4k3/8/8/3QK3/8 w - - 0 1",
+        "8/8/8/4k3/8/8/3NK3/8 b - - 0 1",
+        "8/2p5/8/4k3/8/8/3RK3/8 w - - 0 1",
+    }) |text| {
+        const plain = try frontierScoreForTest(text, null, false, true, 0);
+        try std.testing.expectEqual(plain, try frontierScoreForTest(text, &missing, false, true, 0));
+        try std.testing.expect(!score_mod.isDecisive(plain));
+    }
+}
+
+test "the horizon probe answers win, draw and loss only at the horizon, out of check, at clock 0" {
+    const a = std.testing.allocator;
+    const path = std.process.getEnvVarOwned(a, "ZQ_TB_PATH") catch return error.SkipZigTest;
+    defer a.free(path);
+    if (!syzygy.init(path)) return error.SkipZigTest;
+    defer syzygy.disable();
+    var job = syzygy.beginJob();
+    defer job.deinit();
+    if (job.lease.largest < 3) return error.SkipZigTest;
+    const ply: usize = 0;
+    const Case = struct { fen: []const u8, wdl: syzygy.Wdl };
+    for ([_]Case{
+        // KQ v K, the queen's side to move: a win.
+        .{ .fen = "8/8/8/4k3/8/8/3QK3/8 w - - 0 1", .wdl = .win },
+        // KN v K: a draw.
+        .{ .fen = "8/8/8/4k3/8/8/3NK3/8 b - - 0 1", .wdl = .draw },
+        // K v KQ, the bare king to move (not in check): a loss.
+        .{ .fen = "8/8/8/4q3/3k4/8/8/7K w - - 0 1", .wdl = .loss },
+    }) |case| {
+        const probed = try frontierScoreForTest(case.fen, &job, false, true, ply);
+        try std.testing.expectEqual(syzygy.wdlScore(case.wdl, ply), probed);
+        // No job, an unknown or set check flag, a later quiescence ply (not
+        // from the horizon), or a clock above 0: the search's own value.
+        const plain = try frontierScoreForTest(case.fen, null, false, true, ply);
+        try std.testing.expectEqual(plain, try frontierScoreForTest(case.fen, &job, null, true, ply));
+        try std.testing.expectEqual(plain, try frontierScoreForTest(case.fen, &job, false, false, ply));
+        try std.testing.expect(!score_mod.isTablebaseDecisive(plain));
+        var clocked_buffer: [96]u8 = undefined;
+        const clocked = try std.fmt.bufPrint(&clocked_buffer, "{s}", .{case.fen});
+        clocked[clocked.len - 3] = '1'; // "... 0 1" -> "... 1 1"
+        try std.testing.expectEqual(try frontierScoreForTest(clocked, null, false, true, ply), try frontierScoreForTest(clocked, &job, false, true, ply));
+    }
+    // A checkmated horizon node (its parent's check flag set) is a mate, not
+    // a table loss, at any ply.
+    for ([_]usize{ 0, 3 }) |mate_ply| {
+        const mated = try frontierScoreForTest("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1", &job, true, true, mate_ply);
+        try std.testing.expectEqual(-MATE_SCORE + @as(types.Score, @intCast(mate_ply)), mated);
+    }
 }

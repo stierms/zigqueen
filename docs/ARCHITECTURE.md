@@ -10,10 +10,9 @@ and a PVS search with iterative deepening on 1 to 32 threads (Lazy SMP).
 src/
   main.zig        UCI loop and diagnostic subcommands (bench, perft, stability, ...)
   core/           bitboards, squares, pieces, moves, Position/StateInfo, FEN, zobrist
-  movegen/        magic attack tables, move generation with legality at the source,
-                  make/unmake, perft
+  movegen/        magic attack tables, legal move generation, make/unmake, perft
   eval/           NNUE inference (nnue768.zig), threat features (fullthreats.zig),
-                  pawn pairs (pawnpairs.zig), embedded network
+                  pawn pairs (pawnpairs.zig), shared weights, embedded network
   search/         engine and search context, TT, eval cache, negamax and root,
                   quiescence, pruning and reductions, ordering, histories,
                   correction history, SEE, repetition, fifty-move rule, Syzygy
@@ -21,168 +20,130 @@ src/
   tb/             Syzygy WDL/DTZ prober, written from docs/SYZYGY_FORMAT.md
   uci/            protocol, options, search workers
   tools/          offline diagnostics and data tools
-  util/           huge-page allocation, shared read-only blobs
+  util/           huge-page allocation, Linux 2 MiB .text remapping, shared blobs
   tb_oracle.zig   test tool: checks src/tb against Fathom
 deps/fathom/      Fathom (C, MIT), linked only into the test tool
 ```
 
 Structural rules:
 
-- No global mutable search state. Long-lived state (options, TT, histories,
-  network) lives in `Engine`; per-search state (counters, stop control, stack,
-  PV, repetition history) in `SearchContext`.
-- `Position` holds placement, occupancies, mailbox, side, castling, en
-  passant, clocks and hash; `StateInfo` holds the reversible per-ply data.
+- No global mutable search state. Shared long-lived state (options, TT,
+  network) lives in `Engine`; per-thread search state (stack, accumulators,
+  histories, caches, PV) lives in `SearchContext`.
 - No heap allocation in search, move generation, make/unmake or evaluation:
-  move lists, the search stack and the history tables are fixed-size arrays.
+  all hot structures are fixed-capacity arrays.
 
 ## NNUE evaluation
 
 ![Network dataflow](diagrams/net-architecture-annotated.svg)
 
-The diagram predates the 16 king buckets and the pawn-pair block.
+The embedded network is `ZQBC` (140.7 MB in `src/eval/default_net.zqb`);
+`EvalFile` loads external `ZQBC`, `ZQBA` or `ZQB9` networks. Layout and
+training details are in [NETWORK.md](NETWORK.md).
 
-The network format is `ZQBA`; the 88.7 MB network is embedded
-(`src/eval/default_net.zqb`), and `EvalFile` loads another. Layout and
-training are in [NETWORK.md](NETWORK.md).
-
-- **Inputs.** HalfKA with 16 king buckets per perspective, mirrored so the
-  own king stands on files a–d (black's frame rank-flipped); 60,144 threat
-  features (attacker, its square, victim, its square, for attacks under the
-  current occupancy); 1,488 pawn-pair features.
-- **Accumulator.** One 1024-wide half per perspective: i16 HalfKA rows plus
-  i8 threat and pawn-pair rows, which depend on the mirror but not on the
-  king bucket.
-- **Readout.** Eight material buckets, each clipped-ReLU with pairwise
-  multiply, `1024 → 16` (i8, VNNI or dot-product), squared clipped-ReLU,
-  `16 → 32 → 1`, plus a PSQT head. `NNUE Scale Percent` (default 44) scales
-  the output.
-- **SIMD.** Portable `@Vector` code lowers to AVX-512, AVX2 or NEON, with a
-  scalar fallback. The integer arithmetic is exact, so every target computes
-  the same evaluation. The AVX-512 build runs the accumulator and activation
-  kernels 512 bits wide.
+- **Inputs.** Mirrored HalfKA with 32 king buckets (every half-board king
+  square has its own bucket), 60,144 full threat features (attacker → victim
+  under current occupancy), and 1,488 pawn-pair features (1,278 live).
+- **Split-width accumulator.** 1536 `i16` lanes per perspective: Block A
+  (`1024`) accumulates HalfKA, pawn pairs and threats; Block B (`512`)
+  accumulates HalfKA and pawn pairs only, avoiding threat work on the extra
+  width.
+- **Readout.** Rounded pairwise activation `((a × b) + 128) >> 8` feeds eight
+  material-bucketed `PosSkip` heads (`1536 → 16 → 32 → 1` with dual `[c1, c1²]`
+  activation and an `L1 → L3` linear skip) plus a hybrid PSQT head (8 buckets
+  for HalfKA and pawn pairs, 1 shared bucket for threats). Default
+  `NNUE Scale Percent` is 41.
+- **Bit-exact SIMD.** Portable `@Vector` kernels lower to AVX-512, AVX-VNNI,
+  AVX2 or NEON with a scalar fallback. Every target computes identical
+  evaluations.
 
 Incremental updates:
 
-- **One pass per move.** A move's HalfKA rows and its threat and pawn-pair
-  rows are applied to the parent's half in one pass per perspective.
-- **Threat deltas.** A move changes threat features far from its squares
-  (discovered attacks). The added and removed features are found per changed
-  square: pawns and knights only change their feature on that square;
-  sliders are read in ray space, the board held as eight rays per square in
-  vector registers, so the first blocker per ray and its attackers come from
-  byte arithmetic. Pawn-pair rows change only when a pawn set changes.
-- **Lazy materialization.** Updates are deferred until a node evaluates;
-  nodes that cut off before a static eval skip them.
-- **King moves.** A king move that changes the bucket syncs from a per-bucket
-  refresh cache (diffed by mailbox); a move across the d/e files rebuilds the
-  mirrored threat half from a flip cache.
+- **Fused row edits.** A move applies HalfKA, pawn-pair and threat deltas in
+  fused passes; Block B skips threat updates completely.
+- **Ray-space threat deltas.** Sliders are tracked in ray space so discovered
+  attacks around changed squares are found by vector byte arithmetic.
+- **Lazy materialization and refresh caches.** Accumulator updates defer until
+  a node actually evaluates; king-bucket crossings sync from a 64-slot finny
+  cache, and horizontal mirror flips use a threat flip cache.
+- **Compact memory layout.** At load, `i16` HalfKA weights are compacted
+  bit-exactly into `i8` plus an inline 64-byte outlier tail (~100 MB live
+  weight RAM), and AVX2 builds permute column pairs to reduce 16-bit
+  saturation residuals.
 
 ## Search
 
 ![Search pipeline](diagrams/search-pipeline.png)
 
-Iterative deepening with aspiration windows around a PVS/negamax core; once
-the window delta reaches its cap, the failing side opens fully.
+Iterative deepening with aspiration windows around a PVS/negamax core.
 
-- **Threads.** Every thread searches the same root with its own iterative
-  deepening and shares only the transposition table; histories, eval cache
-  and accumulators are private. Thread 0 owns the clock, the root
-  tablebase decision, UCI output and the final move. Helpers are created on a
-  `Threads` change and park between searches.
-- **Transposition table.** 64-byte clusters of five 12-byte entries (a
-  32-bit tag and a 64-bit word: move, score, raw static eval, depth, bound,
-  PV flag, generation), depth-preferred with generations, prefetched at make
-  time. `Hash` is the memory of the table and the eval caches together and
-  is never exceeded. With more than one thread a writer claims the cluster
-  through its sequence word with one compare-and-swap or skips the store,
-  and a reader that sees a concurrent write treats it as a miss. At a PV
-  node an entry only orders moves unless its score is decided; mate scores
-  are kept and bound the search.
-- **Eval cache.** Raw static evals of positions the TT evicted: 8-way sets of
-  8-byte entries in one 64-byte line; a quarter of `Hash`, at most 64 MB,
-  divided among the threads.
-- **Pruning and reductions.** Late-move reductions and the pruning families
-  (null move with verification, reverse futility, futility, late-move,
-  history and SEE pruning) share one fractional depth-dose scheme
-  ([PROVENANCE.md](PROVENANCE.md) §1); probcut and razoring sit beside it.
-  Where the table holds a searched score that contradicts the static eval,
-  these rules read the searched score. A reduced move that beats alpha is
-  verified at the full depth at PV and expected all nodes, one ply short at
-  expected cut nodes. Post-PV root moves are scouted at reduced depth.
-- **Fail-soft cutoffs.** Reverse futility and the quiescence stand-pat return
-  a value between beta and the static eval; null move returns its score.
-- **Correction history.** Tables for pawn structure, each side's non-pawn
-  pieces, minor pieces, major pieces and the last two moves learn how far
-  the static eval misses. The corrected eval drives pruning, extensions and
-  `improving`; the size of the correction widens the futility margins and
-  shrinks reductions. The TT and eval cache keep the raw eval.
-- **Extensions.** Singular from depth 6: the table move is extended where
-  no other move comes near it and searched shallower where others do, and
-  the node is cut when the others already beat beta (multi-cut). Checks at
-  shallow depth, deeper only when the static eval is at or below alpha.
-- **Move ordering.** TT move, captures by SEE, then quiets by one score:
-  quiet history (four tables by attacked from/to squares), continuation
-  history, and bonuses for killers and the countermove, which is also kept
-  after captures. The root orders its moves by the nodes each one took in
-  the previous iteration.
-- **SEE.** A king captures only onto a square no longer attacked; a piece
-  pinned to its own king does not capture off the pin line; promotions count.
-- **Quiescence.** Captures and promotions, plus SEE-gated quiet checks at the
-  first ply.
-- **Draws.** A draw found in the search scores +1 or −1 centipawn by the
-  node counter; a draw that can be claimed at the root and a tablebase draw
-  are exactly 0. A node at halfmove clock 100 is a draw unless the side to
-  move is mated; from clock 90 on there are no TT cutoffs and no reverse
-  futility cut.
-- **Progress.** Once the engine's own search has ended at +3.00 or more in
-  a game, the part of the score above that is damped as the halfmove clock
-  rises, so the search prefers lines that make progress; off again under
-  +2.00.
+- **Threads (Lazy SMP).** Workers run independent iterative deepening sharing
+  only the transposition table; histories, eval cache and accumulators are
+  private per thread. Thread 0 owns the clock, root tablebase ranking and UCI
+  output.
+- **Transposition table.** 64-byte clusters of five 12-byte entries,
+  depth-preferred with generations, prefetched at make time. Multi-threaded
+  access uses lock-free sequence words (concurrent reads treat in-flight writes
+  as misses). `Hash` bounds TT plus eval caches together.
+- **Eval cache.** Per-thread 8-way cache of raw static evals evicted from the
+  TT (up to a quarter of `Hash`, capped at 64 MB).
+- **Pruning and reductions.** Fractional-depth LMR, eval-aware dynamic
+  null-move pruning with verification, probcut, reverse futility, razoring,
+  futility, late-move, history and SEE pruning. Where a shallow TT score
+  contradicts the static eval, pruning reads the TT score. Heavily reduced
+  shallow quiets can trigger an exact-bound revisit verification.
+- **Correction history.** Tables for pawn structure, non-pawn pieces (per
+  side), minor pieces, major pieces and continuation moves learn static-eval
+  errors and adjust static eval in both main search and quiescence stand-pat.
+  The correction magnitude also modulates pruning margins and LMR.
+- **Extensions.** Singular extensions from depth 6 (+1/+2 ply, negative
+  extension and multi-cut) plus check extensions.
+- **Move ordering.** TT move, captures ordered by incremental pin-aware SEE,
+  then quiets scored from a balanced 5-table blend (threat-conditioned main
+  history, 512-bucket pawn-structure history, 1/2/4-ply continuation
+  histories) plus countermove and killers. Root moves are ordered by prior
+  iteration node counts.
+- **Quiescence.** Captures, promotions, safe check evasions, SEE/delta
+  pruning, corrected stand-pat, and first-ply quiet checks.
+- **Draws and winning progress.** Search draws score ±1 cp by node parity
+  (claimable and tablebase draws score 0). Once the engine reaches +3.00 in a
+  game, scores above +3.00 damp as the fifty-move clock climbs so it prefers
+  progress.
 
 ## Tablebases
 
-`src/tb` probes WDL tables in the search and DTZ tables at the root. Tables
-are memory-mapped, with positioned reads as the fallback when mapping fails
-or a finite address-space limit is reached. Probes take no lock: each search
-holds a lease on an immutable table snapshot, and a `SyzygyPath` change swaps
-in a new one. At a covered root, a DTZ probe of every legal move restricts
-the search to the moves that keep the best result (respecting
-`go searchmoves`); only a proven outcome replaces searched scores, the game's
-repetitions count, and a win the fifty-move rule may turn into a draw ranks
-below certain wins. Tablebase scores in the TT are relative to the node.
+`src/tb` is zigqueen's own Syzygy 3–6 piece prober: DTZ at the root, WDL in
+main search and at the quiescence horizon (when the root is outside tablebase
+coverage). Tables are memory-mapped with positioned-read fallback and accessed
+lock-free via immutable snapshots.
 
 ## Time management
 
-The root is anytime: an interrupted iteration's best move counts once it is
-proven against the previous one. Base time comes from the increment and the
-clock above a reserve of about ten increments (cyclic controls use the moves
-to go and plan for one move more than the control requires). A stop rule checked at root-move boundaries and node polls reacts to
-fail-lows, best-move changes and score drops; extra time comes from the
-reserve, up to a burst cap. `Move Overhead`, a cap at the remaining clock and
-low-clock limits stay in force. `go movetime` has one deadline, the movetime
-less `Move Overhead`.
+An anytime root tracks soft and hard bounds from an increment-blended horizon
+and reserve, spending excess standing clock in the late middlegame while
+protecting `Move Overhead` and low-clock floors. Continuous stop checks react
+to fail-lows, best-move changes and score drops. `go movetime` targets
+movetime minus `Move Overhead`.
 
 ## Performance
 
-- **Huge pages** for the TT, eval cache, histories, network
-  weights and search context: `MAP_HUGETLB`, then THP via `madvise` on Linux;
-  `MEM_LARGE_PAGES` on Windows when "Lock pages in memory" is granted.
-- **Prefetching** of the child's TT cluster at make time.
-- **Cache-line layouts** for TT clusters, eval-cache sets, accumulators and
-  weights; the hottest functions are 64-byte aligned.
-- **PGO.** The x86-64 release binaries are relinked from Zig's LTO bitcode
-  with LLVM's context-sensitive PGO and a committed profile per variant
-  (`scripts/pgo-build.sh`).
-- **Exact output.** Performance changes must keep fixed-depth node counts
-  and PVs identical at one thread, where the search is deterministic.
+- **Huge pages.** Automatic 2 MiB huge pages for TT, caches, histories,
+  weights and search context on Linux (`MAP_HUGETLB` / THP) and Windows
+  (`MEM_LARGE_PAGES` when permitted), plus startup remapping of 2 MiB-aligned
+  `.text` onto anonymous THP on Linux x86-64 (`util/huge_text.zig`).
+- **Cache-friendly hot paths.** Single-pass in-check evasion generation,
+  incremental SEE, prefetching for TT, HalfKA/finny rows and history planes,
+  and 64-byte aligned hot structures and functions.
+- **PGO.** x86-64 release builds relink Zig's LTO bitcode with LLVM
+  context-sensitive PGO (`scripts/pgo-build.sh`), including dual AVX-VNNI +
+  AVX2 coverage for the `avx2` variants.
+- **Exact output.** Performance work must keep single-thread fixed-depth node
+  counts and PVs bit-identical.
 
 ## Validation
 
-- `zig build test`: perft, make/unmake and hash restoration, incremental
-  against full-refresh accumulators, TT and eval-cache invariants, tablebase
-  probing, UCI parsing.
-- `zigqueen stability 5`: fixed-depth repeatability; `zigqueen bench`: a
-  fixed-node signature.
-- Strength changes: self-play SPRT and external gauntlets
+- `zig build test`: perft, make/unmake, incremental vs full-refresh NNUE,
+  TT/cache invariants, Syzygy oracle checks, UCI parsing.
+- `zigqueen stability 5` and `zigqueen bench`: fixed-depth determinism.
+- Match testing: self-play SPRT and anchored external gauntlets
   ([TUNING.md](TUNING.md), [QUALITY_GATES.md](QUALITY_GATES.md)).

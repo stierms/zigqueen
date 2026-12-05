@@ -151,6 +151,67 @@ pub const TmConfig = struct {
     /// ZQ_TM_V2_RES: reserve target in percent of the increment (1000 = 10
     /// increments; the 6.4.0 T1 games end with a median 28).
     v2_reserve_inc_pct: u32 = 1000,
+    /// ZQ_TM_V2_BLEND: with an increment and no movestogo, plan with a
+    /// horizon and reserve that follow the increment (`v2HorizonInc`,
+    /// `v2ReserveIncPct`): 24 moves and 1000 % up to 100 ms, 18 moves and
+    /// 500 % from 400 ms on, linear in between. Struct default off (the
+    /// planner tests keep their configurations); the engine process turns it
+    /// on, and ZQ_TM_V2_BLEND=0 keeps the fixed values. An explicit
+    /// ZQ_TM_V2_H keeps the horizon fixed and an explicit ZQ_TM_V2_RES the
+    /// reserve, each on its own (`applyV2IncBlend`).
+    v2_blend_horizon: bool = false,
+    v2_blend_reserve: bool = false,
+    /// ZQ_TM_V2_PH: with an increment and no movestogo, plan the upper part
+    /// of the bank (the clock above the reserve) with a horizon that follows
+    /// the full-move number (`v2HorizonAt`, `v2BankShare`): this increment's
+    /// horizon (`v2HorizonInc`) up to move `v2_phase_from_move`, the late
+    /// horizon from move `v2_phase_to_move` on, linear between as an exact
+    /// fraction. The first `v2_phase_keep_pct` percent of the increment of
+    /// the bank are always planned with the increment's horizon.
+    /// Motive (c3750 gauntlet of 454cbf316, 3,256 games at 86.349+0.72): with
+    /// the fixed horizon of 18 we end the game with a median 20.6 s on the
+    /// clock (the 22-engine field: 7.5 s), because the stable classes stop at
+    /// half the target and the clock settles where that half equals the
+    /// increment, at reserve + horizon * increment; at moves 25-55 we spend
+    /// 17-25 % less a move than Stockfish 19 and Triumviratus 8.0. The shape
+    /// spends that standing clock in the late middlegame. Up to move 20, and
+    /// at any move while the bank is no larger than the kept part, the plan
+    /// is the fixed horizon's, bit for bit: a clock that is already short is
+    /// never planned shorter. (A shape over the whole bank, 18 to 8, doubled
+    /// the moves played under 6 s in a replay of the gauntlet's contested
+    /// games, 12.5 a game against 6.1, and in a first true-clock run sat at
+    /// 3-5 s from move 45 on; over the bank above 12 increments, 18 to 5, the
+    /// replay gives 7.2 with five sixths of the time moved to moves 20-49.)
+    /// Struct default off (the planner tests keep their configurations); the
+    /// engine process turns it on (`applyV2Phase`): the late horizon then
+    /// goes from this increment's horizon at 100 ms or less (no shape: 8+0.08
+    /// and 10+0.10 plans are unchanged) to `v2_phase_horizon_late` at 400 ms
+    /// or more. ZQ_TM_V2_PH=0 turns it off, and so does an explicit
+    /// ZQ_TM_V2_H, whatever ZQ_TM_V2_PH says: a horizon set by hand stays
+    /// fixed.
+    /// A position whose FEN restarts the move counter plans with the fixed
+    /// horizon for longer: the conservative side.
+    v2_phase: bool = false,
+    /// With `v2_phase_explicit` the four values below apply at any increment
+    /// (ZQ_TM_V2_PH_OPEN / _LATE / _FROM / _TO set in the environment, each
+    /// at most `V2_PHASE_MAX`); without it `v2_phase_horizon_open` is unused
+    /// (the opening horizon is `v2HorizonInc`).
+    v2_phase_explicit: bool = false,
+    v2_phase_horizon_open: u32 = 18,
+    v2_phase_horizon_late: u32 = 5,
+    v2_phase_from_move: u32 = 20,
+    v2_phase_to_move: u32 = 45,
+    /// ZQ_TM_V2_PH_KEEP: the part of the bank the shape leaves alone, in
+    /// percent of the increment (1200: twelve increments, 8.64 s at 0.72 s).
+    /// 0 shapes the whole bank.
+    v2_phase_keep_pct: u32 = 1200,
+    /// ZQ_TM_V2_PH_CAP: the most the shaped part adds to one move's target,
+    /// in percent of the increment, unless the opening horizon alone plans
+    /// more from it. At 86.349+0.72 the cap seldom binds (the replay moves by
+    /// a tenth of a percent); with a large clock on a small increment
+    /// (10 min + 1 s) it leaves the plan at the fixed horizon's instead of
+    /// emptying the clock over moves 30-55.
+    v2_phase_cap_pct: u32 = 400,
     /// ZQ_TM_V2_FLOOR: lower bound on T while the clock is under the reserve,
     /// percent of the increment.
     v2_floor_inc_pct: u32 = 40,
@@ -223,6 +284,15 @@ pub const TmConfig = struct {
     /// roadmap-20261111/clock.md) spent the clock and lost 9.5 Elo at 60+0.6
     /// in self-play and against the pool.
     v2_c3_floor_pct: u32 = 50,
+    /// ZQ_TM_V2_C3_NF: modulate TM v2 C3 soft urgency by the root best move's
+    /// subtree-node fraction (`best_move_nodes / total_root_nodes`, depth >= 8).
+    /// Default off: external 6-engine timed validation on Zen 3 (600g paired @
+    /// 12+0.12) measured +19.1 [+4.2, +34.0] Elo vs 095_PGO with NF off vs
+    /// +15.1 (1550/800) and +8.7 (1350/700). Kept opt-in via ZQ_TM_V2_C3_NF=1.
+    v2_c3_nf: bool = false,
+    v2_c3_nf_base_permille: u32 = 1350,
+    v2_c3_nf_slope_permille: u32 = 700,
+    v2_c3_nf_min_depth: u16 = 8,
     /// ZQ_TM_TRACE: emit `info string tm ...` lines (plan, each completed
     /// iteration, stop) for clock audits and the value-of-time dataset.
     trace: bool = false,
@@ -263,6 +333,22 @@ pub fn loadTmConfigFromEnv() TmConfig {
     cfg.v2_horizon_inc = @max(1, envU32(a, "ZQ_TM_V2_H") orelse cfg.v2_horizon_inc);
     cfg.v2_horizon_noinc = @max(1, envU32(a, "ZQ_TM_V2_H0") orelse cfg.v2_horizon_noinc);
     cfg.v2_reserve_inc_pct = envU32(a, "ZQ_TM_V2_RES") orelse cfg.v2_reserve_inc_pct;
+    // Process default since 2026-12-01 (F1 Stage B): the increment blend is on
+    // unless ZQ_TM_V2_BLEND=0; a horizon or reserve set explicitly stays fixed.
+    applyV2IncBlend(&cfg, envFlag(a, "ZQ_TM_V2_BLEND") orelse true, envPresent(a, "ZQ_TM_V2_H"), envPresent(a, "ZQ_TM_V2_RES"));
+    // Process default: the move shape is on with the blend unless
+    // ZQ_TM_V2_PH=0 or an explicit ZQ_TM_V2_H fixes the horizon; any of
+    // ZQ_TM_V2_PH_OPEN / _LATE / _FROM / _TO makes the shape explicit (it
+    // then applies at every increment).
+    applyV2Phase(&cfg, envFlag(a, "ZQ_TM_V2_PH"), envFlag(a, "ZQ_TM_V2_BLEND") orelse true, envPresent(a, "ZQ_TM_V2_H"));
+    cfg.v2_phase_explicit = envPresent(a, "ZQ_TM_V2_PH_OPEN") or envPresent(a, "ZQ_TM_V2_PH_LATE") or
+        envPresent(a, "ZQ_TM_V2_PH_FROM") or envPresent(a, "ZQ_TM_V2_PH_TO");
+    cfg.v2_phase_horizon_open = std.math.clamp(envU32(a, "ZQ_TM_V2_PH_OPEN") orelse cfg.v2_phase_horizon_open, 1, V2_PHASE_MAX);
+    cfg.v2_phase_horizon_late = std.math.clamp(envU32(a, "ZQ_TM_V2_PH_LATE") orelse cfg.v2_phase_horizon_late, 1, V2_PHASE_MAX);
+    cfg.v2_phase_from_move = @min(envU32(a, "ZQ_TM_V2_PH_FROM") orelse cfg.v2_phase_from_move, V2_PHASE_MAX);
+    cfg.v2_phase_to_move = @min(envU32(a, "ZQ_TM_V2_PH_TO") orelse cfg.v2_phase_to_move, V2_PHASE_MAX);
+    cfg.v2_phase_keep_pct = envU32(a, "ZQ_TM_V2_PH_KEEP") orelse cfg.v2_phase_keep_pct;
+    cfg.v2_phase_cap_pct = envU32(a, "ZQ_TM_V2_PH_CAP") orelse cfg.v2_phase_cap_pct;
     cfg.v2_floor_inc_pct = envU32(a, "ZQ_TM_V2_FLOOR") orelse cfg.v2_floor_inc_pct;
     cfg.v2_burst_pct = @max(100, envU32(a, "ZQ_TM_V2_BURST") orelse cfg.v2_burst_pct);
     cfg.v2_share_inc_pct = @min(100, envU32(a, "ZQ_TM_V2_SHARE") orelse cfg.v2_share_inc_pct);
@@ -276,6 +362,9 @@ pub fn loadTmConfigFromEnv() TmConfig {
     cfg.v2_c3_k_pct = envU32(a, "ZQ_TM_V2_C3_K") orelse cfg.v2_c3_k_pct;
     envU32List(a, "ZQ_TM_V2_C3_U", &cfg.v2_c3_class_permille);
     cfg.v2_c3_floor_pct = envU32(a, "ZQ_TM_V2_C3_FLOOR") orelse cfg.v2_c3_floor_pct;
+    cfg.v2_c3_nf = envFlag(a, "ZQ_TM_V2_C3_NF") orelse cfg.v2_c3_nf;
+    cfg.v2_c3_nf_base_permille = envU32(a, "ZQ_TM_V2_C3_NF_BASE") orelse cfg.v2_c3_nf_base_permille;
+    cfg.v2_c3_nf_slope_permille = envU32(a, "ZQ_TM_V2_C3_NF_SLOPE") orelse cfg.v2_c3_nf_slope_permille;
     cfg.trace = envFlag(a, "ZQ_TM_TRACE") orelse cfg.trace;
     return cfg;
 }
@@ -308,6 +397,121 @@ fn envU32List(allocator: std.mem.Allocator, name: []const u8, out: []u32) void {
     }
     if (count != out.len) return;
     @memcpy(out, parsed[0..out.len]);
+}
+
+/// Whether `name` is set in the environment at all (any value).
+fn envPresent(allocator: std.mem.Allocator, name: []const u8) bool {
+    return std.process.hasEnvVar(allocator, name) catch false;
+}
+
+/// The increment blend's switches from the environment: on with `blend`,
+/// except for a horizon or a reserve set explicitly (ZQ_TM_V2_H,
+/// ZQ_TM_V2_RES), which then stays at its set value.
+fn applyV2IncBlend(cfg: *TmConfig, blend: bool, explicit_horizon: bool, explicit_reserve: bool) void {
+    cfg.v2_blend_horizon = blend and !explicit_horizon;
+    cfg.v2_blend_reserve = blend and !explicit_reserve;
+}
+
+/// TM v2 increment blend (`TmConfig.v2_blend_horizon`/`v2_blend_reserve`):
+/// the plan's horizon and reserve go from (24 moves, 1000 % of the
+/// increment) at an increment of 100 ms or less to (18, 500 %) at 400 ms or
+/// more, linearly in the increment between, in whole moves and percent.
+const V2_BLEND_LOW_INC_MS: u64 = 100;
+const V2_BLEND_SPAN_MS: u64 = 300;
+const V2_BLEND_HORIZON_LOW: u64 = 24;
+const V2_BLEND_HORIZON_HIGH: u64 = 18;
+const V2_BLEND_RESERVE_LOW_PCT: u64 = 1000;
+const V2_BLEND_RESERVE_HIGH_PCT: u64 = 500;
+
+fn v2BlendStep(increment_ms: u64) u64 {
+    return @min(increment_ms -| V2_BLEND_LOW_INC_MS, V2_BLEND_SPAN_MS);
+}
+
+/// The planning horizon with an increment and no movestogo.
+pub fn v2HorizonInc(cfg: TmConfig, increment_ms: u64) u64 {
+    if (!cfg.v2_blend_horizon) return cfg.v2_horizon_inc;
+    return V2_BLEND_HORIZON_LOW - @divTrunc((V2_BLEND_HORIZON_LOW - V2_BLEND_HORIZON_HIGH) * v2BlendStep(increment_ms), V2_BLEND_SPAN_MS);
+}
+
+/// The reserve target in percent of the increment (no movestogo).
+pub fn v2ReserveIncPct(cfg: TmConfig, increment_ms: u64) u64 {
+    if (!cfg.v2_blend_reserve) return cfg.v2_reserve_inc_pct;
+    return V2_BLEND_RESERVE_LOW_PCT - @divTrunc((V2_BLEND_RESERVE_LOW_PCT - V2_BLEND_RESERVE_HIGH_PCT) * v2BlendStep(increment_ms), V2_BLEND_SPAN_MS);
+}
+
+/// Largest horizon and move number the move shape takes from the
+/// environment: `v2HorizonAt`'s products then stay far inside u64.
+pub const V2_PHASE_MAX: u32 = 1024;
+
+/// The move shape's switch from the environment: on with `flag`, by default
+/// with the increment blend, and never beside a horizon set explicitly
+/// (ZQ_TM_V2_H), which stays fixed.
+fn applyV2Phase(cfg: *TmConfig, flag: ?bool, blend: bool, explicit_horizon: bool) void {
+    cfg.v2_phase = (flag orelse blend) and !explicit_horizon;
+}
+
+/// A planning horizon in moves as the exact fraction `num / den`.
+pub const Horizon = struct {
+    num: u64,
+    den: u64,
+
+    /// `ms` divided by the horizon, rounded down.
+    pub fn share(self: Horizon, ms: u64) u64 {
+        return @intCast(@as(u128, ms) * self.den / self.num);
+    }
+};
+
+/// The planning horizon with an increment and no movestogo at full-move
+/// number `fullmove_number`. Without the move shape (`TmConfig.v2_phase`) it
+/// is `v2HorizonInc`. With it the horizon is the opening horizon up to move
+/// `v2_phase_from_move`, the late horizon from move `v2_phase_to_move` on and
+/// linear between, kept as a fraction so that it changes with every move.
+/// The opening horizon is `v2HorizonInc` (so the plan up to
+/// `v2_phase_from_move` is the unshaped one), and the late horizon follows
+/// the increment like the blend: the opening horizon at 100 ms or less (no
+/// shape), `v2_phase_horizon_late` at 400 ms or more. With
+/// `v2_phase_explicit` both are the configured values at any increment.
+pub fn v2HorizonAt(cfg: TmConfig, increment_ms: u64, fullmove_number: u16) Horizon {
+    if (!cfg.v2_phase) return .{ .num = v2HorizonInc(cfg, increment_ms), .den = 1 };
+    const open: u64 = if (cfg.v2_phase_explicit)
+        std.math.clamp(cfg.v2_phase_horizon_open, 1, V2_PHASE_MAX)
+    else
+        @max(1, v2HorizonInc(cfg, increment_ms));
+    const late_full: u64 = std.math.clamp(cfg.v2_phase_horizon_late, 1, V2_PHASE_MAX);
+    // In 1/V2_BLEND_SPAN_MS moves: the late horizon at this increment.
+    const blend_step: u64 = if (cfg.v2_phase_explicit) V2_BLEND_SPAN_MS else v2BlendStep(increment_ms);
+    const open_scaled = open * V2_BLEND_SPAN_MS;
+    const late_scaled = (open_scaled + late_full * blend_step) -| (open * blend_step);
+    const from: u64 = @min(cfg.v2_phase_from_move, V2_PHASE_MAX);
+    const to: u64 = @max(@min(cfg.v2_phase_to_move, V2_PHASE_MAX), from + 1);
+    const span = to - from;
+    const moved: u64 = @min(@as(u64, fullmove_number) -| from, span);
+    // open + (late - open) * moved / span, over the common denominator.
+    const num = (open_scaled * (span - moved) + late_scaled * moved);
+    return .{ .num = @max(1, num), .den = span * V2_BLEND_SPAN_MS };
+}
+
+/// The part of the bank `above_ms` (the clock above the reserve) planned for
+/// the move at `fullmove_number`, with an increment and no movestogo. Without
+/// the move shape, up to move `v2_phase_from_move`, and wherever the shaped
+/// horizon equals the opening one (an increment of 100 ms or less), this is
+/// the bank divided by the opening horizon in one division: the unshaped
+/// plan, bit for bit. Otherwise the first `v2_phase_keep_pct` percent of the
+/// increment are divided by the opening horizon and only the rest by the
+/// shaped one, so a bank no larger than the kept part is planned as before;
+/// and the shaped part gives at most `v2_phase_cap_pct` percent of the
+/// increment, or what the opening horizon gives if that is more.
+pub fn v2BankShare(cfg: TmConfig, increment_ms: u64, fullmove_number: u16, above_ms: u64) u64 {
+    const open = v2HorizonAt(cfg, increment_ms, 0);
+    if (!cfg.v2_phase) return open.share(above_ms);
+    const now = v2HorizonAt(cfg, increment_ms, fullmove_number);
+    // Same configuration and increment: same denominator.
+    if (now.num == open.num) return open.share(above_ms);
+    const keep = increment_ms *| cfg.v2_phase_keep_pct / 100;
+    const cap = increment_ms *| cfg.v2_phase_cap_pct / 100;
+    const rest = above_ms -| keep;
+    const shaped = @min(now.share(rest), @max(open.share(rest), cap));
+    return open.share(@min(above_ms, keep)) + shaped;
 }
 
 fn envFlag(allocator: std.mem.Allocator, name: []const u8) ?bool {
@@ -425,7 +629,7 @@ pub const GoLimits = struct {
         const spend_pct: u64 = phase_pct * @max(@as(u64, 1), cfg.opt_pct) / 100;
 
         if (cfg.v2 and remaining > LOW_TIME_THRESHOLD_MS) {
-            return planV2(cfg, remaining, increment, move_overhead_ms, self.movestogo, hard_cap);
+            return planV2(cfg, remaining, increment, move_overhead_ms, self.movestogo, hard_cap, fullmove_number);
         }
 
         if (self.movestogo) |moves_to_go| {
@@ -525,7 +729,7 @@ fn finishPlan(cfg: TmConfig, optimum_ms: u64, maximum_ms: u64, hard_cap: u64) Pl
 
 /// TM v2 step 2 clock model; see `TmConfig.v2`. All terms saturate at zero;
 /// the shared `finishPlan` clamp keeps both budgets under the hard cap.
-fn planV2(cfg: TmConfig, remaining: u64, increment: u64, move_overhead_ms: u64, movestogo: ?u32, hard_cap: u64) Plan {
+fn planV2(cfg: TmConfig, remaining: u64, increment: u64, move_overhead_ms: u64, movestogo: ?u32, hard_cap: u64, fullmove_number: u16) Plan {
     var target: u64 = undefined;
     var bank: u64 = undefined;
     var share_pct: u64 = undefined;
@@ -546,11 +750,12 @@ fn planV2(cfg: TmConfig, remaining: u64, increment: u64, move_overhead_ms: u64, 
         bank = (remaining -| safety) -| target;
         share_pct = if (spare == 0) @max(cfg.v2_share_inc_pct, 100 / horizon) else cfg.v2_share_inc_pct;
     } else if (increment > 0) {
-        const reserve = increment * cfg.v2_reserve_inc_pct / 100;
-        const horizon: u64 = cfg.v2_horizon_inc;
+        const reserve = increment * v2ReserveIncPct(cfg, increment) / 100;
         const above = remaining -| reserve;
         const below = reserve -| remaining;
-        target = ((increment + above / horizon) -| (below / horizon)) -| move_overhead_ms;
+        // Under the reserve the cut is the opening horizon's at every move.
+        const cut = v2HorizonAt(cfg, increment, 0).share(below);
+        target = ((increment + v2BankShare(cfg, increment, fullmove_number, above)) -| cut) -| move_overhead_ms;
         target = @max(target, increment * cfg.v2_floor_inc_pct / 100);
         // The increment arrives after the move: never plan more than half of
         // what is on the clock now (inc >> remaining would otherwise plan the
@@ -725,7 +930,7 @@ pub fn c3ClassIndex(streak: u32) usize {
 /// reserve target; the others are never guarded.
 pub fn c3LowClock(cfg: TmConfig, remaining_ms: u64, increment_ms: u64, movestogo: ?u32, maximum_ms: u64) bool {
     if (movestogo != null or increment_ms == 0) return false;
-    const reserve = increment_ms * cfg.v2_reserve_inc_pct / 100;
+    const reserve = increment_ms * v2ReserveIncPct(cfg, increment_ms) / 100;
     return remaining_ms + increment_ms < reserve + maximum_ms;
 }
 
@@ -739,6 +944,14 @@ pub fn v2InitialSoft(cfg: TmConfig, remaining_ms: u64, increment_ms: u64, movest
 /// TM v2 C3 soft deadline: target * clamp(K * u, floor, burst / target), in
 /// ns, the floor in percent of the target.
 /// Wide arithmetic: the planner saturates inputs at MAX_PLAN_INPUT_MS.
+pub fn c3NodeFracPermille(cfg: *const TmConfig, depth: u16, best_move_node_permille: ?u32) u32 {
+    if (!cfg.v2_c3_nf or depth < cfg.v2_c3_nf_min_depth) return 1000;
+    const frac = @min(best_move_node_permille orelse return 1000, 1000);
+    const cut = (@as(u64, cfg.v2_c3_nf_slope_permille) * frac) / 1000;
+    const raw: u64 = if (cfg.v2_c3_nf_base_permille > cut) cfg.v2_c3_nf_base_permille - cut else 500;
+    return @intCast(std.math.clamp(raw, 500, 1600));
+}
+
 pub fn c3SoftDeadlineFlooredNs(target_ns: u64, burst_ns: u64, k_pct: u32, u_permille: u32, floor_pct: u32) u64 {
     const scaled = @as(u128, target_ns) * k_pct * u_permille / 100_000;
     const floor = @as(u128, target_ns) * floor_pct / 100;
@@ -890,7 +1103,21 @@ pub const Controller = struct {
     /// (low-clock guard) limits the deadline to the target instead of the
     /// hard budget. Returns u in permille; no-op outside TM v2.
     pub fn armUrgencyWith(self: *Controller, cfg: *const TmConfig, target_ns: u64, streak: u32, capped: bool) u32 {
-        const u = cfg.v2_c3_class_permille[c3ClassIndex(streak)];
+        return self.armUrgencyWithNodeFrac(cfg, target_ns, streak, capped, 0, null);
+    }
+
+    pub fn armUrgencyWithNodeFrac(
+        self: *Controller,
+        cfg: *const TmConfig,
+        target_ns: u64,
+        streak: u32,
+        capped: bool,
+        depth: u16,
+        best_move_node_permille: ?u32,
+    ) u32 {
+        const base_u = cfg.v2_c3_class_permille[c3ClassIndex(streak)];
+        const nf = c3NodeFracPermille(cfg, depth, best_move_node_permille);
+        const u: u32 = @intCast((@as(u64, base_u) * nf) / 1000);
         if (!self.softMode()) return u;
         const ceiling_ns = if (capped) target_ns else (self.limits.maximum_budget_ns orelse std.math.maxInt(u64));
         self.limits.optimum_budget_ns = c3SoftDeadlineFlooredNs(target_ns, ceiling_ns, cfg.v2_c3_k_pct, u, cfg.v2_c3_floor_pct);
@@ -1182,6 +1409,107 @@ test "TM v2 C3 low-clock guard keeps step 2's reserve after a full burst" {
     // No reserve target without an increment or with movestogo: never guarded.
     try std.testing.expect(!c3LowClock(cfg, 1_001, 0, null, 900));
     try std.testing.expect(!c3LowClock(cfg, 1_001, inc, 2, 900));
+}
+
+test "TM v2 increment blend: 24 moves and 1000 % to 100 ms, 18 and 500 % from 400 ms, monotone between" {
+    const fixed = TmConfig{ .v2 = true, .v2_c3 = true };
+    var blend = fixed;
+    applyV2IncBlend(&blend, true, false, false);
+    // F1 Stage A's environment (ZQ_TM_V2_H=18 ZQ_TM_V2_RES=500), fixed.
+    var stage_a = fixed;
+    stage_a.v2_horizon_inc = 18;
+    stage_a.v2_reserve_inc_pct = 500;
+    // The struct default keeps the blend off.
+    try std.testing.expect(!(TmConfig{}).v2_blend_horizon and !(TmConfig{}).v2_blend_reserve);
+    try std.testing.expectEqual(@as(u64, 24), v2HorizonInc(fixed, 600));
+    try std.testing.expectEqual(@as(u64, 1000), v2ReserveIncPct(fixed, 600));
+    // Endpoints and a midpoint, exact.
+    for ([_]u64{ 1, 50, 80, 100 }) |inc| {
+        try std.testing.expectEqual(@as(u64, 24), v2HorizonInc(blend, inc));
+        try std.testing.expectEqual(@as(u64, 1000), v2ReserveIncPct(blend, inc));
+    }
+    for ([_]u64{ 400, 600, 720, 8_000, MAX_PLAN_INPUT_MS }) |inc| {
+        try std.testing.expectEqual(@as(u64, 18), v2HorizonInc(blend, inc));
+        try std.testing.expectEqual(@as(u64, 500), v2ReserveIncPct(blend, inc));
+    }
+    try std.testing.expectEqual(@as(u64, 21), v2HorizonInc(blend, 250));
+    try std.testing.expectEqual(@as(u64, 750), v2ReserveIncPct(blend, 250));
+    // Monotone (never rising) and inside the endpoints across the ramp.
+    var previous_horizon: u64 = 24;
+    var previous_reserve: u64 = 1000;
+    var inc: u64 = 100;
+    while (inc <= 400) : (inc += 1) {
+        const horizon = v2HorizonInc(blend, inc);
+        const reserve = v2ReserveIncPct(blend, inc);
+        try std.testing.expect(horizon <= previous_horizon and horizon >= 18);
+        try std.testing.expect(reserve <= previous_reserve and reserve >= 500);
+        previous_horizon = horizon;
+        previous_reserve = reserve;
+    }
+    const Clock = struct { inc: u64, base: u64, same_as: enum { fixed, stage_a } };
+    for ([_]Clock{
+        // 8+0.08 and 10+0.10: byte-identical to the fixed plan.
+        .{ .inc = 80, .base = 8_000, .same_as = .fixed },
+        .{ .inc = 100, .base = 10_000, .same_as = .fixed },
+        // 60+0.60 and 86.349+0.720: exactly Stage A's plan.
+        .{ .inc = 600, .base = 60_000, .same_as = .stage_a },
+        .{ .inc = 720, .base = 86_349, .same_as = .stage_a },
+    }) |clock| {
+        const reference = if (clock.same_as == .fixed) fixed else stage_a;
+        var remaining: u64 = 1_001;
+        while (remaining <= 3 * clock.base) : (remaining = remaining * 9 / 8 + 1) {
+            const limits = GoLimits{ .wtime_ms = remaining, .winc_ms = clock.inc };
+            const plan = limits.planWithConfig(blend, .white, DEFAULT_MOVE_OVERHEAD_MS, 30).?;
+            try std.testing.expectEqual(limits.planWithConfig(reference, .white, DEFAULT_MOVE_OVERHEAD_MS, 30).?, plan);
+            // The C3 low-clock guard reads the same reserve.
+            try std.testing.expectEqual(c3LowClock(reference, remaining, clock.inc, null, plan.maximum_ms), c3LowClock(blend, remaining, clock.inc, null, plan.maximum_ms));
+            try std.testing.expectEqual(v2InitialSoft(reference, remaining, clock.inc, null, plan.maximum_ms), v2InitialSoft(blend, remaining, clock.inc, null, plan.maximum_ms));
+        }
+    }
+    // At 60+0.6 the blend does change the plan and the guard against the fixed values.
+    const sixty = GoLimits{ .wtime_ms = 30_000, .winc_ms = 600 };
+    try std.testing.expect(!std.meta.eql(sixty.planWithConfig(fixed, .white, DEFAULT_MOVE_OVERHEAD_MS, 30).?, sixty.planWithConfig(blend, .white, DEFAULT_MOVE_OVERHEAD_MS, 30).?));
+    try std.testing.expect(c3LowClock(fixed, 5_000, 600, null, 2_000) and !c3LowClock(blend, 5_000, 600, null, 2_000));
+    // Movestogo and no increment: untouched, at any increment.
+    for ([_]u64{ 0, 80, 250, 600, 720 }) |any_inc| {
+        for ([_]?u32{ 1, 2, 10, 40 }) |mtg| {
+            var remaining: u64 = 1_001;
+            while (remaining < 400_000) : (remaining = remaining * 5 / 4 + 3) {
+                const limits = GoLimits{ .btime_ms = remaining, .binc_ms = any_inc, .movestogo = mtg };
+                try std.testing.expectEqual(limits.planWithConfig(fixed, .black, DEFAULT_MOVE_OVERHEAD_MS, 30).?, limits.planWithConfig(blend, .black, DEFAULT_MOVE_OVERHEAD_MS, 30).?);
+                try std.testing.expectEqual(c3LowClock(fixed, remaining, any_inc, mtg, 900), c3LowClock(blend, remaining, any_inc, mtg, 900));
+            }
+        }
+    }
+    var remaining: u64 = 1_001;
+    while (remaining < 400_000) : (remaining = remaining * 5 / 4 + 3) {
+        const limits = GoLimits{ .wtime_ms = remaining };
+        try std.testing.expectEqual(limits.planWithConfig(fixed, .white, DEFAULT_MOVE_OVERHEAD_MS, 30).?, limits.planWithConfig(blend, .white, DEFAULT_MOVE_OVERHEAD_MS, 30).?);
+        try std.testing.expect(!c3LowClock(blend, remaining, 0, null, 900));
+    }
+}
+
+test "TM v2 increment blend: an explicit horizon or reserve stays as set, each on its own" {
+    var cfg = TmConfig{ .v2 = true, .v2_c3 = true };
+    applyV2IncBlend(&cfg, true, false, false);
+    try std.testing.expect(cfg.v2_blend_horizon and cfg.v2_blend_reserve);
+    // ZQ_TM_V2_H set (here to 30): the horizon stays 30, the reserve blends.
+    cfg.v2_horizon_inc = 30;
+    applyV2IncBlend(&cfg, true, true, false);
+    try std.testing.expectEqual(@as(u64, 30), v2HorizonInc(cfg, 600));
+    try std.testing.expectEqual(@as(u64, 500), v2ReserveIncPct(cfg, 600));
+    // ZQ_TM_V2_RES set (here to 800): the reserve stays 800, the horizon blends.
+    cfg = TmConfig{ .v2 = true, .v2_c3 = true, .v2_reserve_inc_pct = 800 };
+    applyV2IncBlend(&cfg, true, false, true);
+    try std.testing.expectEqual(@as(u64, 18), v2HorizonInc(cfg, 600));
+    try std.testing.expectEqual(@as(u64, 800), v2ReserveIncPct(cfg, 600));
+    try std.testing.expect(c3LowClock(cfg, 5_000, 600, null, 2_000)); // 5000 + 600 < 4800 + 2000
+    // Both set, or ZQ_TM_V2_BLEND=0: the fixed values.
+    applyV2IncBlend(&cfg, true, true, true);
+    try std.testing.expect(!cfg.v2_blend_horizon and !cfg.v2_blend_reserve);
+    applyV2IncBlend(&cfg, false, false, false);
+    try std.testing.expect(!cfg.v2_blend_horizon and !cfg.v2_blend_reserve);
+    try std.testing.expectEqual(@as(u64, 24), v2HorizonInc(cfg, 600));
 }
 
 test "TM v2 C3 low-clock guard starts only C3 searches capped" {
@@ -1744,8 +2072,255 @@ test "go limit conversion carries node limits and deadlines" {
     try std.testing.expectEqual(@as(?u64, null), beside.wider_maximum_budget_ns);
 }
 
+test "TM v2 C3 node-fraction multiplier stays neutral below min depth and scales monotonically" {
+    const off = TmConfig{ .v2 = true, .v2_c3 = true, .v2_c3_nf = false };
+    try std.testing.expectEqual(@as(u32, 1000), c3NodeFracPermille(&off, 12, 950));
+    const on = TmConfig{ .v2 = true, .v2_c3 = true, .v2_c3_nf = true };
+    try std.testing.expectEqual(@as(u32, 1000), c3NodeFracPermille(&on, 7, 950));
+    try std.testing.expectEqual(@as(u32, 1000), c3NodeFracPermille(&on, 12, null));
+    try std.testing.expectEqual(@as(u32, 1000), c3NodeFracPermille(&on, 12, 500));
+    const easy = c3NodeFracPermille(&on, 12, 950);
+    const contested = c3NodeFracPermille(&on, 12, 150);
+    try std.testing.expect(easy < 1000);
+    try std.testing.expect(contested > 1000);
+    try std.testing.expect(easy >= 500 and contested <= 1600);
+}
+
 test "go infinite remains marked as unlimited after conversion" {
     const converted = (GoLimits{ .infinite = true }).toControllerLimits(.white, DEFAULT_MOVE_OVERHEAD_MS, 1);
     try std.testing.expect(converted.infinite);
     try std.testing.expect(!converted.hasFiniteLimit());
+}
+
+test "TM v2 move shape: off is the blend's horizon; at 100 ms and less no shape; 18 to 5 over moves 20 to 45 from 400 ms" {
+    const fixed = TmConfig{ .v2 = true, .v2_c3 = true };
+    var blend = fixed;
+    applyV2IncBlend(&blend, true, false, false);
+    var shaped = blend;
+    applyV2Phase(&shaped, null, true, false);
+    try std.testing.expect(shaped.v2_phase and !blend.v2_phase and !(TmConfig{}).v2_phase);
+
+    // Off: the fraction is the blend's whole horizon.
+    for ([_]u64{ 0, 80, 100, 250, 400, 720 }) |inc| {
+        for ([_]u16{ 1, 9, 30, 45, 200 }) |move| {
+            const h = v2HorizonAt(blend, inc, move);
+            try std.testing.expectEqual(v2HorizonInc(blend, inc), h.num);
+            try std.testing.expectEqual(@as(u64, 1), h.den);
+        }
+    }
+    // At an increment of 100 ms or less the shaped share is the blend's,
+    // exactly, at every move number.
+    for ([_]u64{ 1, 80, 100 }) |inc| {
+        for ([_]u16{ 0, 1, 9, 10, 11, 27, 44, 45, 46, 300, std.math.maxInt(u16) }) |move| {
+            var ms: u64 = 0;
+            while (ms < 400_000) : (ms = ms * 7 / 5 + 13) {
+                try std.testing.expectEqual(ms / 24, v2HorizonAt(shaped, inc, move).share(ms));
+            }
+        }
+    }
+    // From 400 ms on: the blend's 18 moves up to move 20, 5 from move 45,
+    // between them the straight line (64 / 5 at move 30, 359 / 25 at 27).
+    for ([_]u64{ 400, 600, 720, 8_000, MAX_PLAN_INPUT_MS }) |inc| {
+        for ([_]u16{ 0, 1, 9, 10, 19, 20 }) |move| {
+            var ms: u64 = 0;
+            while (ms < 400_000) : (ms = ms * 7 / 5 + 13) {
+                try std.testing.expectEqual(ms / 18, v2HorizonAt(shaped, inc, move).share(ms));
+            }
+        }
+        for ([_]u16{ 45, 46, 120, std.math.maxInt(u16) }) |move| try std.testing.expectEqual(@as(u64, 240_000 / 5), v2HorizonAt(shaped, inc, move).share(240_000));
+        try std.testing.expectEqual(@as(u64, 256_000 * 5 / 64), v2HorizonAt(shaped, inc, 30).share(256_000));
+        const mid = v2HorizonAt(shaped, inc, 27);
+        // 18 - 13 * 7 / 25 = 359 / 25 moves.
+        try std.testing.expectEqual(@as(u64, 359 * 300), mid.num);
+        try std.testing.expectEqual(@as(u64, 25 * 300), mid.den);
+        // The share never falls from one move to the next.
+        var previous: u64 = 0;
+        var move: u16 = 1;
+        while (move <= 60) : (move += 1) {
+            const share = v2HorizonAt(shaped, inc, move).share(1_000_000);
+            try std.testing.expect(share >= previous);
+            previous = share;
+        }
+    }
+    // Between 100 and 400 ms both ends follow the increment: at 250 ms the
+    // blend's horizon is 21 moves and the late one 21 - 16 / 2 = 13.
+    try std.testing.expectEqual(@as(u64, 160_000 / 21), v2HorizonAt(shaped, 250, 20).share(160_000));
+    try std.testing.expectEqual(@as(u64, 130_000 / 13), v2HorizonAt(shaped, 250, 45).share(130_000));
+}
+
+test "TM v2 move shape: the kept part of the bank and the cap on the shaped part" {
+    const fixed = TmConfig{ .v2 = true, .v2_c3 = true };
+    var blend = fixed;
+    applyV2IncBlend(&blend, true, false, false);
+    var shaped = blend;
+    applyV2Phase(&shaped, null, true, false);
+    const inc: u64 = 720;
+    const keep: u64 = 12 * inc;
+    const cap: u64 = 4 * inc;
+
+    // Off, up to move 20, and at 100 ms or less: one division by the
+    // increment's horizon, at any bank.
+    var bank: u64 = 0;
+    while (bank < 2_000_000) : (bank = bank * 6 / 5 + 7) {
+        for ([_]u16{ 0, 1, 20, 33, 45, 300 }) |move| {
+            try std.testing.expectEqual(bank / 18, v2BankShare(blend, inc, move, bank));
+            try std.testing.expectEqual(bank / 24, v2BankShare(shaped, 100, move, bank));
+            if (move <= 20) try std.testing.expectEqual(bank / 18, v2BankShare(shaped, inc, move, bank));
+        }
+    }
+    // A bank no larger than the kept part: the fixed horizon's share at
+    // every move.
+    bank = 0;
+    while (bank <= keep) : (bank += 37) {
+        for ([_]u16{ 21, 30, 45, 200 }) |move| try std.testing.expectEqual(bank / 18, v2BankShare(shaped, inc, move, bank));
+    }
+    // Above it: the kept part over 18, the rest over the shaped horizon.
+    try std.testing.expectEqual(keep / 18 + (16_400 - keep) / 5, v2BankShare(shaped, inc, 45, 16_400));
+    try std.testing.expectEqual(keep / 18 + (30_000 - keep) * 5 / 64, v2BankShare(shaped, inc, 30, 30_000));
+    // The cap: at most four increments from the shaped part...
+    try std.testing.expectEqual(keep / 18 + cap, v2BankShare(shaped, inc, 45, keep + 5 * cap));
+    try std.testing.expectEqual(keep / 18 + cap, v2BankShare(shaped, inc, 45, keep + 17 * cap));
+    // ...unless the fixed horizon alone gives more: then exactly that.
+    try std.testing.expectEqual(keep / 18 + (40 * cap) / 18, v2BankShare(shaped, inc, 45, keep + 40 * cap));
+    // Never less than the fixed horizon's share (to the millisecond lost by
+    // dividing the two parts apart), never falling as the bank or the move
+    // number grows.
+    for ([_]u16{ 21, 27, 30, 44, 45, 90 }) |move| {
+        var previous: u64 = 0;
+        bank = 0;
+        while (bank < 3_000_000) : (bank = bank * 21 / 20 + 11) {
+            const share = v2BankShare(shaped, inc, move, bank);
+            try std.testing.expect(share + 1 >= bank / 18);
+            try std.testing.expect(share >= previous);
+            try std.testing.expect(share >= v2BankShare(shaped, inc, move - 1, bank));
+            previous = share;
+        }
+    }
+    // Whole-bank shape (keep 0) and no cap, as the first true-clock run had it.
+    var whole = shaped;
+    whole.v2_phase_keep_pct = 0;
+    whole.v2_phase_cap_pct = std.math.maxInt(u32);
+    whole.v2_phase_horizon_late = 8;
+    try std.testing.expectEqual(@as(u64, 16_400 / 8), v2BankShare(whole, inc, 45, 16_400));
+    try std.testing.expectEqual(MAX_PLAN_INPUT_MS / 8, v2BankShare(whole, MAX_PLAN_INPUT_MS, 45, MAX_PLAN_INPUT_MS));
+}
+
+test "TM v2 move shape: plans at 86.349+0.720, the low-increment plans and the other clock kinds unchanged" {
+    const fixed = TmConfig{ .v2 = true, .v2_c3 = true };
+    var blend = fixed;
+    applyV2IncBlend(&blend, true, false, false);
+    var shaped = blend;
+    applyV2Phase(&shaped, null, true, false);
+    const overhead = DEFAULT_MOVE_OVERHEAD_MS;
+
+    // The full c3750 clock: T = inc + (R - reserve) / horizon - overhead.
+    // Up to move 20 the whole plan is the blend's.
+    const full = GoLimits{ .wtime_ms = 86_349, .winc_ms = 720 };
+    try std.testing.expectEqual(@as(u64, 720 + (86_349 - 3_600) / 18 - 20), full.planWithConfig(shaped, .white, overhead, 9).?.optimum_ms);
+    for ([_]u64{ 400, 720, 1_000, 12_000 }) |inc| {
+        for ([_]u16{ 1, 9, 20 }) |move| {
+            var remaining: u64 = 1_001;
+            while (remaining <= 400_000) : (remaining = remaining * 9 / 8 + 1) {
+                const limits = GoLimits{ .wtime_ms = remaining, .winc_ms = inc };
+                try std.testing.expectEqual(limits.planWithConfig(blend, .white, overhead, move).?, limits.planWithConfig(shaped, .white, overhead, move).?);
+            }
+        }
+    }
+    // Move 30 at a 30 s clock: twelve increments of the bank over 18, the
+    // rest over 64 / 5.
+    const middle = GoLimits{ .wtime_ms = 30_000, .winc_ms = 720 };
+    try std.testing.expectEqual(@as(u64, 720 + 8_640 / 18 + (26_400 - 8_640) * 5 / 64 - 20), middle.planWithConfig(shaped, .white, overhead, 30).?.optimum_ms);
+    try std.testing.expectEqual(@as(u64, 720 + (30_000 - 3_600) / 18 - 20), middle.planWithConfig(blend, .white, overhead, 30).?.optimum_ms);
+    // Move 30 at a 60 s clock: the rest would give more than four
+    // increments and is capped there.
+    const capped = GoLimits{ .wtime_ms = 60_000, .winc_ms = 720 };
+    try std.testing.expectEqual(@as(u64, 720 + 8_640 / 18 + 4 * 720 - 20), capped.planWithConfig(shaped, .white, overhead, 30).?.optimum_ms);
+    try std.testing.expectEqual(@as(u64, 720 + (60_000 - 3_600) / 18 - 20), capped.planWithConfig(blend, .white, overhead, 30).?.optimum_ms);
+    // Move 45 at a 20 s clock: the rest over 5.
+    const late = GoLimits{ .btime_ms = 20_000, .binc_ms = 720 };
+    try std.testing.expectEqual(@as(u64, 720 + 8_640 / 18 + (16_400 - 8_640) / 5 - 20), late.planWithConfig(shaped, .black, overhead, 45).?.optimum_ms);
+    try std.testing.expectEqual(@as(u64, 720 + (20_000 - 3_600) / 18 - 20), late.planWithConfig(blend, .black, overhead, 45).?.optimum_ms);
+    // A clock of the reserve plus twelve increments or less, under the
+    // reserve too: the whole plan is the blend's at every move.
+    for ([_]u64{ 400, 720, 1_000 }) |inc| {
+        for ([_]u16{ 21, 30, 45, 80, 300 }) |move| {
+            var remaining: u64 = 1_001;
+            while (remaining <= inc * 5 + inc * 12) : (remaining += 53) {
+                const limits = GoLimits{ .wtime_ms = remaining, .winc_ms = inc };
+                try std.testing.expectEqual(limits.planWithConfig(blend, .white, overhead, move).?, limits.planWithConfig(shaped, .white, overhead, move).?);
+            }
+        }
+    }
+    // A large clock on a small increment (10 min + 1 s at move 45): capped,
+    // the fixed horizon's plan to the millisecond of the split division.
+    const long = GoLimits{ .wtime_ms = 400_000, .winc_ms = 1_000 };
+    const long_shaped = long.planWithConfig(shaped, .white, overhead, 45).?.optimum_ms;
+    const long_blend = long.planWithConfig(blend, .white, overhead, 45).?.optimum_ms;
+    try std.testing.expect(long_shaped + 1 >= long_blend and long_shaped <= long_blend);
+
+    for ([_]u16{ 1, 9, 27, 45, 90 }) |move| {
+        // 8+0.08 and 10+0.10: the plan, the low-clock guard and the start
+        // state of the soft deadline are the blend's.
+        for ([_][2]u64{ .{ 8_000, 80 }, .{ 10_000, 100 } }) |clock| {
+            var remaining: u64 = 1_001;
+            while (remaining <= 3 * clock[0]) : (remaining = remaining * 9 / 8 + 1) {
+                const limits = GoLimits{ .wtime_ms = remaining, .winc_ms = clock[1] };
+                const plan = limits.planWithConfig(shaped, .white, overhead, move).?;
+                try std.testing.expectEqual(limits.planWithConfig(blend, .white, overhead, move).?, plan);
+                try std.testing.expectEqual(v2InitialSoft(blend, remaining, clock[1], null, plan.maximum_ms), v2InitialSoft(shaped, remaining, clock[1], null, plan.maximum_ms));
+            }
+        }
+        // Movestogo, no increment and the low clock: untouched at any increment.
+        for ([_]u64{ 0, 80, 250, 720 }) |inc| {
+            var remaining: u64 = 1;
+            while (remaining < 400_000) : (remaining = remaining * 5 / 4 + 3) {
+                for ([_]?u32{ 1, 12, 40 }) |mtg| {
+                    const limits = GoLimits{ .btime_ms = remaining, .binc_ms = inc, .movestogo = mtg };
+                    try std.testing.expectEqual(limits.planWithConfig(blend, .black, overhead, move).?, limits.planWithConfig(shaped, .black, overhead, move).?);
+                }
+                if (inc == 0 or remaining <= LOW_TIME_THRESHOLD_MS) {
+                    const limits = GoLimits{ .wtime_ms = remaining, .winc_ms = inc };
+                    try std.testing.expectEqual(limits.planWithConfig(blend, .white, overhead, move).?, limits.planWithConfig(shaped, .white, overhead, move).?);
+                }
+            }
+        }
+    }
+}
+
+test "TM v2 move shape: an explicit horizon stays fixed, the switch and explicit shape values" {
+    var cfg = TmConfig{ .v2 = true, .v2_c3 = true };
+    // Default: on with the blend.
+    applyV2Phase(&cfg, null, true, false);
+    try std.testing.expect(cfg.v2_phase);
+    applyV2Phase(&cfg, null, false, false);
+    try std.testing.expect(!cfg.v2_phase);
+    applyV2Phase(&cfg, false, true, false);
+    try std.testing.expect(!cfg.v2_phase);
+    applyV2Phase(&cfg, true, false, false);
+    try std.testing.expect(cfg.v2_phase);
+    // ZQ_TM_V2_H set: no shape, whatever ZQ_TM_V2_PH says.
+    cfg.v2_horizon_inc = 12;
+    applyV2IncBlend(&cfg, true, true, false);
+    applyV2Phase(&cfg, true, true, true);
+    try std.testing.expect(!cfg.v2_phase);
+    try std.testing.expectEqual(@as(u64, 12), v2HorizonAt(cfg, 720, 45).num);
+    try std.testing.expectEqual(@as(u64, 1), v2HorizonAt(cfg, 720, 45).den);
+    // Explicit shape values apply at every increment.
+    var explicit = TmConfig{ .v2 = true, .v2_c3 = true, .v2_phase = true, .v2_phase_explicit = true, .v2_phase_horizon_open = 20, .v2_phase_horizon_late = 10, .v2_phase_from_move = 12, .v2_phase_to_move = 32 };
+    try std.testing.expectEqual(@as(u64, 60_000 / 20), v2HorizonAt(explicit, 50, 12).share(60_000));
+    try std.testing.expectEqual(@as(u64, 60_000 / 15), v2HorizonAt(explicit, 50, 22).share(60_000));
+    try std.testing.expectEqual(@as(u64, 60_000 / 10), v2HorizonAt(explicit, 50, 32).share(60_000));
+    // Values beyond the bound are taken at the bound: no overflow, a
+    // positive horizon.
+    explicit.v2_phase_horizon_open = std.math.maxInt(u32);
+    explicit.v2_phase_horizon_late = std.math.maxInt(u32);
+    explicit.v2_phase_from_move = 0;
+    explicit.v2_phase_to_move = std.math.maxInt(u32);
+    const huge = v2HorizonAt(explicit, MAX_PLAN_INPUT_MS, std.math.maxInt(u16));
+    try std.testing.expect(huge.num > 0 and huge.den > 0);
+    try std.testing.expectEqual(MAX_PLAN_INPUT_MS / V2_PHASE_MAX, huge.share(MAX_PLAN_INPUT_MS));
+    // A degenerate span (to <= from) steps from the opening to the late horizon.
+    explicit = TmConfig{ .v2 = true, .v2_phase = true, .v2_phase_explicit = true, .v2_phase_horizon_open = 20, .v2_phase_horizon_late = 10, .v2_phase_from_move = 30, .v2_phase_to_move = 5 };
+    try std.testing.expectEqual(@as(u64, 60_000 / 20), v2HorizonAt(explicit, 720, 30).share(60_000));
+    try std.testing.expectEqual(@as(u64, 60_000 / 10), v2HorizonAt(explicit, 720, 31).share(60_000));
 }

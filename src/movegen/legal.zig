@@ -64,36 +64,118 @@ pub fn generate(pos: *const position.Position, list: *move_mod.MoveList) void {
 /// `isInCheck(pos, pos.side_to_move)` when non-null — the context then skips
 /// recomputing the same attack query. Behavior-identical either way.
 pub fn generateHinted(pos: *const position.Position, list: *move_mod.MoveList, known_in_check: ?bool) void {
-    // IN-CHECK path (perf push 2026-10-08): with the side to move known to be
-    // in check (a true hint implies a king on the board), generate only the
-    // candidates that can resolve the check (pseudo.generateEvasionCandidates)
-    // and run the same full filter over them. The masked-out moves are exactly
-    // moves that filter rejects, so the list is identical; the full per-move
-    // attack query of the ~30 rejected moves and their generation disappear.
+    _ = generateHintedWithAttacked(pos, list, known_in_check);
+}
+
+/// Like `generateHinted`, and when not in check returns the full opponent
+/// attack bitboard already computed for king-move legality. When `!in_check`,
+/// no enemy slider has an unobstructed ray to our king, so removing our king
+/// from occupancy does not alter any enemy slider's attacks and this bitboard
+/// is bit-identical to `attacks.attackedSquares(pos, pos.side_to_move.other())`.
+pub fn generateHintedWithAttacked(pos: *const position.Position, list: *move_mod.MoveList, known_in_check: ?bool) ?bitboard.Bitboard {
+    // IN-CHECK path: with the side to move known to be in check (a true hint
+    // implies a king on the board), emit legal evasions directly in one pass
+    // (`pseudo.generateLegalEvasions`). Out-of-line so the hot not-in-check
+    // fast path stays compact in L1I.
     if (known_in_check orelse false) {
-        var ctx: LegalityContext = undefined;
-        initLegalityContext(pos, true, &ctx);
-        pseudo.generateEvasionCandidates(pos, list, evasionTargets(&ctx));
-        filterGeneral(pos, list, &ctx, false);
-        return;
+        @branchHint(.cold);
+        generateHintedInCheckCold(pos, list);
+        return null;
     }
     // FUSED path (perf-r8; pins, castling and en passant since perf r3): not in
     // check, the legality context decides every move at the source
     // (pseudo.generateLegalPinned), so the generate-then-re-pack pass (54% of
     // this function's samples in r8) disappears. The context is built FIRST;
-    // in check without a hint the full filter runs on the same context.
+    // in check without a hint the fused evasion generator runs on the same ctx.
     if (pos.kingSquare(pos.side_to_move) != null) {
         var ctx: LegalityContext = undefined;
         initLegalityContext(pos, known_in_check, &ctx);
         if (!ctx.in_check) {
-            generateLegalNotInCheck(pos, list, &ctx);
-            return;
+            return generateLegalNotInCheck(pos, list, &ctx);
+        } else {
+            @branchHint(.cold);
+            generateUnhintedInCheckCold(pos, list, &ctx);
+            return null;
         }
+    } else {
+        @branchHint(.cold);
+        generateNoKingCold(pos, list, known_in_check);
+        return null;
+    }
+}
+
+noinline fn generateHintedInCheckCold(pos: *const position.Position, list: *move_mod.MoveList) void {
+    @branchHint(.cold);
+    var ctx: LegalityContext = undefined;
+    initLegalityContext(pos, true, &ctx);
+    generateLegalInCheck(pos, list, &ctx);
+}
+
+noinline fn generateUnhintedInCheckCold(pos: *const position.Position, list: *move_mod.MoveList, ctx: *const LegalityContext) void {
+    @branchHint(.cold);
+    generateLegalInCheck(pos, list, ctx);
+}
+
+fn generateLegalInCheck(pos: *const position.Position, list: *move_mod.MoveList, ctx: *const LegalityContext) void {
+    const targets = evasionTargets(ctx);
+    // Impossible with a valid in-check hint (0 checkers); fall back to full filter.
+    if (targets == ~@as(bitboard.Bitboard, 0)) {
+        @branchHint(.cold);
         pseudo.generate(pos, list);
-        filterGeneral(pos, list, &ctx, false);
+        filterGeneral(pos, list, ctx, false);
         return;
     }
+    const non_king_allow = targets & ~ctx.opponent_king;
+    const pinned: bitboard.Bitboard = if (non_king_allow != 0)
+        computePinnedPieces(
+            ctx.occupied,
+            pos.occupancyFor(ctx.side),
+            ctx.opponent_bishops | ctx.opponent_queens,
+            ctx.opponent_rooks | ctx.opponent_queens,
+            ctx.king_square,
+        )
+    else
+        0;
+    const EvasionFilter = struct {
+        pos: *const position.Position,
+        ctx: *const LegalityContext,
+        occ_no_king: bitboard.Bitboard,
 
+        pub inline fn kingSafe(self: @This(), to: square.Square) bool {
+            return !attacks.isSquareAttackedByBitboards(
+                to,
+                self.ctx.opponent,
+                self.occ_no_king,
+                self.ctx.opponent_pawns,
+                self.ctx.opponent_knights,
+                self.ctx.opponent_bishops,
+                self.ctx.opponent_rooks,
+                self.ctx.opponent_queens,
+                self.ctx.opponent_king,
+            );
+        }
+
+        pub inline fn epAllows(self: @This(), mv: move_mod.Move) bool {
+            std.debug.assert(mv.flag == .en_passant);
+            return isLegalPseudoMove(self.pos, mv, .pawn, self.ctx);
+        }
+    };
+    pseudo.generateLegalEvasions(
+        pos,
+        list,
+        non_king_allow,
+        pinned,
+        ctx.opponent_king,
+        EvasionFilter{
+            .pos = pos,
+            .ctx = ctx,
+            .occ_no_king = ctx.occupied & ~ctx.king_mask,
+        },
+    );
+}
+
+noinline fn generateNoKingCold(pos: *const position.Position, list: *move_mod.MoveList, known_in_check: ?bool) void {
+    @branchHint(.cold);
     pseudo.generate(pos, list);
     if (list.count == 0) return;
     var ctx: LegalityContext = undefined;
@@ -108,7 +190,9 @@ pub fn generateHinted(pos: *const position.Position, list: *move_mod.MoveList, k
 /// Legal moves of a side not in check, generated legal (pseudo.generateLegalPinned):
 /// exactly the generate-then-filter list, in its order. Pins come from the
 /// context; en passant and castling get the filter's full per-move check.
-fn generateLegalNotInCheck(pos: *const position.Position, list: *move_mod.MoveList, ctx: *const LegalityContext) void {
+/// Returns the opponent attack bitboard (bit-identical to `attacks.attackedSquares`
+/// whenever `!ctx.in_check`).
+fn generateLegalNotInCheck(pos: *const position.Position, list: *move_mod.MoveList, ctx: *const LegalityContext) bitboard.Bitboard {
     std.debug.assert(!ctx.in_check);
     const Special = struct {
         pos: *const position.Position,
@@ -120,15 +204,20 @@ fn generateLegalNotInCheck(pos: *const position.Position, list: *move_mod.MoveLi
             return isLegalPseudoMove(self.pos, mv, moving_type, self.ctx);
         }
     };
+    const opp_attacks = opponentAttacksKingRemoved(ctx);
+    if (comptime std.debug.runtime_safety) {
+        std.debug.assert(opp_attacks == attacks.attackedSquares(pos, ctx.opponent));
+    }
     pseudo.generateLegalPinned(
         pos,
         list,
         ctx.opponent_king,
-        opponentAttacksKingRemoved(ctx),
+        opp_attacks,
         ctx.pinned,
         &LINE[@intFromEnum(ctx.king_square)],
         Special{ .pos = pos, .ctx = ctx },
     );
+    return opp_attacks;
 }
 
 /// The squares a NON-KING, non-en-passant move must land on to possibly
@@ -155,14 +244,7 @@ fn evasionTargets(ctx: *const LegalityContext) bitboard.Bitboard {
     if (checkers == 0) return ~@as(bitboard.Bitboard, 0);
     if ((checkers & (checkers - 1)) != 0) return 0;
     const checker_index = @as(usize, @ctz(checkers));
-    // The ray from the king that contains the checker, cut after the checker:
-    // the between squares plus the checker (no ray contains a knight checker).
-    var line: bitboard.Bitboard = 0;
-    inline for (0..8) |direction| {
-        const ray = PIN_RAYS[king_index][direction];
-        if ((ray & checkers) != 0) line = ray & ~PIN_RAYS[checker_index][direction];
-    }
-    return checkers | line;
+    return checkers | BETWEEN[king_index][checker_index];
 }
 
 /// True when `initLegalityContext` may be built BEFORE generating: it needs a
@@ -191,6 +273,21 @@ inline fn enPassantCapturable(pos: *const position.Position) bool {
     const ep = pos.en_passant orelse return false;
     const side = pos.side_to_move;
     return (attacks.pawnAttacksFrom(side.other(), ep) & pos.pieceBitboard(side, .pawn)) != 0;
+}
+
+/// Whether some en passant capture on the position's target is legal (not
+/// only pseudo-legal: a pin, or a check the capture does not answer, forbids
+/// it). False without a target. The rule for keeping a target
+/// (make_unmake.dropIllegalEnPassant, fen.parse).
+pub fn enPassantLegal(pos: *const position.Position) bool {
+    const ep = pos.en_passant orelse return false;
+    const side = pos.side_to_move;
+    var from_set = attacks.pawnAttacksFrom(side.other(), ep) & pos.pieceBitboard(side, .pawn);
+    while (from_set != 0) {
+        const from = bitboard.popLsbUnchecked(&from_set);
+        if (isLegalMove(pos, move_mod.Move.init(from, ep, .en_passant))) return true;
+    }
+    return false;
 }
 
 /// The fully general legality filter: in check, or pinned pieces present, or
@@ -457,7 +554,7 @@ pub const CheckInfo = struct {
     direct: [8]bitboard.Bitboard = [_]bitboard.Bitboard{0} ** 8,
     blockers: bitboard.Bitboard = 0,
 
-    pub fn init(pos: *const position.Position) CheckInfo {
+    pub noinline fn init(pos: *const position.Position) CheckInfo {
         const side = pos.side_to_move;
         const enemy_king = pos.kingSquare(side.other()) orelse return .{ .ready = true };
         const occupied = pos.occupancy();
@@ -494,21 +591,30 @@ pub const CheckInfo = struct {
     /// test measured −0.2% on Zen 3 against this eager form's +1.5%: the
     /// extra per-query branches cost more than the lookups they skipped.)
     pub inline fn ensure(self: *CheckInfo, pos: *const position.Position) void {
-        if (!self.ready) self.* = init(pos);
+        if (!self.ready) {
+            @branchHint(.unlikely);
+            self.* = init(pos);
+        }
     }
 
     pub inline fn givesCheck(self: *const CheckInfo, pos: *const position.Position, mv: move_mod.Move) bool {
+        return self.givesCheckWithType(pos, mv, pos.pieceAt(mv.from).pieceType());
+    }
+
+    pub inline fn givesCheckWithType(self: *const CheckInfo, pos: *const position.Position, mv: move_mod.Move, moving_type: piece.PieceType) bool {
         switch (mv.flag) {
             .quiet, .double_push, .capture => {
                 if (!self.has_king) return false;
-                const moving_type = pos.pieceAt(mv.from).pieceType();
                 std.debug.assert(moving_type != .none);
                 const direct_squares = self.direct[@intFromEnum(moving_type)];
                 if ((direct_squares & bitboard.bit(mv.to)) != 0) return true;
                 if ((self.blockers & bitboard.bit(mv.from)) == 0) return false;
                 return !isCollinear(self.enemy_king, mv.from, mv.to);
             },
-            else => return fullGivesCheck(pos, mv),
+            else => {
+                @branchHint(.cold);
+                return @call(.never_inline, fullGivesCheck, .{ pos, mv });
+            },
         }
     }
 };
@@ -843,7 +949,14 @@ inline fn moveStaysOnPinLine(king_square: square.Square, from: square.Square, to
 /// (`isCollinearByCoords`, the test reference).
 pub inline fn isCollinear(a: square.Square, b: square.Square, c: square.Square) bool {
     std.debug.assert(a != b);
-    return (LINE[@intFromEnum(a)][@intFromEnum(b)] & bitboard.bit(c)) != 0;
+    return (lineMask(a, b) & bitboard.bit(c)) != 0;
+}
+
+/// Every square of the rank, file or diagonal through two distinct squares
+/// `a` and `b`; 0 when they share no line (or are equal).
+pub inline fn lineMask(a: square.Square, b: square.Square) bitboard.Bitboard {
+    const row: *const [64]bitboard.Bitboard = &LINE[@intFromEnum(a)];
+    return row[@intFromEnum(b)];
 }
 
 fn isCollinearByCoords(a: square.Square, b: square.Square, c: square.Square) bool {
@@ -938,8 +1051,17 @@ fn initLegalityContextFor(comptime side: types.Color, pos: *const position.Posit
 /// (either colour's view, unlike the legality context, which is the side to
 /// move's). 0 without a king. Used by the pin-aware SEE.
 pub fn pinnedPieces(pos: *const position.Position, side: types.Color) bitboard.Bitboard {
+    return switch (side) {
+        .white => pinnedPiecesFor(.white, pos),
+        .black => pinnedPiecesFor(.black, pos),
+    };
+}
+
+/// Comptime-side specialization of `pinnedPieces` so `see.Pins.init` folds both
+/// colour offsets into constant struct displacements with no stack round-trip.
+pub inline fn pinnedPiecesFor(comptime side: types.Color, pos: *const position.Position) bitboard.Bitboard {
     const king_square = pos.kingSquare(side) orelse return 0;
-    const enemy = side.other();
+    const enemy = comptime side.other();
     const enemy_queens = pos.pieceBitboard(enemy, .queen);
     return computePinnedPieces(
         pos.occupancy(),
@@ -1730,7 +1852,7 @@ test "fused generation with opponent-only castling rights or an uncapturable en-
     for (uncapturable, 0..) |fen_text, idx| {
         var pos = try fen.parse(fen_text);
         pos.en_passant = .d6;
-        pos.zobrist_key = @import("../core/zobrist.zig").hashPosition(&pos);
+        @import("../core/zobrist.zig").initHashes(&pos);
         try std.testing.expect(pos.en_passant != null and !enPassantCapturable(&pos));
         if (idx == 0) try std.testing.expect(canFuseLegality(&pos));
         try expectGenerationMatchesReference(&pos);

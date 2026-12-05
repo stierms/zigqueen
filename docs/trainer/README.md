@@ -8,8 +8,9 @@ same trainer programs. The patches carry bullet's MIT license.
 
 | Patch | Network | What it builds |
 |---|---|---|
-| `bullet-v2.patch` | 6.4.0 | `zq_v2`: seeded init, float run, resume, export |
-| `bullet-v2-extend.patch` | 6.4.0 | adds `zq_v2 extend`, the full-network QAT stage; applies on top of `bullet-v2.patch` |
+| *(pending archive)* | 6.7.0 | `ZQBC` split-width FT, PosSkip head, hybrid PSQT, full-network QAT (to be added once archived from the training machine) |
+| `bullet-v2.patch` | 6.4.0–6.6.0 | `zq_v2`: seeded init, float run, resume, export |
+| `bullet-v2-extend.patch` | 6.4.0–6.6.0 | adds `zq_v2 extend`, the full-network QAT stage; applies on top of `bullet-v2.patch` |
 | `bullet-bt4-full.patch` | 6.3.0 | `zq_bt4_full`: main run, finish, checkpoint averaging, resume |
 | `bullet-bt4-head-qat.patch` | 6.3.0 | `zq_bt4_head_qat`: head-only QAT stage |
 | `bullet-fullthreats.patch` | 6.0.0–6.2.0 | the original base network's recipe |

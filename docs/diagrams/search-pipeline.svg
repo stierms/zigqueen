@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1536" height="1024" viewBox="0 0 1536 1024" font-family="'DejaVu Sans Mono','JetBrains Mono','Cascadia Code','Consolas',monospace">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#F7A41D"/>
+    </marker>
+    <marker id="arr-soft" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#e0af68"/>
+    </marker>
+  </defs>
+  <rect width="1536" height="1024" fill="#1a1b26"/>
+
+  <!-- title -->
+  <text x="52" y="64" fill="#f5efe0" font-size="28" font-weight="bold">zigqueen &#183; search pipeline</text>
+  <path d="M52 82 h340" stroke="#F7A41D" stroke-width="3"/>
+  <path d="M392 82 l14 -10 l-6 10 l14 -10" stroke="#F7A41D" stroke-width="3" fill="none"/>
+  <text x="1484" y="64" fill="#9aa0b8" font-size="17" text-anchor="end">Lazy SMP &#183; bit-exact at 1 thread</text>
+
+  <!-- UCI box (cx=752) -->
+  <rect x="642" y="106" width="220" height="54" rx="10" fill="#222436" stroke="#F7A41D" stroke-width="2.5"/>
+  <text x="752" y="140" fill="#f5efe0" font-size="22" font-weight="bold" text-anchor="middle">UCI</text>
+  <path d="M752 160 V190" stroke="#F7A41D" stroke-width="2.5" marker-end="url(#arr)"/>
+
+  <!-- iterative deepening + aspiration -->
+  <rect x="452" y="198" width="600" height="68" rx="10" fill="#222436" stroke="#F7A41D" stroke-width="2.5"/>
+  <text x="752" y="230" fill="#f5efe0" font-size="19" font-weight="bold" text-anchor="middle">iterative deepening + aspiration windows</text>
+  <text x="752" y="253" fill="#9aa0b8" font-size="13.5" text-anchor="middle">shared Lazy SMP workers &#183; root node-count ordering</text>
+
+  <!-- time manager (left of root) -->
+  <rect x="52" y="198" width="328" height="68" rx="10" fill="#222436" stroke="#F7A41D" stroke-width="2.5"/>
+  <text x="216" y="229" fill="#f5efe0" font-size="18" font-weight="bold" text-anchor="middle">time manager</text>
+  <text x="216" y="252" fill="#9aa0b8" font-size="12.5" text-anchor="middle">increment-blended + MG clock drain</text>
+  <path d="M388 232 H444" stroke="#F7A41D" stroke-width="2.5" marker-start="url(#arr)" marker-end="url(#arr)"/>
+
+  <!-- Syzygy DTZ (right of root) -->
+  <rect x="1156" y="198" width="328" height="68" rx="10" fill="#222436" stroke="#F7A41D" stroke-width="2.5"/>
+  <text x="1320" y="229" fill="#f5efe0" font-size="18" font-weight="bold" text-anchor="middle">Syzygy DTZ (root)</text>
+  <text x="1320" y="252" fill="#9aa0b8" font-size="13" text-anchor="middle">3&#8211;6 piece exact ranking</text>
+  <path d="M1156 232 H1060" stroke="#F7A41D" stroke-width="2.5" marker-end="url(#arr)"/>
+
+  <!-- arrow down to PVS negamax -->
+  <path d="M752 266 V298" stroke="#F7A41D" stroke-width="2.5" marker-end="url(#arr)"/>
+
+  <!-- PVS negamax main container (x=412..1092, w=680, y=306..668) -->
+  <rect x="412" y="306" width="680" height="362" rx="12" fill="#222436" stroke="#F7A41D" stroke-width="3"/>
+  <text x="752" y="346" fill="#f5efe0" font-size="24" font-weight="bold" text-anchor="middle">PVS negamax</text>
+
+  <!-- inner box 1: pruning -->
+  <rect x="440" y="366" width="624" height="84" rx="8" fill="#1a1b26" stroke="#F7A41D" stroke-width="2"/>
+  <text x="752" y="398" fill="#F7A41D" font-size="17" font-weight="bold" text-anchor="middle">pruning</text>
+  <text x="752" y="427" fill="#f5efe0" font-size="14" text-anchor="middle">null-move (dynamic R) &#183; probcut &#183; RFP &#183; razoring &#183; futility &#183; SEE</text>
+
+  <!-- inner box 2: extensions & reductions -->
+  <rect x="440" y="466" width="624" height="84" rx="8" fill="#1a1b26" stroke="#F7A41D" stroke-width="2"/>
+  <text x="752" y="498" fill="#F7A41D" font-size="17" font-weight="bold" text-anchor="middle">extensions &amp; reductions</text>
+  <text x="752" y="527" fill="#f5efe0" font-size="13.5" text-anchor="middle">LMR &#183; singular (+1/+2/neg/multi-cut) &#183; check &#183; quiet revisit</text>
+
+  <!-- inner box 3: move ordering -->
+  <rect x="440" y="566" width="624" height="80" rx="8" fill="#1a1b26" stroke="#F7A41D" stroke-width="2"/>
+  <text x="752" y="597" fill="#F7A41D" font-size="17" font-weight="bold" text-anchor="middle">move ordering</text>
+  <text x="752" y="625" fill="#f5efe0" font-size="14" text-anchor="middle">TT move &#183; SEE captures &#183; countermove &#183; killers &#183; 5-table history</text>
+
+  <!-- Left sidecar: Syzygy WDL (feeds PVS + qsearch) -->
+  <rect x="52" y="446" width="292" height="94" rx="10" fill="#222436" stroke="#F7A41D" stroke-width="2.5"/>
+  <text x="198" y="484" fill="#f5efe0" font-size="19" font-weight="bold" text-anchor="middle">Syzygy WDL</text>
+  <text x="198" y="510" fill="#9aa0b8" font-size="13.5" text-anchor="middle">3&#8211;6 piece in-search &amp;</text>
+  <text x="198" y="528" fill="#9aa0b8" font-size="13.5" text-anchor="middle">quiescence horizon</text>
+  <path d="M344 493 H404" stroke="#F7A41D" stroke-width="2.5" marker-end="url(#arr)"/>
+  <path d="M198 540 V744 H444" stroke="#F7A41D" stroke-width="2.5" fill="none" marker-end="url(#arr)"/>
+
+  <!-- Right sidecars (x=1156..1484, w=328) -->
+  <!-- 1. TT -->
+  <rect x="1156" y="306" width="328" height="76" rx="10" fill="#222436" stroke="#F7A41D" stroke-width="2.5"/>
+  <text x="1320" y="339" fill="#f5efe0" font-size="18" font-weight="bold" text-anchor="middle">transposition table</text>
+  <text x="1320" y="363" fill="#9aa0b8" font-size="12.5" text-anchor="middle">compact 5-entry cluster &#183; shared</text>
+  <path d="M1100 344 H1148" stroke="#F7A41D" stroke-width="2.5" marker-start="url(#arr)" marker-end="url(#arr)"/>
+
+  <!-- 2. correction history -->
+  <rect x="1156" y="401" width="328" height="76" rx="10" fill="#222436" stroke="#F7A41D" stroke-width="2.5"/>
+  <text x="1320" y="434" fill="#f5efe0" font-size="18" font-weight="bold" text-anchor="middle">correction history</text>
+  <text x="1320" y="458" fill="#9aa0b8" font-size="12" text-anchor="middle">pawn &#183; non-pawn &#183; minor &#183; major &#183; cont</text>
+  <path d="M1100 439 H1148" stroke="#F7A41D" stroke-width="2.5" marker-start="url(#arr)" marker-end="url(#arr)"/>
+
+  <!-- 3. history tables -->
+  <rect x="1156" y="496" width="328" height="76" rx="10" fill="#222436" stroke="#F7A41D" stroke-width="2.5"/>
+  <text x="1320" y="529" fill="#f5efe0" font-size="18" font-weight="bold" text-anchor="middle">history tables</text>
+  <text x="1320" y="553" fill="#9aa0b8" font-size="12" text-anchor="middle">threat main &#183; pawn &#183; 4-ply cont &#183; cap</text>
+  <path d="M1100 534 H1148" stroke="#F7A41D" stroke-width="2.5" marker-start="url(#arr)" marker-end="url(#arr)"/>
+
+  <!-- 4. raw-eval cache -->
+  <rect x="1156" y="591" width="328" height="76" rx="10" fill="#222436" stroke="#F7A41D" stroke-width="2.5"/>
+  <text x="1320" y="624" fill="#f5efe0" font-size="18" font-weight="bold" text-anchor="middle">raw-eval cache</text>
+  <text x="1320" y="648" fill="#9aa0b8" font-size="12.5" text-anchor="middle">per-thread &#183; skips repeat NNUE</text>
+  <path d="M1100 629 H1148" stroke="#F7A41D" stroke-width="2.5" marker-start="url(#arr)" marker-end="url(#arr)"/>
+
+  <!-- qsearch -->
+  <path d="M752 668 V700" stroke="#F7A41D" stroke-width="2.5" marker-end="url(#arr)"/>
+  <rect x="452" y="708" width="600" height="74" rx="10" fill="#222436" stroke="#F7A41D" stroke-width="2.5"/>
+  <text x="752" y="741" fill="#f5efe0" font-size="20" font-weight="bold" text-anchor="middle">quiescence search</text>
+  <text x="752" y="766" fill="#9aa0b8" font-size="13.5" text-anchor="middle">captures &#183; safe check evasions &#183; corrected stand-pat &#183; horizon TB</text>
+
+  <!-- dashed link from correction history to qsearch (stand-pat correction) -->
+  <path d="M1484 439 H1508 V745 H1060" stroke="#e0af68" stroke-width="2" stroke-dasharray="5 4" fill="none" marker-end="url(#arr-soft)"/>
+  <text x="1284" y="735" fill="#e0af68" font-size="13" text-anchor="middle">stand-pat correction</text>
+
+  <!-- NNUE eval -->
+  <path d="M752 782 V816" stroke="#F7A41D" stroke-width="2.5" marker-end="url(#arr)"/>
+  <rect x="452" y="824" width="600" height="78" rx="10" fill="#F7A41D"/>
+  <text x="752" y="859" fill="#1a1b26" font-size="21" font-weight="bold" text-anchor="middle">NNUE evaluation (ZQBC)</text>
+  <text x="752" y="886" fill="#4d3200" font-size="14.5" text-anchor="middle">lazy incremental split-FT &#183; PosSkip head &#183; hybrid PSQT</text>
+
+  <!-- subtle footer -->
+  <text x="1484" y="984" fill="#565b75" font-size="15" text-anchor="end">zigqueen 6.7.0 &#183; pure Zig &#183; zero heap allocations in search</text>
+</svg>

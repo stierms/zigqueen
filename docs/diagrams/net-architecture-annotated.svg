@@ -1,93 +1,144 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1560" height="1040" viewBox="0 0 1560 1040" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace">
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1060" viewBox="0 0 1600 1060" font-family="'DejaVu Sans Mono','JetBrains Mono','Cascadia Code','Consolas',monospace">
   <defs>
     <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0 L10 5 L0 10 z" fill="#F7A41D"/>
     </marker>
+    <marker id="arr-soft" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#e0af68"/>
+    </marker>
   </defs>
-  <rect width="1560" height="1040" fill="#1a1b26"/>
+  <rect width="1600" height="1060" fill="#1a1b26"/>
 
   <!-- title -->
-  <text x="60" y="72" fill="#f5efe0" font-size="30" font-weight="bold">zigqueen &#183; ZQB9 network</text>
-  <path d="M60 92 h330" stroke="#F7A41D" stroke-width="3"/>
-  <path d="M390 92 l14 -10 l-6 10 l14 -10" stroke="#F7A41D" stroke-width="3" fill="none"/>
-  <text x="1500" y="72" fill="#8a8fa3" font-size="18" text-anchor="end">one board &#8594; one centipawn score</text>
+  <text x="52" y="68" fill="#f5efe0" font-size="30" font-weight="bold">zigqueen &#183; ZQBC network</text>
+  <path d="M52 88 h340" stroke="#F7A41D" stroke-width="3"/>
+  <path d="M392 88 l14 -10 l-6 10 l14 -10" stroke="#F7A41D" stroke-width="3" fill="none"/>
+  <text x="1548" y="68" fill="#9aa0b8" font-size="18" text-anchor="end">one board &#8594; one centipawn score</text>
 
-  <!-- input boxes -->
+  <!-- input boxes (x=52..362, w=310) -->
   <g>
-    <rect x="60" y="150" width="300" height="120" rx="10" fill="none" stroke="#F7A41D" stroke-width="3"/>
-    <text x="210" y="196" fill="#f5efe0" font-size="22" text-anchor="middle">HalfKA-8 features</text>
-    <text x="210" y="228" fill="#F7A41D" font-size="22" text-anchor="middle">6,144 / persp</text>
-    <text x="210" y="252" fill="#8a8fa3" font-size="16" text-anchor="middle">768 &#215; 8 king buckets, mirrored</text>
+    <!-- full threats (top, feeds Block A only) -->
+    <rect x="52" y="136" width="310" height="108" rx="10" fill="#222436" stroke="#F7A41D" stroke-width="2.5"/>
+    <text x="207" y="172" fill="#f5efe0" font-size="19" font-weight="bold" text-anchor="middle">full threats</text>
+    <text x="207" y="201" fill="#F7A41D" font-size="18" text-anchor="middle">60,144 / persp</text>
+    <text x="207" y="227" fill="#9aa0b8" font-size="13" text-anchor="middle">attacker &#8594; victim, i8 (Block A)</text>
 
-    <rect x="60" y="310" width="300" height="120" rx="10" fill="none" stroke="#F7A41D" stroke-width="3"/>
-    <text x="210" y="356" fill="#f5efe0" font-size="22" text-anchor="middle">threat features</text>
-    <text x="210" y="388" fill="#F7A41D" font-size="20" text-anchor="middle">60,144 / persp</text>
-    <text x="210" y="412" fill="#8a8fa3" font-size="16" text-anchor="middle">attacker &#8594; target relations, i8 rows</text>
+    <!-- HalfKA-32 (middle, feeds Block A + B) -->
+    <rect x="52" y="266" width="310" height="108" rx="10" fill="#222436" stroke="#F7A41D" stroke-width="2.5"/>
+    <text x="207" y="302" fill="#f5efe0" font-size="19" font-weight="bold" text-anchor="middle">HalfKA-32</text>
+    <text x="207" y="331" fill="#F7A41D" font-size="18" text-anchor="middle">24,576 / persp</text>
+    <text x="207" y="357" fill="#9aa0b8" font-size="13" text-anchor="middle">768 &#215; 32 mirrored king buckets</text>
+
+    <!-- pawn pairs PP1 (bottom, feeds Block A + B) -->
+    <rect x="52" y="396" width="310" height="108" rx="10" fill="#222436" stroke="#F7A41D" stroke-width="2.5"/>
+    <text x="207" y="432" fill="#f5efe0" font-size="19" font-weight="bold" text-anchor="middle">pawn pairs (PP1)</text>
+    <text x="207" y="461" fill="#F7A41D" font-size="16" text-anchor="middle">1,488 / persp (1,278 live)</text>
+    <text x="207" y="487" fill="#9aa0b8" font-size="13" text-anchor="middle">same / adjacent files, i8 rows</text>
   </g>
 
-  <!-- accumulator -->
-  <path d="M360 210 H430" stroke="#F7A41D" stroke-width="3" marker-end="url(#arr)"/>
-  <path d="M360 370 H430" stroke="#F7A41D" stroke-width="3" marker-end="url(#arr)"/>
+  <!-- split-width accumulator (x=426..778, w=352, y=136..504) -->
   <g>
-    <rect x="440" y="150" width="300" height="280" rx="10" fill="#F7A41D"/>
-    <text x="590" y="230" fill="#1a1b26" font-size="26" font-weight="bold" text-anchor="middle">accumulator</text>
-    <text x="590" y="266" fill="#1a1b26" font-size="24" text-anchor="middle">1024 &#215; i16</text>
-    <text x="590" y="300" fill="#1a1b26" font-size="18" text-anchor="middle">two perspectives (stm / ntm)</text>
-    <text x="590" y="350" fill="#5c3d00" font-size="16" text-anchor="middle">incremental: applyMove edits,</text>
-    <text x="590" y="374" fill="#5c3d00" font-size="16" text-anchor="middle">lazy materialization, finny refresh</text>
+    <rect x="426" y="136" width="352" height="368" rx="12" fill="#222436" stroke="#F7A41D" stroke-width="2.5"/>
+    <text x="602" y="169" fill="#f5efe0" font-size="16" font-weight="bold" text-anchor="middle">split accumulator &#183; 1536 &#215; i16</text>
+    <text x="602" y="191" fill="#9aa0b8" font-size="13" text-anchor="middle">two perspectives (stm / ntm)</text>
+
+    <!-- Block A -->
+    <rect x="448" y="206" width="308" height="122" rx="8" fill="#F7A41D"/>
+    <text x="602" y="242" fill="#1a1b26" font-size="19" font-weight="bold" text-anchor="middle">Block A &#183; 1024 &#215; i16</text>
+    <text x="602" y="272" fill="#1a1b26" font-size="15" text-anchor="middle">HalfKA + PP1 + threats</text>
+    <text x="602" y="303" fill="#4d3200" font-size="12.5" text-anchor="middle">incremental deltas + finny refresh</text>
+
+    <!-- Block B -->
+    <rect x="448" y="344" width="308" height="108" rx="8" fill="#e0af68"/>
+    <text x="602" y="379" fill="#1a1b26" font-size="19" font-weight="bold" text-anchor="middle">Block B &#183; 512 &#215; i16</text>
+    <text x="602" y="407" fill="#1a1b26" font-size="15" text-anchor="middle">HalfKA + PP1 only</text>
+    <text x="602" y="434" fill="#4d3200" font-size="12.5" text-anchor="middle">zero threat loads or adds</text>
+
+    <text x="602" y="484" fill="#9aa0b8" font-size="12.5" text-anchor="middle">lazy materialization &#183; compact i8 HalfKA</text>
   </g>
 
-  <!-- activation -->
-  <path d="M740 290 H810" stroke="#F7A41D" stroke-width="3" marker-end="url(#arr)"/>
+  <!-- clean arrows: inputs -> split accumulator -->
+  <!-- threats -> Block A only -->
+  <path d="M362 190 H404 V244 H440" stroke="#F7A41D" stroke-width="2.5" fill="none" marker-end="url(#arr)"/>
+  <!-- HalfKA + PP1 shared rail -> Block A & Block B -->
+  <path d="M362 320 H390" stroke="#F7A41D" stroke-width="2.5" fill="none"/>
+  <path d="M362 450 H390" stroke="#F7A41D" stroke-width="2.5" fill="none"/>
+  <path d="M390 286 V450" stroke="#F7A41D" stroke-width="2.5" fill="none"/>
+  <path d="M390 286 H440" stroke="#F7A41D" stroke-width="2.5" fill="none" marker-end="url(#arr)"/>
+  <path d="M390 398 H440" stroke="#F7A41D" stroke-width="2.5" fill="none" marker-end="url(#arr)"/>
+
+  <!-- rounded pairwise activation (x=832..1116, w=284, y=224..416) -->
+  <path d="M778 320 H824" stroke="#F7A41D" stroke-width="2.5" marker-end="url(#arr)"/>
   <g>
-    <rect x="820" y="220" width="290" height="140" rx="10" fill="none" stroke="#F7A41D" stroke-width="3"/>
-    <text x="965" y="268" fill="#f5efe0" font-size="22" text-anchor="middle">CReLU + pairwise mul</text>
-    <text x="965" y="300" fill="#F7A41D" font-size="22" text-anchor="middle">768 &#215; u8 / persp</text>
-    <text x="965" y="330" fill="#8a8fa3" font-size="16" text-anchor="middle">combine stm|ntm &#8594; 1024 &#215; u8</text>
+    <rect x="832" y="224" width="284" height="192" rx="10" fill="#222436" stroke="#F7A41D" stroke-width="2.5"/>
+    <text x="974" y="264" fill="#f5efe0" font-size="18" font-weight="bold" text-anchor="middle">rounded pairwise</text>
+    <text x="974" y="294" fill="#F7A41D" font-size="15.5" text-anchor="middle">((a &#215; b) + 128) &gt;&gt; 8</text>
+    <text x="974" y="328" fill="#f5efe0" font-size="14" text-anchor="middle">Block A: 512 | Block B: 256</text>
+    <text x="974" y="360" fill="#F7A41D" font-size="17" text-anchor="middle">768 &#215; u8 / persp</text>
+    <text x="974" y="392" fill="#9aa0b8" font-size="13.5" text-anchor="middle">stm | ntm &#8594; 1536 &#215; u8</text>
   </g>
 
-  <!-- layerstack -->
-  <path d="M1110 290 H1180" stroke="#F7A41D" stroke-width="3" marker-end="url(#arr)"/>
+  <!-- PosSkip layerstack (x=1170..1548, w=378, y=136..520) -->
+  <path d="M1116 320 H1162" stroke="#F7A41D" stroke-width="2.5" marker-end="url(#arr)"/>
   <g>
-    <rect x="1190" y="150" width="310" height="360" rx="10" fill="none" stroke="#F7A41D" stroke-width="3" stroke-dasharray="7 5"/>
-    <text x="1345" y="188" fill="#8a8fa3" font-size="16" text-anchor="middle">&#215; 8 material buckets (piece count)</text>
+    <rect x="1170" y="136" width="378" height="384" rx="12" fill="#222436" stroke="#F7A41D" stroke-width="2.5" stroke-dasharray="7 5"/>
+    <text x="1359" y="168" fill="#9aa0b8" font-size="14.5" text-anchor="middle">&#215; 8 material buckets (piece count)</text>
 
-    <rect x="1240" y="210" width="210" height="64" rx="8" fill="#F7A41D"/>
-    <text x="1345" y="250" fill="#1a1b26" font-size="21" font-weight="bold" text-anchor="middle">L1: 1024 &#8594; 16 (i8)</text>
+    <!-- L1 -->
+    <rect x="1194" y="186" width="274" height="62" rx="8" fill="#F7A41D"/>
+    <text x="1331" y="224" fill="#1a1b26" font-size="18" font-weight="bold" text-anchor="middle">L1: 1536 &#8594; 16 (i8)</text>
 
-    <path d="M1345 274 V300" stroke="#F7A41D" stroke-width="3" marker-end="url(#arr)"/>
-    <rect x="1240" y="306" width="210" height="64" rx="8" fill="#F7A41D"/>
-    <text x="1345" y="346" fill="#1a1b26" font-size="21" font-weight="bold" text-anchor="middle">L2: 16 &#8594; 32 (f32)</text>
+    <path d="M1331 248 V288" stroke="#F7A41D" stroke-width="2.5" marker-end="url(#arr)"/>
+    <text x="1343" y="274" fill="#9aa0b8" font-size="13" text-anchor="start">[c1, c1&#178;] (32)</text>
 
-    <path d="M1345 370 V396" stroke="#F7A41D" stroke-width="3" marker-end="url(#arr)"/>
-    <rect x="1240" y="402" width="210" height="64" rx="8" fill="#F7A41D"/>
-    <text x="1345" y="442" fill="#1a1b26" font-size="21" font-weight="bold" text-anchor="middle">L3: 32 &#8594; 1</text>
+    <!-- L2 -->
+    <rect x="1194" y="296" width="274" height="62" rx="8" fill="#F7A41D"/>
+    <text x="1331" y="334" fill="#1a1b26" font-size="18" font-weight="bold" text-anchor="middle">L2: 32 &#8594; 32 (f32)</text>
 
-    <text x="1345" y="492" fill="#8a8fa3" font-size="16" text-anchor="middle">squared-CReLU between layers</text>
+    <path d="M1331 358 V398" stroke="#F7A41D" stroke-width="2.5" marker-end="url(#arr)"/>
+    <text x="1343" y="384" fill="#9aa0b8" font-size="13" text-anchor="start">c2&#178; (32)</text>
+
+    <!-- L3 -->
+    <rect x="1194" y="406" width="274" height="62" rx="8" fill="#F7A41D"/>
+    <text x="1331" y="444" fill="#1a1b26" font-size="18" font-weight="bold" text-anchor="middle">L3: 32 + 16 &#8594; 1 (f32)</text>
+
+    <!-- linear skip arrow from L1 -> L3 -->
+    <path d="M1468 217 H1520 V437 H1476" stroke="#e0af68" stroke-width="2.5" stroke-dasharray="5 4" fill="none" marker-end="url(#arr-soft)"/>
+    <text x="1508" y="334" fill="#e0af68" font-size="12.5" text-anchor="middle" transform="rotate(-90 1508 334)">skip c1 (16)</text>
+
+    <text x="1359" y="500" fill="#9aa0b8" font-size="13.5" text-anchor="middle">PosSkip: c = clamp(z, 0, 1) &#183; QB = 128</text>
   </g>
 
-  <!-- psqt path -->
+  <!-- Hybrid PSQT head (x=426..1116, w=690, y=574..702) -->
+  <path d="M207 504 V638 H418" stroke="#F7A41D" stroke-width="2.5" fill="none" marker-end="url(#arr)"/>
+  <text x="220" y="624" fill="#9aa0b8" font-size="13">all 3 input families</text>
   <g>
-    <rect x="420" y="560" width="340" height="120" rx="10" fill="none" stroke="#F7A41D" stroke-width="3"/>
-    <text x="590" y="606" fill="#f5efe0" font-size="22" text-anchor="middle">PSQT head</text>
-    <text x="590" y="638" fill="#F7A41D" font-size="20" text-anchor="middle">per-feature scalar &#215; 8 buckets</text>
-    <text x="590" y="662" fill="#8a8fa3" font-size="16" text-anchor="middle">maintained incrementally, linear path</text>
-  </g>
-  <path d="M360 430 L360 620 L430 620" stroke="#F7A41D" stroke-width="3" fill="none" marker-end="url(#arr)"/>
+    <rect x="426" y="574" width="690" height="128" rx="10" fill="#222436" stroke="#F7A41D" stroke-width="2.5"/>
+    <text x="771" y="608" fill="#f5efe0" font-size="18" font-weight="bold" text-anchor="middle">hybrid PSQT head (incremental linear path)</text>
 
-  <!-- combine -->
-  <circle cx="1345" cy="640" r="66" fill="#F7A41D"/>
-  <text x="1345" y="633" fill="#1a1b26" font-size="24" font-weight="bold" text-anchor="middle">eval</text>
-  <text x="1345" y="661" fill="#5c3d00" font-size="16" text-anchor="middle">centipawns</text>
-  <path d="M1345 510 V564" stroke="#F7A41D" stroke-width="3" marker-end="url(#arr)"/>
-  <path d="M740 620 H1269" stroke="#F7A41D" stroke-width="3" marker-end="url(#arr)"/>
+    <rect x="450" y="626" width="346" height="56" rx="8" fill="#1a1b26" stroke="#e0af68" stroke-width="1.8"/>
+    <text x="623" y="651" fill="#F7A41D" font-size="15" font-weight="bold" text-anchor="middle">HalfKA + pawn pairs</text>
+    <text x="623" y="672" fill="#9aa0b8" font-size="13" text-anchor="middle">8 material buckets &#183; packed i16</text>
+
+    <rect x="812" y="626" width="280" height="56" rx="8" fill="#1a1b26" stroke="#e0af68" stroke-width="1.8"/>
+    <text x="952" y="651" fill="#F7A41D" font-size="15" font-weight="bold" text-anchor="middle">full threats</text>
+    <text x="952" y="672" fill="#9aa0b8" font-size="13" text-anchor="middle">1 shared bucket &#183; i32</text>
+  </g>
+
+  <!-- combine node -->
+  <circle cx="1359" cy="638" r="64" fill="#F7A41D"/>
+  <text x="1359" y="633" fill="#1a1b26" font-size="24" font-weight="bold" text-anchor="middle">eval</text>
+  <text x="1359" y="659" fill="#4d3200" font-size="15" text-anchor="middle">centipawns</text>
+  <text x="1359" y="726" fill="#9aa0b8" font-size="14" text-anchor="middle">(L3 + PSQT) &#215; scale (41%)</text>
+  <path d="M1359 520 V566" stroke="#F7A41D" stroke-width="2.5" marker-end="url(#arr)"/>
+  <path d="M1116 638 H1287" stroke="#F7A41D" stroke-width="2.5" marker-end="url(#arr)"/>
 
   <!-- footer facts -->
-  <path d="M60 760 h1440" stroke="#2e3040" stroke-width="2"/>
-  <text x="60" y="810" fill="#f5efe0" font-size="20" font-weight="bold">why it is fast</text>
-  <text x="60" y="848" fill="#8a8fa3" font-size="18">&#8226; a move changes few features &#8594; the accumulator updates by row add/sub, never a full forward pass</text>
-  <text x="60" y="880" fill="#8a8fa3" font-size="18">&#8226; threat deltas are computed by an incremental algorithm (attacks are non-local; no piece-list diff suffices)</text>
-  <text x="60" y="912" fill="#8a8fa3" font-size="18">&#8226; nodes that never evaluate (TT cutoffs) skip accumulator work entirely; a raw-eval cache skips repeat evals</text>
-  <text x="60" y="944" fill="#8a8fa3" font-size="18">&#8226; integer SIMD (@Vector &#8594; AVX-512/AVX2/NEON) is bit-exact: identical eval on every target</text>
-  <text x="1500" y="990" fill="#3d3f52" font-size="15" text-anchor="end">net: 74.6 MB embedded (ZQB9) &#183; trained from scratch with extended bullet on published Stockfish datasets</text>
+  <path d="M52 764 h1496" stroke="#2e3044" stroke-width="2"/>
+  <text x="52" y="810" fill="#f5efe0" font-size="20" font-weight="bold">why it is fast</text>
+  <text x="52" y="846" fill="#9aa0b8" font-size="17">&#8226; split-width FT skips all threat loads and adds on the 512-wide Block B</text>
+  <text x="52" y="878" fill="#9aa0b8" font-size="17">&#8226; incremental row edits, ray-space threat deltas, and a 64-slot finny cache avoid full refreshes</text>
+  <text x="52" y="910" fill="#9aa0b8" font-size="17">&#8226; compact i8 HalfKA with inline outlier tail and load-time col-pair permutation cut L1/L2 traffic</text>
+  <text x="52" y="942" fill="#9aa0b8" font-size="17">&#8226; lazy materialization, raw-eval cache, and bit-exact SIMD (AVX-512 / AVX-VNNI / AVX2 / NEON)</text>
+  <text x="1548" y="1016" fill="#565b75" font-size="15" text-anchor="end">net: 140.7 MB embedded (ZQBC) &#183; full-network QAT &#183; trained from scratch with bullet on public BT4-relabelled datasets</text>
 </svg>

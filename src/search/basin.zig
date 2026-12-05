@@ -32,65 +32,73 @@ pub const SEE_PRUNE_QUIETS = true;
 /// `progress_floor` at this value switches the clock pressure off exactly: no
 /// ordinary eval lies beyond it (score.ORDINARY_SCORE_LIMIT is below).
 pub const PROGRESS_FLOOR_OFF: i32 = 30_000;
-pub const ASPIRATION_INITIAL_CP: i32 = 8;
+pub const ASPIRATION_INITIAL_CP: i32 = 14;
 
 const LMR_MAX_D: usize = 64;
 const LMR_MAX_M: usize = 64;
 
 pub const Params = struct {
     // Decimal LMR coefficients in integer 1/1000 units.
-    lmr_quiet_base_1000: i32 = 832,
-    lmr_quiet_divisor_1000: i32 = 1686,
-    lmr_noisy_base_1000: i32 = -100,
-    lmr_noisy_divisor_1000: i32 = 2490,
+    lmr_quiet_base_1000: i32 = 826,
+    lmr_quiet_divisor_1000: i32 = 1690,
+    lmr_noisy_base_1000: i32 = -104,
+    lmr_noisy_divisor_1000: i32 = 2534,
 
     // Fractional reduction adjustments in 1/1024-ply units.
     lmr_base_adjust: i32 = -37,
-    lmr_non_pv_adjust: i32 = 1307,
-    lmr_noisy_history_coeff: i32 = 423,
-    lmr_quiet_history_coeff: i32 = 447,
-    lmr_improving_adjust: i32 = -1195,
+    lmr_non_pv_adjust: i32 = 1301,
+    lmr_noisy_history_coeff: i32 = 420,
+    lmr_quiet_history_coeff: i32 = 437,
+    lmr_improving_adjust: i32 = -1212,
     lmr_check_adjust: i32 = -852,
-    lmr_cut_adjust: i32 = 1945,
+    lmr_cut_adjust: i32 = 1986,
     lmr_noisy_tt_move_adjust: i32 = 1081,
     lmr_alpha_raise_adjust: i32 = 597,
     lmr_move_number_adjust: i32 = -42,
     lmr_tt_pv_adjust: i32 = -1146,
     lmr_tt_pv_fail_low_adjust: i32 = 1054,
     lmr_depth_tt_pv_offset: i32 = 726,
+    lmr_opp_worsening: i32 = -384,
+    lmr_cutoff_adjust: i32 = 1024,
+    lmr_killer_adjust: i32 = 0,
+    lmr_eval_coeff: i32 = 0,
+    probcut_margin: i32 = 200,
+    deeper_base: i32 = 75,
+    deeper_per_depth: i32 = 3,
 
     // Published-margin units; scaled once by unit_percent at use.
-    nmp_margin_base: i32 = 207,
-    nmp_margin_depth_coeff: i32 = 1357,
+    nmp_margin_base: i32 = 213,
+    nmp_margin_depth_coeff: i32 = 1327,
     nmp_margin_improving_coeff: i32 = 38,
-    nmp_reduction_base: i32 = 8,
-    nmp_reduction_depth_divisor: i32 = 5,
+    nmp_reduction_base: i32 = 3,
+    nmp_reduction_depth_divisor: i32 = 3,
+    nmp_reduction_eval_div: i32 = 180,
 
     lmp_base: i32 = 3,
     lmp_quadratic: i32 = 1,
     lmp_non_improving_divisor: i32 = 2,
 
-    rfp_linear: i32 = 79,
+    rfp_linear: i32 = 77,
     rfp_quadratic: i32 = 7,
-    rfp_improving_coeff: i32 = 72,
+    rfp_improving_coeff: i32 = 70,
     rfp_max_depth: i32 = 12,
 
-    history_prune_linear: i32 = -2653,
-    history_prune_base: i32 = -1345,
+    history_prune_linear: i32 = -2645,
+    history_prune_base: i32 = -1358,
     history_prune_lmr_depth_max: i32 = 5,
 
-    futility_base: i32 = 240,
-    futility_per_depth: i32 = 75,
+    futility_base: i32 = 242,
+    futility_per_depth: i32 = 74,
     futility_lmr_depth_max: i32 = 8,
     futility_alpha_cap: i32 = 500,
 
-    see_quiet_coeff: i32 = -20,
-    see_noisy_per_depth: i32 = -126,
+    see_quiet_coeff: i32 = -21,
+    see_noisy_per_depth: i32 = -116,
 
-    history_bonus_per_depth: i32 = 277,
-    history_bonus_offset: i32 = -575,
+    history_bonus_per_depth: i32 = 285,
+    history_bonus_offset: i32 = -558,
     history_bonus_cap: i32 = 2723,
-    history_malus_per_depth: i32 = 307,
+    history_malus_per_depth: i32 = 313,
     history_malus_offset: i32 = -245,
     history_malus_cap: i32 = 1027,
 
@@ -126,7 +134,7 @@ pub const Params = struct {
 
     // Fail-soft returns (A3b): an RFP or stand-pat cutoff returns beta moved
     // toward the eval by this many sixteenths of the gap (fail_soft.zig).
-    rfp_softness: i32 = 6,
+    rfp_softness: i32 = 7,
     standpat_softness: i32 = 9,
     // Correction history (A3c, history.zig): relative class weights of the
     // applied average, applied scale (64 = 1.0), learning steps and the cap
@@ -135,12 +143,12 @@ pub const Params = struct {
     corr_weight_nonpawn: i32 = 16,
     corr_weight_minor: i32 = 17,
     corr_weight_major: i32 = 16,
-    corr_apply_scale: i32 = 77,
+    corr_apply_scale: i32 = 96,
     /// Class entries move min(depth, 16) * corr_step / 1024 of the gap.
     corr_step: i32 = 16,
     /// The bucket mean moves corr_mean_step / 4096 of the gap.
     corr_mean_step: i32 = 15,
-    corr_target_cap: i32 = 128,
+    corr_target_cap: i32 = 256,
     /// Continuation classes (previous move, move before that).
     corr_weight_cont1: i32 = 14,
     corr_weight_cont2: i32 = 16,
@@ -148,7 +156,7 @@ pub const Params = struct {
     // Uncertainty (bundle step 2): |correction| makes pruning and reduction
     // less aggressive. RFP and quiet futility margins grow by |c| * unc / 16;
     // LMR loses lmr_complexity_coeff / 1024 ply per cp of |c|.
-    unc_rfp: i32 = 8,
+    unc_rfp: i32 = 9,
     unc_futility: i32 = 7,
     lmr_complexity_coeff: i32 = 10,
 
@@ -238,8 +246,12 @@ pub const Params = struct {
         return @max(margin, 0);
     }
 
-    pub inline fn nmpReduction(self: *const Params, depth: u16) u16 {
-        const reduction = self.nmp_reduction_base + @divTrunc(@as(i32, depth), self.nmp_reduction_depth_divisor);
+    pub inline fn nmpReduction(self: *const Params, depth: u16, eval_excess: i32) u16 {
+        const eval_bonus: i32 = if (self.nmp_reduction_eval_div > 0)
+            std.math.clamp(@divTrunc(eval_excess, self.nmp_reduction_eval_div), 0, 3)
+        else
+            0;
+        const reduction = self.nmp_reduction_base + @divTrunc(@as(i32, depth), self.nmp_reduction_depth_divisor) + eval_bonus;
         return @intCast(@min(reduction, @as(i32, depth)));
     }
 
@@ -283,10 +295,7 @@ pub const Params = struct {
         const m = @min(in.move_number, LMR_MAX_M - 1);
         var r = table_value + self.lmr_base_adjust;
         if (!in.pv_node) r += self.lmr_non_pv_adjust;
-        // The original tuning coordinate used 423 as its zero point. Keep that
-        // coordinate compatible with existing checkpoints; both flavours now
-        // apply the same effective coefficient to the same history input.
-        const history_coeff = if (in.is_noisy) self.lmr_noisy_history_coeff - 423 else self.lmr_quiet_history_coeff;
+        const history_coeff = if (in.is_noisy) self.lmr_noisy_history_coeff else self.lmr_quiet_history_coeff;
         r -= @divTrunc(in.history * history_coeff, 4096);
         if (in.improving) r += self.lmr_improving_adjust;
         if (in.gives_check) r += self.lmr_check_adjust;
@@ -431,8 +440,8 @@ pub fn nmpMargin(depth: u16, improving: bool) i32 {
     return defaults.nmpMargin(depth, improving);
 }
 
-pub fn nmpReduction(depth: u16) u16 {
-    return defaults.nmpReduction(depth);
+pub fn nmpReduction(depth: u16, eval_excess: i32) u16 {
+    return defaults.nmpReduction(depth, eval_excess);
 }
 
 pub fn lmpThreshold(depth: u16, improving: bool) usize {
@@ -488,7 +497,7 @@ pub const specs = [_]Spec{
     .{ .uci_name = "BasinLmrBaseAdjust", .field = "lmr_base_adjust", .default = defaults.lmr_base_adjust, .min = -111, .max = 37, .unit = "1/1024 ply" },
     .{ .uci_name = "BasinLmrNonPvAdjust", .field = "lmr_non_pv_adjust", .default = defaults.lmr_non_pv_adjust, .min = 535, .max = 1604, .unit = "1/1024 ply" },
     .{ .uci_name = "BasinLmrNoisyHistoryCoeff", .field = "lmr_noisy_history_coeff", .default = defaults.lmr_noisy_history_coeff, .min = 212, .max = 635, .unit = "numerator" },
-    .{ .uci_name = "BasinLmrQuietHistoryCoeff", .field = "lmr_quiet_history_coeff", .default = defaults.lmr_quiet_history_coeff, .min = 224, .max = 671, .unit = "numerator" },
+    .{ .uci_name = "BasinLmrQuietHistoryCoeff", .field = "lmr_quiet_history_coeff", .default = defaults.lmr_quiet_history_coeff, .min = 120, .max = 671, .unit = "numerator" },
     .{ .uci_name = "BasinLmrImprovingAdjust", .field = "lmr_improving_adjust", .default = defaults.lmr_improving_adjust, .min = -1863, .max = -621, .unit = "1/1024 ply" },
     .{ .uci_name = "BasinLmrCheckAdjust", .field = "lmr_check_adjust", .default = defaults.lmr_check_adjust, .min = -1278, .max = -426, .unit = "1/1024 ply" },
     .{ .uci_name = "BasinLmrCutAdjust", .field = "lmr_cut_adjust", .default = defaults.lmr_cut_adjust, .min = 973, .max = 2918, .unit = "1/1024 ply" },
@@ -498,11 +507,19 @@ pub const specs = [_]Spec{
     .{ .uci_name = "BasinLmrTtPvAdjust", .field = "lmr_tt_pv_adjust", .default = defaults.lmr_tt_pv_adjust, .min = -1719, .max = -573, .unit = "1/1024 ply" },
     .{ .uci_name = "BasinLmrTtPvFailLowAdjust", .field = "lmr_tt_pv_fail_low_adjust", .default = defaults.lmr_tt_pv_fail_low_adjust, .min = 527, .max = 1581, .unit = "1/1024 ply" },
     .{ .uci_name = "BasinLmrDepthTtPvOffset", .field = "lmr_depth_tt_pv_offset", .default = defaults.lmr_depth_tt_pv_offset, .min = 363, .max = 1089, .unit = "1/1024 ply" },
+    .{ .uci_name = "BasinLmrOppWorsening", .field = "lmr_opp_worsening", .default = defaults.lmr_opp_worsening, .min = -1024, .max = 0, .unit = "1/1024 ply" },
+    .{ .uci_name = "BasinLmrCutoffAdjust", .field = "lmr_cutoff_adjust", .default = defaults.lmr_cutoff_adjust, .min = 0, .max = 2048, .unit = "1/1024 ply" },
+    .{ .uci_name = "BasinLmrKillerAdjust", .field = "lmr_killer_adjust", .default = defaults.lmr_killer_adjust, .min = -1536, .max = 512, .unit = "1/1024 ply" },
+    .{ .uci_name = "BasinLmrEvalCoeff", .field = "lmr_eval_coeff", .default = defaults.lmr_eval_coeff, .min = -128, .max = 256, .unit = "1/1024 ply per 32cp" },
+    .{ .uci_name = "BasinProbcutMargin", .field = "probcut_margin", .default = defaults.probcut_margin, .min = 100, .max = 360, .unit = "cp" },
+    .{ .uci_name = "BasinDeeperBase", .field = "deeper_base", .default = defaults.deeper_base, .min = 20, .max = 180, .unit = "cp" },
+    .{ .uci_name = "BasinDeeperPerDepth", .field = "deeper_per_depth", .default = defaults.deeper_per_depth, .min = 0, .max = 12, .unit = "cp/depth" },
     .{ .uci_name = "BasinNmpMarginBase", .field = "nmp_margin_base", .default = defaults.nmp_margin_base, .min = 107, .max = 320, .unit = "published margin" },
     .{ .uci_name = "BasinNmpMarginDepthCoeff", .field = "nmp_margin_depth_coeff", .default = defaults.nmp_margin_depth_coeff, .min = 641, .max = 1922, .unit = "published numerator" },
     .{ .uci_name = "BasinNmpMarginImprovingCoeff", .field = "nmp_margin_improving_coeff", .default = defaults.nmp_margin_improving_coeff, .min = 0, .max = 82, .unit = "published margin" },
-    .{ .uci_name = "BasinNmpReductionBase", .field = "nmp_reduction_base", .default = defaults.nmp_reduction_base, .min = 3, .max = 9, .unit = "plies" },
+    .{ .uci_name = "BasinNmpReductionBase", .field = "nmp_reduction_base", .default = defaults.nmp_reduction_base, .min = 2, .max = 9, .unit = "plies" },
     .{ .uci_name = "BasinNmpReductionDepthDivisor", .field = "nmp_reduction_depth_divisor", .default = defaults.nmp_reduction_depth_divisor, .min = 2, .max = 8, .unit = "depth divisor" },
+    .{ .uci_name = "BasinNmpReductionEvalDiv", .field = "nmp_reduction_eval_div", .default = defaults.nmp_reduction_eval_div, .min = 0, .max = 600, .unit = "cp per ply (0=off)" },
     .{ .uci_name = "BasinLmpBase", .field = "lmp_base", .default = defaults.lmp_base, .min = 0, .max = 6, .unit = "moves" },
     .{ .uci_name = "BasinLmpQuadratic", .field = "lmp_quadratic", .default = defaults.lmp_quadratic, .min = 0, .max = 3, .unit = "moves/depth^2" },
     .{ .uci_name = "BasinLmpNonImprovingDivisor", .field = "lmp_non_improving_divisor", .default = defaults.lmp_non_improving_divisor, .min = 1, .max = 4, .unit = "divisor" },
@@ -510,8 +527,8 @@ pub const specs = [_]Spec{
     .{ .uci_name = "BasinRfpQuadratic", .field = "rfp_quadratic", .default = defaults.rfp_quadratic, .min = 3, .max = 11, .unit = "published margin/depth^2" },
     .{ .uci_name = "BasinRfpImprovingCoeff", .field = "rfp_improving_coeff", .default = defaults.rfp_improving_coeff, .min = 0, .max = 150, .unit = "published margin" },
     .{ .uci_name = "BasinRfpMaxDepth", .field = "rfp_max_depth", .default = defaults.rfp_max_depth, .min = 6, .max = 18, .unit = "plies" },
-    .{ .uci_name = "BasinHistoryPruneLinear", .field = "history_prune_linear", .default = defaults.history_prune_linear, .min = -3363, .max = -1121, .unit = "history points/depth" },
-    .{ .uci_name = "BasinHistoryPruneBase", .field = "history_prune_base", .default = defaults.history_prune_base, .min = -2630, .max = 0, .unit = "history points" },
+    .{ .uci_name = "BasinHistoryPruneLinear", .field = "history_prune_linear", .default = defaults.history_prune_linear, .min = -6000, .max = -800, .unit = "history points/depth" },
+    .{ .uci_name = "BasinHistoryPruneBase", .field = "history_prune_base", .default = defaults.history_prune_base, .min = -4500, .max = 0, .unit = "history points" },
     .{ .uci_name = "BasinHistoryPruneLmrDepthMax", .field = "history_prune_lmr_depth_max", .default = defaults.history_prune_lmr_depth_max, .min = 2, .max = 8, .unit = "plies" },
     .{ .uci_name = "BasinFutilityBase", .field = "futility_base", .default = defaults.futility_base, .min = 137, .max = 411, .unit = "published margin" },
     .{ .uci_name = "BasinFutilityPerDepth", .field = "futility_per_depth", .default = defaults.futility_per_depth, .min = 34, .max = 102, .unit = "published margin/depth" },
@@ -541,10 +558,10 @@ pub const specs = [_]Spec{
     .{ .uci_name = "CorrWeightNonPawn", .field = "corr_weight_nonpawn", .default = defaults.corr_weight_nonpawn, .min = 0, .max = 64, .unit = "relative weight (each colour)" },
     .{ .uci_name = "CorrWeightMinor", .field = "corr_weight_minor", .default = defaults.corr_weight_minor, .min = 0, .max = 64, .unit = "relative weight" },
     .{ .uci_name = "CorrWeightMajor", .field = "corr_weight_major", .default = defaults.corr_weight_major, .min = 0, .max = 64, .unit = "relative weight" },
-    .{ .uci_name = "CorrApplyScale", .field = "corr_apply_scale", .default = defaults.corr_apply_scale, .min = 0, .max = 128, .unit = "1/64" },
+    .{ .uci_name = "CorrApplyScale", .field = "corr_apply_scale", .default = defaults.corr_apply_scale, .min = 0, .max = 160, .unit = "1/64" },
     .{ .uci_name = "CorrStep", .field = "corr_step", .default = defaults.corr_step, .min = 4, .max = 48, .unit = "1/1024 per depth" },
     .{ .uci_name = "CorrMeanStep", .field = "corr_mean_step", .default = defaults.corr_mean_step, .min = 4, .max = 64, .unit = "1/4096" },
-    .{ .uci_name = "CorrTargetCap", .field = "corr_target_cap", .default = defaults.corr_target_cap, .min = 32, .max = 256, .unit = "cp" },
+    .{ .uci_name = "CorrTargetCap", .field = "corr_target_cap", .default = defaults.corr_target_cap, .min = 32, .max = 512, .unit = "cp" },
     .{ .uci_name = "CorrWeightCont1", .field = "corr_weight_cont1", .default = defaults.corr_weight_cont1, .min = 0, .max = 64, .unit = "relative weight" },
     .{ .uci_name = "CorrWeightCont2", .field = "corr_weight_cont2", .default = defaults.corr_weight_cont2, .min = 0, .max = 64, .unit = "relative weight" },
     .{ .uci_name = "UncRfp", .field = "unc_rfp", .default = defaults.unc_rfp, .min = 0, .max = 32, .unit = "1/16 of |correction|" },

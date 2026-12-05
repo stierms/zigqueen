@@ -560,10 +560,11 @@ test "Threads 3: no instant TB win once the window holds a repeated position" {
         _ = make_unmake.makeMove(&grandchild, reply, &reply_state);
         try std.testing.expect(line.childOccurrences(grandchild.zobrist_key, grandchild.halfmove_clock) < 2);
     }
-    // Restricted to e1f2, the search finds the mate (winning control).
+    // Restricted to e1f2, the search finds the mate (winning control; d12
+    // resolves the quiet Ra3 mate-in-3 under ZQBC + dynamic NMP).
     request.root_moves = @import("../core/move.zig").MoveList.init();
     request.root_moves.?.add(@import("../core/move.zig").Move.init(.e1, .f2, .quiet));
-    const control = try pool.run(&coordinator, 2, 1, 1, &request, .{ .depth = 8 });
+    const control = try pool.run(&coordinator, 2, 1, 1, &request, .{ .depth = 12 });
     try std.testing.expectEqual(request.root_moves.?.moves[0], control.result.best_move.?);
     try std.testing.expect(@import("score.zig").isMateLike(control.result.score) and control.result.score > 0);
 }

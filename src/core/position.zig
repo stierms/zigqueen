@@ -18,12 +18,18 @@ pub const CastlingRights = packed struct(u4) {
 };
 
 pub const Position = struct {
+    /// Sentinel for an absent king in `king_squares` (valid squares are `0..63`).
+    /// Storing raw `u8` instead of `?square.Square` (2 bytes) makes branchless
+    /// king-square updates in `makeMove`/`unmakeMove` a single-byte register
+    /// `cmov` without stack-spilled store-to-load forwarding stalls.
+    pub const KING_NONE: u8 = 64;
+
     pieces: [2][PIECE_TYPE_COUNT]bitboard.Bitboard = .{
         [_]bitboard.Bitboard{0} ** PIECE_TYPE_COUNT,
         [_]bitboard.Bitboard{0} ** PIECE_TYPE_COUNT,
     },
     occupancies: [2]bitboard.Bitboard = [_]bitboard.Bitboard{0} ** 2,
-    king_squares: [2]?square.Square = .{ null, null },
+    king_squares: [2]u8 = .{ KING_NONE, KING_NONE },
     occupied: bitboard.Bitboard = 0,
     mailbox: [64]piece.Piece = [_]piece.Piece{.none} ** 64,
     side_to_move: types.Color = .white,
@@ -32,6 +38,11 @@ pub const Position = struct {
     halfmove_clock: u16 = 0,
     fullmove_number: u16 = 1,
     zobrist_key: u64 = 0,
+    /// Incremental Zobrist sub-hashes maintained alongside `zobrist_key`:
+    /// [0] pawns (both colours), [1] white non-pawns, [2] black non-pawns,
+    /// [3] minors (N/B, both colours), [4] majors (R/Q, both colours),
+    /// [5] scratch sink slot for branchless updates (never read).
+    sub_keys: [6]u64 = [_]u64{0} ** 6,
 
     pub fn empty() Position {
         return .{};
@@ -86,7 +97,7 @@ pub const Position = struct {
         self.occupancies[ci] &= ~mask;
         self.occupied &= ~mask;
         self.mailbox[@intFromEnum(sq)] = .none;
-        if (piece_type == .king) self.king_squares[ci] = null;
+        if (piece_type == .king) self.king_squares[ci] = KING_NONE;
         return existing;
     }
 
@@ -109,7 +120,7 @@ pub const Position = struct {
         self.occupancies[ci] |= mask;
         self.occupied |= mask;
         self.mailbox[@intFromEnum(sq)] = p;
-        if (piece_type == .king) self.king_squares[ci] = sq;
+        if (piece_type == .king) self.king_squares[ci] = @intFromEnum(sq);
     }
 
     pub inline fn countPieces(self: *const Position, color: types.Color, piece_type: piece.PieceType) u8 {
@@ -117,10 +128,9 @@ pub const Position = struct {
     }
 
     pub inline fn kingSquare(self: *const Position, color: types.Color) ?square.Square {
-        // Element pointer for the same reason as pieceRow: the [2]?Square copy
-        // + tag re-read through the stack was 69% of isInCheck's self time.
-        const slot: *const ?square.Square = &self.king_squares[colorIndex(color)];
-        return slot.*;
+        const slot: *const u8 = &self.king_squares[colorIndex(color)];
+        const raw = slot.*;
+        return if (raw < KING_NONE) @enumFromInt(@as(u6, @intCast(raw))) else null;
     }
 
     /// A pawn on rank 1 or 8 cannot occur in a game. fen.parse accepts it (TB
@@ -132,6 +142,23 @@ pub const Position = struct {
     pub fn hasBackRankPawn(self: *const Position) bool {
         const back_ranks: bitboard.Bitboard = 0xFF00_0000_0000_00FF;
         return (self.pieceBitboard(.white, .pawn) | self.pieceBitboard(.black, .pawn)) & back_ranks != 0;
+    }
+
+    pub inline fn pawnKey(self: *const Position) u64 {
+        return self.sub_keys[0];
+    }
+
+    pub inline fn nonPawnKey(self: *const Position, color: types.Color) u64 {
+        const slot: *const u64 = &self.sub_keys[1 + colorIndex(color)];
+        return slot.*;
+    }
+
+    pub inline fn minorKey(self: *const Position) u64 {
+        return self.sub_keys[3];
+    }
+
+    pub inline fn majorKey(self: *const Position) u64 {
+        return self.sub_keys[4];
     }
 
     pub fn eql(a: *const Position, b: *const Position) bool {
@@ -150,7 +177,8 @@ pub const Position = struct {
             a.en_passant == b.en_passant and
             a.halfmove_clock == b.halfmove_clock and
             a.fullmove_number == b.fullmove_number and
-            a.zobrist_key == b.zobrist_key;
+            a.zobrist_key == b.zobrist_key and
+            std.mem.eql(u64, a.sub_keys[0..5], b.sub_keys[0..5]);
     }
 };
 

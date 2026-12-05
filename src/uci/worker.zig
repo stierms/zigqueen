@@ -228,12 +228,65 @@ pub const Pool = struct {
         };
         errdefer next.deinit();
         try next.loadModelFile(path);
+        const needs_lean = next.needsLeanThreatAux();
+        var coord_lean: ?*eval_backend.LeanThreatAux = null;
+        errdefer if (coord_lean) |aux| self.coordinator.engine.allocator.destroy(aux);
+        var helper_leans: ?[]?*eval_backend.LeanThreatAux = null;
+        errdefer if (helper_leans) |list| {
+            for (list, 0..) |maybe_aux, idx| {
+                if (maybe_aux) |aux| self.parallel.?.helpers[idx].engine.allocator.destroy(aux);
+            }
+            self.network_owner.allocator.free(list);
+        };
+        if (needs_lean) {
+            if (self.coordinator.engine.lean_aux == null) {
+                coord_lean = try self.coordinator.engine.allocator.create(eval_backend.LeanThreatAux);
+                coord_lean.?.* = .{};
+            }
+            if (self.parallel) |pool| {
+                const list = try self.network_owner.allocator.alloc(?*eval_backend.LeanThreatAux, pool.helpers.len);
+                @memset(list, null);
+                helper_leans = list;
+                for (pool.helpers, 0..) |*slot, idx| {
+                    if (slot.engine.lean_aux == null) {
+                        list[idx] = try slot.engine.allocator.create(eval_backend.LeanThreatAux);
+                        list[idx].?.* = .{};
+                    }
+                }
+            }
+        }
         // No fallible operation after preparation. Detach the old borrower
         // before freeing its owner, with every worker idle.
         var previous = self.network_owner;
         self.coordinator.engine.evaluator.deinit();
         self.network_owner = next;
         self.coordinator.engine.evaluator = self.network_owner.borrow(self.coordinator.engine.allocator);
+        if (needs_lean) {
+            if (coord_lean) |aux| self.coordinator.engine.lean_aux = aux;
+            self.coordinator.engine.ctx.finny.lean_aux = self.coordinator.engine.lean_aux;
+            if (helper_leans) |list| {
+                for (self.parallel.?.helpers, 0..) |*slot, idx| {
+                    if (list[idx]) |aux| slot.engine.lean_aux = aux;
+                    slot.engine.ctx.finny.lean_aux = slot.engine.lean_aux;
+                }
+                self.network_owner.allocator.free(list);
+            }
+        } else {
+            if (self.coordinator.engine.lean_aux) |aux| {
+                self.coordinator.engine.allocator.destroy(aux);
+                self.coordinator.engine.lean_aux = null;
+            }
+            self.coordinator.engine.ctx.finny.lean_aux = null;
+            if (self.parallel) |pool| {
+                for (pool.helpers) |*slot| {
+                    if (slot.engine.lean_aux) |aux| {
+                        slot.engine.allocator.destroy(aux);
+                        slot.engine.lean_aux = null;
+                    }
+                    slot.engine.ctx.finny.lean_aux = null;
+                }
+            }
+        }
         self.coordinator.engine.reset();
         self.network_epoch += 1;
         self.syncParallelConfig();
@@ -417,6 +470,8 @@ pub const Pool = struct {
             @import("../tools/search_report.zig").writeRootTie(self.output, "info string ", &result.diagnostics.stats) catch {};
             @import("../tools/search_report.zig").writeTables(self.output, "info string ", result.nodes, &result.diagnostics.stats) catch {};
             @import("../tools/search_report.zig").writeTtEval(self.output, "info string ", result.nodes, &result.diagnostics.stats) catch {};
+            @import("../tools/search_report.zig").writeTbFrontier(self.output, "info string ", result.nodes, &result.diagnostics.stats) catch {};
+            @import("../tools/search_report.zig").writeFutilitySwap(self.output, "info string ", result.nodes, &result.diagnostics.stats) catch {};
         }
         if (result.best_move) |mv| self.writeBestMove(mv) catch {} else info.writeBestMoveLine(self.output, null) catch {};
     }
